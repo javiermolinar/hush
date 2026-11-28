@@ -195,7 +195,7 @@ func (m *Model) refreshSubagent(d *dialog) {
 	}
 }
 
-// Glyphs and tones follow docs/ui-style.md. A finished worker's result is
+// Glyphs and tones follow docs/tui.md. A finished worker's result is
 // input to its parent, not an outcome of record, so its ✓ is quiet.
 func subagentStatus(s string) (icon, label string, tone x.Tone) {
 	switch s {

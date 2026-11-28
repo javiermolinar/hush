@@ -37,9 +37,9 @@ fixed lifecycle/error labels, not prompts, provider errors or credential materia
 Flags include `--cwd`, `--data-dir`, `--model provider/id`,
 `--idle-ms`, and `--faux` (local scripted test model). `--config <file>` reads a JSON
 object with the same option names without leading dashes; explicit flags win.
-The Hush profile uses a pinned model default, the built-in coding tools, and no
-project executable configuration. Tools run with the backend user's permissions;
-a thread's working directory is not a sandbox.
+See [Agent tools](../docs/agent-tools.md) for available tools, workspace trust,
+Codemode, prompt sources and skills. See [Thread model](../docs/thread-model.md)
+for titles, managed worktrees, schedules and checkpoints.
 
 ## Pi Durable references
 
@@ -212,12 +212,11 @@ HUSH_TEST_KEYRING_BINARY=/tmp/hush-keyring-fixture node --test app/test/keyring.
 
 ## Standalone configuration
 
-`/config` opens the persistent settings modal on a standalone host. It is also available as
-**Configuration** in the main command palette. **Default model** and
-**Default thinking effort** apply to newly created threads; `/model` continues to change the current
-thread. **Reasoning text** is independent: `expanded` shows supplied live and historical reasoning
-while leaving tool output folded, and `folded` retains the Ctrl+O behavior. Changes take effect
-without a backend restart and are stored in the backend host's private `~/.hush/settings.json`.
+In [`/config`](../docs/tui.md#work-views), the Default scope sets the model and
+thinking effort for new threads. `display.reasoning: "expanded"` shows supplied
+live and historical reasoning without expanding tools; `"folded"` retains the
+Ctrl+O behavior. Defaults take effect without a backend restart when saved
+through `/config` and live in the backend host's private `~/.hush/settings.json`.
 
 ```json
 {
@@ -231,173 +230,6 @@ without a backend restart and are stored in the backend host's private `~/.hush/
 The file must remain owned by the user and mode `0600`. Existing unrelated keys are preserved.
 Reasoning display cannot recover empty or redacted provider reasoning. Other already-connected
 clients reload the setting on their next configuration read or restart rather than receiving a push.
-
-## Standalone Codemode
-
-Codemode is off by default. To enable it, add `"codemode": true` to the JSON object in
-`~/.hush/settings.json` on the **backend host**. The file must be owned by your user and private
-(`chmod 600 ~/.hush/settings.json`). Restart the backend (`hush restart --open` for a local
-backend, or `hush service restart` for a supervised backend). Set the key to `false` or remove it
-and restart to turn it off. The installable binary includes QuickJS; it does not need Pi or
-adjacent Node packages. Project settings, prompts, and `--no-session` runs cannot enable Codemode.
-
-Direct tools remain available. A `codemode` script can only call `tools.inspect_file({ path })`,
-a read-only tool for regular, single-link UTF-8 files up to 32 KiB. Paths are relative to the thread's
-working directory and cannot traverse `..` or follow symlinks. Use a physical working directory
-(`pwd -P`); Linux requires `/proc/self/fd` to verify the file actually opened. This restriction
-applies to scripts, not to the separate direct coding tools.
-
-```js
-const files = await Promise.all(["one.txt", "two.txt"].map(path => tools.inspect_file({ path })));
-return files.map(file => file.split("\n").find(line => line.startsWith("REVIEW_KEY=")));
-```
-
-Each script has up to 16 calls and 10 seconds, including tool time. The result is capped at about
-1,500 tokens (at most 16 KiB and 500 lines), with no spill files or image output. A first line of
-`// @options: {"timeout_ms": 2000, "max_output_tokens": 500}` can lower those limits. Scripts cannot
-call the direct shell, write, edit, or read tools, MCP tools, or model helpers. QuickJS isolates
-JavaScript; the backend separately enforces the call allowlist and file checks.
-
-With Codemode still enabled, [Pi Durable 1.6.0](https://github.com/earendil-works/pi/blob/v1.6.0/packages/durable/README.md#code-mode)
-can replay an interrupted script within its original deadline. It reuses committed nested results;
-an inspection that had not committed can run again. See [the controlled comparison](../docs/codemode-comparison.md)
-for measured costs of filtering four independent reads in one script.
-
-## Standalone system prompt
-
-The backend bundle includes [`src/prompts/system.md`](src/prompts/system.md) as text. No prompt file is
-required at startup. The default tells the model to answer questions after only the necessary checks,
-without editing, and to keep explicitly requested changes scoped. Hush renders it first, followed by
-instructions for the active tools and the thread's working directory, then instruction files on the
-**backend host** in this order:
-
-1. **Personal instructions**: `~/.hush/APPEND_SYSTEM.md`, `~/.hush/AGENTS.md`, then `~/.agents/AGENTS.md`.
-2. **Workspace context**: from the nearest Git root (`.git` directory or worktree marker file) down to
-   the working directory, `AGENTS.md` then `.agents/AGENTS.md` at each level. Outside a repository, only
-   the working directory is checked. Persistent Hush requires [workspace trust](#workspace-trust) for
-   workspace instructions.
-
-These files are additive, and Hush includes each path at most once per prompt. Hush re-reads them for the
-next provider request; no restart is needed. It reads regular UTF-8 files up to 64 KiB each without
-following symlinks, uses a 256 KiB workspace text budget, and skips missing, unreadable, empty, invalid
-or oversized files. There is no full override, project `.hush/` prompt, or Pi resource discovery in this
-profile. The text goes to the model provider, not into chat history as a message. Prompt text guides the
-model; it cannot grant tool permissions or weaken host policy. Loopback fixtures check the request
-contents, not whether a model follows the instructions.
-
-## Standalone skills
-
-Hush discovers text skills automatically on the **backend host**, in this order:
-
-1. `~/.hush/skills`, then `~/.agents/skills`.
-2. Any explicitly configured root for the exact physical workspace.
-3. `.agents/skills` in the working directory and its ancestors through the Git
-   root, nearest first. Outside Git, only the working directory applies.
-
-The first valid definition of a name wins, and the picker shows up to 64 skills.
-Project roots require the [workspace grant](#workspace-trust) for the working
-directory (`hush trust grant --cwd PATH`). There is no automatic scan of
-`.claude/skills` or `.pi/skills`, and Hush does not import project settings,
-hooks, or MCP servers. A skill is `NAME/SKILL.md` with matching `name`, a
-`description`, and a nonempty text body within a 32 KiB file. Hush skips
-unreadable files and symlinks.
-
-No configuration file is needed. A private (mode 600) `~/.hush/skills.json`
-can disable both personal roots with `"personal": false` or add per-workspace
-relative paths with `"projectRoots": [{"workspace": "/absolute/physical/project",
-"directory": "other-skills"}]`. Adding a root does not grant trust.
-
-Persistent standalone model requests include a catalog of available
-`/skill:NAME` commands and their authored descriptions, capped at 8 KiB. The catalog sends no skill
-bodies, file paths, or selection tokens, and makes no extra model calls. Only
-an explicit invocation loads the skill instructions.
-
-Use `/skills` or choose a suggestion under `/` in an existing thread or at a
-fresh local prompt. Selection only stages `/skill:NAME`; press Enter to submit.
-Personal skills can be listed without workspace trust. Hush requires that trust
-to submit and rechecks the selected source at admission. If a selection changes,
-use the picker again instead of resending its stale token.
-
-## Thread titles and worktrees
-
-The backend derives a short topic from the first completed exchange, using the
-first prompt as a provisional label until then. This runs locally and the settled
-title is saved. For model-written titles, run a persistent backend with
-`--thread-title-model provider/small-model` (or set `"thread-title-model"` in its config).
-This opts in to sending bounded excerpts of the first prompt and answer to the
-configured provider. No tools, system context, or image bytes are sent. The request
-is best-effort: new native chats can claim one attempt in Durable, and do not replay
-it after restart. Manual names win. Without the option, no title model is called.
-
-A native `thread new --worktree` request requires a trusted source workspace
-and a committed Git HEAD. It allocates `worktrees/<unique-id>` inside the private
-data directory, with a new `hush/<unique-id>` branch. Hush rechecks trust before
-starting Git; revocation doesn't undo a checkout already admitted. The new
-checkout needs its own workspace grant. The data directory
-must be outside the source checkout and Git directory. Hush copies no uncommitted
-files and does not switch the original branch. If Git or Durable fails mid-create,
-inspect the directory before retrying; Hush will not delete potentially populated files.
-Archive only changes visibility. Close/open and transcript forks never remove a Git
-worktree, main or otherwise. See [the directory API](../protocol/v1/thread-directory.md).
-
-## Workspace trust
-
-One workspace grant covers agent tools, `@` file browsing, and Git operations
-such as diff, managed checkout, and file checkpoints/rewind. The managed local
-TUI shows the exact resolved directory before granting it, including for plain
-folders. **Not now** remembers the dismissal without granting anything. Use
-`/trust` to review the active workspace later. Attached clients give instructions,
-not a grant button. On the backend host, use:
-
-```sh
-hush trust status --cwd PATH
-hush trust grant --cwd PATH
-hush trust revoke --cwd PATH
-```
-
-`PATH` defaults to the current directory. Each grant is bound to one canonical
-workspace directory and its filesystem identity. `@` lists below that directory;
-Git operations use the whole associated checkout. Trust does not carry across
-thread working directories, even if they're nested or share Git metadata. Home
-browsing via `@~/` is a separate `hush trust grant --scope home` decision.
-Socket peers, project files, and Pi settings cannot grant trust.
-
-Existing tool grants and dismissals in `~/.hush/workspace-work-v1/` carry over;
-`--scope work` remains an alias. Older Git-only and browse-only records do not
-carry over: review the workspace and grant it explicitly to use the new policy.
-The old `--scope git` and `--scope browse` flags are no longer accepted.
-
-Persistent Hush checks workspace trust before accepting new agent input and again
-before each tool attempt, including after a park or process restart. Headless
-commands return a diagnostic instead of prompting. Previously admitted model
-work may still finish without tools; revocation does not kill a command that
-already started. Scheduled work without trust parks for an explicit retry.
-Trust is consent to run with your user's permissions, **not a filesystem sandbox**.
-Invocation-private `--no-session` runs remain tool-free. If upgrading a managed Hush backend, run `hush stop` before
-opening the new client (or `hush service restart` for a supervised backend)
-so the running host uses the new trust policy.
-
-## User-scheduled work
-
-The standalone persistent backend runs explicit occurrences as Durable background
-tasks. Busy targets receive a follow-up, not a steer. Late wake grace defaults to
-15 minutes; set `--schedule-late-ms N` or `"schedule-late-ms": N` in backend config.
-It applies only to user occurrences, not provider retries, tool polls, or other
-Durable sleeps. When the backend is down, no prompt is dispatched until it returns.
-An unattended restart may leave a late or unavailable occurrence waiting for a
-decision. The service does not install or start an OS daemon.
-
-## Checkpoints and file rewind
-
-File checkpoints pin committed HEAD and require a trusted Hush workspace.
-A rewind preview identifies the commit, ref, exact new checkout/branch and
-recorded external effects. Only confirmation admits the restore, and only a
-verified checkout publishes a new fork. Existing checkouts are never reset.
-If the backend is interrupted, it reuses a fully staged clean checkout on
-reopen; incomplete or changed leftovers remain available for inspection under
-`rewind-worktrees-v1/` in the private data directory. Check the receipt before
-retrying. Trust revocation or a missing ref leaves a transcript-only option.
-See [the checkpoint contract](../protocol/v1/checkpoints.md).
 
 ## Invocation-private backend
 

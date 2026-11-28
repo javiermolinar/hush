@@ -33,6 +33,7 @@ import { WorkspaceFiles, workspaceFileHelper } from "./workspace-files.js";
 import { checkPlanContinue, Plans } from "./plan.js";
 import { retiredTasks } from "./retired-tasks.js";
 import { planAuthor } from "./plan-author.js";
+import { modelToolOffer } from "./model-tools.js";
 import { ToolPolicy } from "./tool-policy.js";
 import { PaneRouting } from "./pane-routing.js";
 import { submitPaneAwareContinue } from "./pane-intent.js";
@@ -200,21 +201,18 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
     const resources = new StandaloneResources(config.cwd, config.agentDir, workspaceSkills);
     const authorizeWork = trust && ((cwd: string | undefined, ctx: Context) =>
       trust.require(resources.directory(cwd), ctx.abortSignal));
-    const planEnabled = !!config.dataDir && !config.ephemeral && manifest?.format !== 1;
-    const protectedDirs = planEnabled ? await Promise.all([config.agentDir, config.dataDir!].map(dir => realpath(dir))) : [];
+    const modernStore = !!config.dataDir && !config.ephemeral && manifest?.format !== 1;
+    const protectedDirs = modernStore ? await Promise.all([config.agentDir, config.dataDir!].map(dir => realpath(dir))) : [];
     // protectedDirs[1] is the data directory's real path.
-    const policy = planEnabled && trust ? new ToolPolicy(() => h!, trust, cwd => resources.directory(cwd), protectedDirs,
+    const policy = modernStore && trust ? new ToolPolicy(() => h!, trust, cwd => resources.directory(cwd), protectedDirs,
       managedCheckouts(protectedDirs[1]!)) : undefined;
     const paneRouting = policy && !modelIssue ? new PaneRouting(new PaneRoutes()) : undefined;
     const prompt = resources.extension(() => h, !!trust);
-    // Use the existing prompt extension name so persisted threads get the
-    // hook too. Observe every write-capable result, including failed tools
-    // that may have changed files before reporting the failure.
-    const withWorkspaceChanges: Extension = trust ? { ...prompt, hooks: [...prompt.hooks ?? [],
-      ...(paneRouting && policy ? [paneRouting.gate(() => h!, async (owner, task, ctx) => {
-        const profile = await policy.prepare(owner, task, ctx);
-        return profile.kind === "default" && profile.workspace !== null;
-      })] : []), hook(ToolTask, {
+    // Keep the existing prompt extension name so persisted threads get the
+    // same request policy. Offer tools before deriving client shell hints.
+    const withWorkspaceChanges: Extension = trust ? { ...prompt, hooks: [
+      ...(policy ? [modelToolOffer(() => h!, policy, paneRouting)] : []), ...prompt.hooks ?? [], hook(ToolTask, {
+      // Observe even failed writes; they may have already changed files.
       afterTool: call => {
         if (!workspaceWriters.has(call.name)) return;
         // Tool results don't identify all destinations. Shell commands and
@@ -227,18 +225,17 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
       codemode = (await import("./codemode.js")).workspaceCodemode(wasm);
     }
     const browser = trust && config.dataDir ? await workspaceFileHelper() : undefined;
-    const author = policy && planAuthor(() => h!, cwd => resources.directory(cwd), policy);
     const protect = (ext: Extension) => policy?.protect(ext) ?? ext;
     const codingTools = protect(coding);
     const base = config.ephemeral ? [prompt] : [withWorkspaceChanges, codingTools];
     if (!config.ephemeral) {
       if (codemode) base.push(protect(codemode.extension));
       if (config.faux) base.push(protect(fauxTools));
-      if (author) base.push(protect(author));
-      if (paneRouting && policy) {
-        base.push(paneTools(paneRouting, policy),
-          threadStart({ harness: () => h!, policy, trust: trust!, defaults: (cwd, ctx) => defaults(cwd, ctx), requireModel: () => requireModel,
-            worktrees: () => worktrees, routing: paneRouting }));
+      if (policy) base.push(protect(planAuthor(cwd => resources.directory(cwd))));
+      if (paneRouting && policy) base.push(paneTools(paneRouting, policy));
+      if (policy && trust && !modelIssue) {
+        base.push(threadStart({ harness: () => h!, policy, trust, defaults: (cwd, ctx) => defaults(cwd, ctx), requireModel: () => requireModel,
+          worktrees: () => worktrees, routing: paneRouting }));
       }
     }
     // Read-only subagents get Git through their own extension; parents never offer it.
@@ -248,11 +245,11 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
     // The tool calls ToolPolicy directly so it can carry the authorized pin.
     if (subagents) base.push(subagents.extension);
     if (subagentGit) registry.install(subagentGit);
-    const planAdmission = planEnabled ? checkPlanContinue : undefined;
+    const planAdmission = modernStore ? checkPlanContinue : undefined;
     const schedules = config.dataDir ? new Scheduling(() => h!, config.scheduleLateMs, authorizeWork) : undefined;
     const checkpoints = trust && config.dataDir ? new CheckpointService(() => h!, config.dataDir, trust) : undefined;
     for (const extension of base) registry.install(extension);
-    if (planEnabled) registry.install(retiredTasks);
+    if (modernStore) registry.install(retiredTasks);
     if (schedules) registry.install(schedules.extension);
     if (checkpoints) registry.install(checkpoints.extension);
     if (manifest?.format === 1) {
@@ -310,7 +307,7 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
       },
       async checkMutation(conv, ctx) {
         // Task-owned conversations, such as subagents, take no client mutations.
-        if (planEnabled && (await h!.commit(tx => tx.conversation(conv.id), ctx))?.owner) throw new WireError("not_found");
+        if (modernStore && (await h!.commit(tx => tx.conversation(conv.id), ctx))?.owner) throw new WireError("not_found");
       },
       async prepare({ threadId, cwd, text, skillToken }, ctx) {
         // Native text, images, Continue and Retry share this admission path.
@@ -326,7 +323,7 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
       },
     };
     const worktrees = config.dataDir && trust ? new ThreadWorktrees(config.dataDir, trust) : undefined;
-    const plans = planEnabled && !modelIssue && trust && authorizeWork && worktrees
+    const plans = modernStore && !modelIssue && trust && authorizeWork && worktrees
       ? new Plans(() => h!, () => store, cwd => resources.directory(cwd), { authorize: authorizeWork, requireModel, agent: selection, trust },
         { checkout: worktrees, defaults, validateSelection,
           name: (ref, title, steps, signal) => generatePlanWorktreeName(runtime, ref, title, steps, signal) }) : undefined;

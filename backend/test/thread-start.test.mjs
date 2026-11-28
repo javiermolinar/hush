@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
 import { createRegistry, Harness, MemoryStorage, ToolResultEntry } from "@earendil-works/pi-durable";
 import { LocalEnvironment } from "../../dist/backend/src/resources.js";
+import { modelToolOffer } from "../../dist/backend/src/model-tools.js";
 import { threadStart } from "../../dist/backend/src/thread-start.js";
 import { ToolPolicy } from "../../dist/backend/src/tool-policy.js";
 import { WorkspaceTrust } from "../../dist/backend/src/workspace-trust.js";
@@ -35,20 +37,25 @@ async function fixture(t, { start, worktrees, routing, policyHook } = {}) {
   if (policyHook) for (const [name, wrap] of Object.entries(policyHook)) policy[name] = wrap(policy[name].bind(policy));
   const ext = threadStart({ harness: () => h, policy, trust, defaults: async cwd => ({ cwd, model }), requireModel: () => undefined,
     worktrees: () => worktrees?.(h, ctx), routing });
+  const promptExtension = { name: "hush-standalone-prompt", hooks: [modelToolOffer(() => h, policy, routing)] };
   const faux = fauxProvider(), models = createModels(), registry = createRegistry();
   models.setProvider(faux.provider);
   faux.setResponses(Array(16).fill(({ messages }) => {
     const last = messages.findLast(m => m.role !== "system");
     if (last.role === "toolResult") return fauxAssistantMessage("Parent done.");
     const said = text(last);
-    if (said === "go") return fauxAssistantMessage(fauxToolCall("thread_start", start), { stopReason: "toolUse" });
+    if (said === "go") {
+      assert.ok(getCurrentTools(messages).some(t => t.name === "thread_start"));
+      return fauxAssistantMessage(fauxToolCall("thread_start", start), { stopReason: "toolUse" });
+    }
     return fauxAssistantMessage(`ack: ${said}`);
   }));
-  registry.install(ext);
+  const extensions = [promptExtension, ext];
+  for (const extension of extensions) registry.install(extension);
   const forks = [];
   h = await Harness.open(new MemoryStorage(), { models, registry, env: ({ cwd }) => new LocalEnvironment(cwd ?? repo),
     conversationCreated: (tx, c) => { if (c.parent) forks.push(c.id); },
-    settings: { extensions: [ext], compaction: { enabled: false }, retry: { enabled: false } } }, ctx);
+    settings: { extensions, compaction: { enabled: false }, retry: { enabled: false } } }, ctx);
   const parent = await h.root(ctx, { agent: { cwd: repo, model } });
   const say = async content => assert.equal((await (await parent.submit({ type: "input", content }, ctx)).wait(ctx)).status, "done");
   const receipt = async () => {
@@ -106,6 +113,21 @@ test("an existing worktree must still be on the selected branch when the first p
   assert.equal(receipt.isError, true);
   assert.match(receipt.reason, /no longer on branch feature/);
   assert.equal(await f.h.commit(tx => tx.submissionByRequest(Number(receipt.threadId), "hush.thread-start"), f.ctx), undefined);
+});
+
+test("a move on the first input starts a fresh thread and still requests focus", { timeout: 10_000 }, async t => {
+  const requests = [];
+  const f = await fixture(t, { start: { prompt: "Start there", history: true },
+    routing: { async dispatchRouted(request) { requests.push(request); return { outcome: "confirmed" }; } } });
+  await f.say("go");
+  const receipt = await f.receipt();
+  assert.equal(receipt.isError, false);
+  assert.equal(receipt.history, undefined, "there is no preceding entry to fork");
+  assert.equal(receipt.opened, true);
+  assert.deepEqual(requests, [{ op: "thread_open", threadId: receipt.threadId, where: "focus" }]);
+  const child = await f.h.commit(tx => tx.conversation(Number(receipt.threadId)), f.ctx);
+  assert.equal(child.parent, undefined);
+  assert.equal(child.owner, undefined);
 });
 
 for (const [outcome, opened] of [["confirmed", true], ["rejected", false], ["unknown", "unknown"]]) {

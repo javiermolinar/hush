@@ -1,5 +1,8 @@
 # Go TUI extension API
 
+See [TUI](tui.md) for the shared shell, interaction and rendering rules.
+This guide describes the contract for linked extensions.
+
 The public package is `github.com/javiermolinar/hush/tui/extension`. Its first source API is **0.1.0**. While it is 0.x, a host accepts registrations authored against the same major and minor; patches are compatible. Authors declare the version they target, not a version dynamically inferred from the running host. A breaking pre-1.0 change requires a new minor. From 1.0 onward, use SemVer: no breaking changes within a major, and a host must be at least as new as the minor an extension targets. These rules are separate from Go module releases and native protocol version negotiation. Every extension is recompiled with the host.
 
 [ADR 0002](adr/0002-extension-loading.md) chooses explicit linked registration. A custom build imports the extension packages, calls their constructors, and passes their `extension.Registration` values to the shell. The [inbox example](../tui/examples/inbox/inbox.go) is a separate Go package; a build would include `inbox.New()` in its registration list. No `init`-time registration, source discovery, plugins, or runtime reloading. Linked code has full process privileges: use trusted code only. An eventual remote loader could transport declarative snapshots, content, and action requests and cache their contributions asynchronously. The Go API, function values, and Bubble Tea models are not that wire protocol.

@@ -287,11 +287,13 @@ func TestReleaseFrames(t *testing.T) {
 			press(m, tea.KeyEscape, 0)
 			planPickerFixture(m, s)
 			press(m, tea.KeyDown, 0)
+			m.View() // Space acts only on a drawn step.
 			press(m, tea.KeySpace, 0)
 			if body := shot("plan-dependent"); !strings.Contains(body, "Run 1 here @ r7  Restore saved profiles") {
 				t.Fatal("the plan picker did not preview the selected step")
 			}
 			press(m, tea.KeyUp, 0)
+			m.View()
 			press(m, tea.KeySpace, 0)
 			if body := shot("plan-selection"); !strings.Contains(body, "Run 2 here @ r7") || !strings.Contains(body, "Save a profile → Restore saved profiles") {
 				t.Fatal("the plan picker did not preview the selected run")

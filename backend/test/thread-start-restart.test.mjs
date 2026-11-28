@@ -9,6 +9,7 @@ import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { LocalEnvironment } from "../../dist/backend/src/resources.js";
+import { modelToolOffer } from "../../dist/backend/src/model-tools.js";
 import { threadStart } from "../../dist/backend/src/thread-start.js";
 import { ToolPolicy } from "../../dist/backend/src/tool-policy.js";
 import { ThreadWorktrees } from "../../dist/backend/src/worktrees.js";
@@ -39,9 +40,10 @@ async function open(dir, ctx, cut) {
     ++calls;
     return fauxAssistantMessage(fauxToolCall("thread_start", { prompt: "Continue there", worktree: "new" }), { stopReason: "toolUse" });
   }));
-  registry.install(ext);
+  const extensions = [{ name: "hush-standalone-prompt", hooks: [modelToolOffer(() => h, policy)] }, ext];
+  for (const extension of extensions) registry.install(extension);
   h = await Harness.open(await openNodeSqliteStorage(join(dir, "history.sqlite")), { models, registry,
-    env: ({ cwd }) => new LocalEnvironment(cwd ?? repo), settings: { extensions: [ext], compaction: { enabled: false }, retry: { enabled: false } } }, ctx);
+    env: ({ cwd }) => new LocalEnvironment(cwd ?? repo), settings: { extensions, compaction: { enabled: false }, retry: { enabled: false } } }, ctx);
   const parent = await h.root(ctx, { agent: { cwd: repo, model } });
   return { h, parent, repo, trust, calls: () => calls };
 }

@@ -1,16 +1,14 @@
-import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
-import { defineExtension, defineTool, GenerationTask, hook, type Harness } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { planStepID, planStepLimit, planThinkingLevels, type PlanOutcome, type PlanStepDefinition } from "../../server/src/plan.js";
 import { WireError } from "../../server/src/wire.js";
-import { allowsTool, type ToolPolicy } from "./tool-policy.js";
-import { inPlanRun, planPromptBytes, planRevisionLimit, reportSteps, savePlan, workspacePlan, workspacePlans, type PlanDraft } from "./plan.js";
+import { planPromptBytes, planRevisionLimit, reportSteps, savePlan, workspacePlan, workspacePlans, type PlanDraft } from "./plan.js";
 
 const result = (text: string) => ({ output: [{ type: "text" as const, text }] });
 const failed = (text: string) => ({ ...result(text), isError: true });
 export const readPlanTool = "plan_read", savePlanTool = "plan_save", reportPlanTool = "plan_report";
 export const isPlanTool = (name: string) => name === readPlanTool || name === savePlanTool || name === reportPlanTool;
 const workspaceUnavailable = "The workspace is not authorized for plans.";
-const advertised = `When the user asks for a plan, save it with ${savePlanTool}; don't ask for special wording. To revise a plan, read it with ` +
+export const planAuthorHint = `When the user asks for a plan, save it with ${savePlanTool}; don't ask for special wording. To revise a plan, read it with ` +
   `${readPlanTool} (without planId it lists this workspace's plans) and pass its planId and revision as baseRevision. Write each step's prompt ` +
   "as a self-contained outcome with how to check it. Give a step a delegate specification when a subagent should do it, for example " +
   "{ read_only: true } for a review. Done steps stay done; to redo work, add a step with a new ID. Saving a plan does not authorize " +
@@ -49,7 +47,7 @@ function checkSteps(steps: readonly PlanStepDefinition[]) {
   }
 }
 
-export function planAuthor(harness: () => Harness, directory: (cwd?: string) => string, policy: ToolPolicy) {
+export function planAuthor(directory: (cwd?: string) => string) {
   const read = defineTool({
     name: readPlanTool, description: "Read a plan of this workspace by planId, with its revision and step statuses. " +
       "Without planId, list this workspace's plans. Does not edit or run anything.",
@@ -105,23 +103,5 @@ export function planAuthor(harness: () => Harness, directory: (cwd?: string) => 
       return problem ? failed(problem) : result("Recorded.");
     },
   });
-  return defineExtension({ name: "hush-plan-author", tools: [read, save, report], hooks: [
-    hook(GenerationTask, { async beforeRequest({ messages }, api, ctx) {
-      const tools = getCurrentTools(messages);
-      const effective = await policy.prepare(api.conversationId, api.taskId, ctx);
-      const lastSystem = messages.findLastIndex(m => m.role === "system");
-      const msg = messages[lastSystem];
-      if (msg?.role !== "system") return; // Offering a tool requires a system entry.
-      // Each request offers only the tools its effective profile allows, and
-      // plan_report only in a plan run's turn.
-      const run = effective.kind === "default" && tools.some(t => t.name === reportPlanTool) &&
-        await harness().commit(tx => inPlanRun(tx, api.conversationId), ctx);
-      const visible = (t: { name: string }) => allowsTool(effective, t.name, false) && (t.name !== reportPlanTool || run);
-      const instruction = effective.kind === "disabled" ? "This turn has no tool authority. Do not take further actions." : advertised;
-      return { messages: messages.with(lastSystem, { ...msg, sections: { ...msg.sections, hushPlan: instruction },
-        toolsAdded: msg.toolsAdded?.filter(visible),
-        toolsRemoved: [...msg.toolsRemoved ?? [], ...tools.filter(t => !visible(t)).map(t => ({ name: t.name }))],
-      }) };
-    } }),
-  ] });
+  return defineExtension({ name: "hush-plan-author", tools: [read, save, report] });
 }

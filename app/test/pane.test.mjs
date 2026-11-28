@@ -150,6 +150,41 @@ test("standalone pane tools serve plain prompts from the trusted effective workt
   assert.equal(listFrames(peer).length, 2, "revoked workspace dispatched a native request");
 });
 
+test("pane-only input hides backend declarations even when no pane tools were selected", { timeout: 18_000 }, async t => {
+  const pane = "/pane use a side pane", ordinary = "Ordinary work", restored = "Use the stored selection";
+  const f = await fixture(t, ({ text, tools, prompt }) => {
+    if (text === pane) {
+      assert.deepEqual(tools, []);
+      assert.match(prompt, /Pane control is unavailable for this turn/);
+      assert.doesNotMatch(prompt, /Tool execution shell:|When the user asks for a plan/);
+    } else {
+      assert.ok(text === ordinary || text === restored, text);
+      assert.deepEqual(tools, ["bash"], "plan_report is not offered by an ordinary stored selection");
+    }
+    return "Settled.";
+  });
+  const threadId = f.thread.id;
+  const conv = () => f.harness.conversation(Number(threadId), context);
+  await (await conv()).configure({ modelTools: [{ name: "bash" }, { name: "plan_report" }] }, context);
+  const input = (text, requestId) => ({ threadId, text, requestId, whenBusy: "reject" });
+  await settle(f.wire, threadId, ok(await f.wire.send("submit", input(ordinary, "ordinary"))));
+  await f.restart();
+
+  // Admit through the existing Harness record, without a socket submit that
+  // would reapply the current extension defaults. The persisted prompt
+  // extension must still install the request-only policy on this turn.
+  const stored = await conv();
+  const sub = await stored.submit({ type: "input", content: restored, requestId: "restored" }, context);
+  assert.equal((await sub.wait(context)).status, "done");
+  const peer = await f.connect({ paneControl: [1] });
+  const { route } = ok(await peer.send(cap("bind"), { capabilities: { left: false, above: false, tabs: false, read: false } }));
+  await settle(peer, threadId, ok(await peer.send(cap("submit"), { route, input: input(pane, "pane") })));
+  assert.deepEqual(listFrames(peer), []);
+  const { items } = await stored.entries({}, 100, undefined, context);
+  assert.doesNotMatch(JSON.stringify(items), /hushPaneControl|hushToolPolicy/);
+  await settle(peer, threadId, ok(await peer.send("submit", input(ordinary, "fresh"))));
+});
+
 test("a stopped pane steer cannot gain backend tools on repeated Continue", { timeout: 18_000 }, async t => {
   const ordinary = "Begin ordinary work", pane = "/pane run it beside this terminal", narrowed = "Continue with the same pane request";
   const holds = Array.from({ length: 4 }, () => ({ arrived: Promise.withResolvers(), release: Promise.withResolvers() }));
@@ -465,6 +500,7 @@ test("thread start rechecks trust on a headless turn before creating a thread", 
       return "The thread was not started.";
     }
     assert.ok(turn.tools.includes("thread_start") && !turn.tools.includes("thread_open"));
+    assert.doesNotMatch(turn.prompt, /first call thread_start, then pass the returned threadId/);
     seen.resolve();
     await release.promise;
     return [call("thread_start", { prompt: "This must never run." })];

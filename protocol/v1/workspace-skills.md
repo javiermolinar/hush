@@ -29,4 +29,4 @@ resource discovery or changes core v1.
   resolves and validates the name in the current scope at admission. Merely
   listing a skill or copying its name into a draft never starts work.
 
-See [standalone skill discovery](../../backend/README.md#standalone-skills).
+See [standalone skill discovery](../../docs/agent-tools.md#prompt-context-and-skills).

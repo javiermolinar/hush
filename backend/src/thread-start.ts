@@ -1,7 +1,6 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
 import type { Context } from "@earendil-works/chord/context";
-import { AgentDoc, configure, defineDoc, defineDocFamily, defineExtension, defineTool, GenerationTask, hook, LiveDoc, ToolTask, UserEntry,
+import { AgentDoc, configure, defineDoc, defineDocFamily, defineExtension, defineTool, LiveDoc, ToolTask, UserEntry,
   type AgentChange, type ConversationId, type Cursor, type EntryId, type Harness, type SubmissionId, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { environmentInputKind } from "../../server/src/client-environment.js";
 import type { NativeHost } from "../../server/src/durable.js";
@@ -52,8 +51,15 @@ async function placedInput(tx: Tx, owner: ConversationId, caller: { tool: TaskId
   if (source?.type !== "input" || source.status !== "placed" || source.conversationId !== owner) return;
   if (source.requestId === threadStartRequest && (await tx.doc(StartedThread, owner)).first?.submission === source.id) return;
   const entry = await tx.entry(source.entry);
-  if (entry?.conversationId === owner && (UserEntry.is(entry) || entry.kind === environmentInputKind) && !await paneOnlyTurn(tx, owner))
+  if (entry?.conversationId === owner && (UserEntry.is(entry) || entry.kind === environmentInputKind))
     return { id: source.id, entry: source.entry };
+}
+
+// The request hook has already excluded pane-only turns. An existing
+// reservation hides the tool on the next round, not within an in-flight one.
+export async function canOfferThreadStart(tx: Tx, owner: ConversationId, generation: TaskId) {
+  const input = await placedInput(tx, owner, { generation });
+  return input !== undefined && !(await tx.doc(Starts, owner, String(input.id), null)).start;
 }
 
 const result = (value: object, isError = false) => ({ output: [{ type: "text" as const, text: JSON.stringify(value) }], isError });
@@ -102,15 +108,15 @@ export type ThreadStartDeps = {
   routing?: PaneRouting;
 };
 
-const moveHint = "A thread works in one checkout. To work in another checkout, do not cd in shell commands: call thread_start with " +
+export const threadMoveHint = "A thread works in one checkout. To work in another checkout, do not cd in shell commands: call thread_start with " +
   `worktree ("${newWorktree}" creates a checkout from committed HEAD; a branch name selects an existing trusted checkout of this repository) ` +
-  "and history: true to move this conversation there. Hush switches the user to the new thread. Uncommitted changes are not copied.";
+  "and history: true to move this conversation there. Hush tries to focus the new thread through an eligible submitting TUI. Uncommitted changes are not copied.";
 
 export function threadStart({ harness, policy, trust, defaults, requireModel, worktrees, routing }: ThreadStartDeps) {
   return defineExtension({ name: "hush-thread-start", tools: [defineTool({ name: threadStartName,
     description: "When asked to start work in a separate conversation, create a durable thread and submit a self-contained first prompt. " +
       `Omit worktree for the current checkout; worktree "${newWorktree}" creates a checkout from committed HEAD; a branch name selects an existing ` +
-      "trusted checkout of this repository. history: true continues this conversation there (a move) and switches the user to it. Returns " +
+      "trusted checkout of this repository. history: true continues this conversation there and tries to focus it in the submitting TUI. Returns " +
       "threadId and submissionId after admission; does not wait. For a delegated subtask that returns to this turn, use subagent instead.",
     callers: ["model"], replay: "unsafe", executionMode: "sequential", outputLimits: { maxBytes: 1024, maxLines: 1 },
     parameters: { type: "object", properties: { prompt: { type: "string", minLength: 1, maxLength: maxPrompt },
@@ -122,7 +128,7 @@ export function threadStart({ harness, policy, trust, defaults, requireModel, wo
       if (worktree !== undefined && !validBranch(worktree))
         return failure(`The worktree must be "${newWorktree}" or a branch name without spaces of at most 255 bytes.`);
       const owner = api.conversationId, caller = { tool: api.taskId }, signal = ctx.abortSignal ?? new AbortController().signal;
-      const input = await api.commit(tx => placedInput(tx, owner, caller), ctx);
+      const input = await api.commit(async tx => !await paneOnlyTurn(tx, owner) ? placedInput(tx, owner, caller) : undefined, ctx);
       if (input === undefined) return failure("Starting a thread requires an ordinary placed user input.");
       const source = await policy.threadStartWorkspace(api, ctx);
       if (!source) return failure("The current checkout is not authorized for a new thread.");
@@ -147,7 +153,7 @@ export function threadStart({ harness, policy, trust, defaults, requireModel, wo
       }
       ctx.abortSignal?.throwIfAborted();
       const authorized = async (tx: Tx) => (await placedInput(tx, owner, caller))?.id === input.id &&
-        await policy.confirmDefaultWorkspace(tx, api, source, ctx);
+        !await paneOnlyTurn(tx, owner) && await policy.confirmDefaultWorkspace(tx, api, source, ctx);
       // Durable needs a committed conversation handle before it can admit
       // input. Reserve exactly one ID per source input, never a replacement.
       const allocate = (cwd: string, checkout?: Checkout & { repository: string }) => api.commit(async tx => {
@@ -250,26 +256,7 @@ export function threadStart({ harness, policy, trust, defaults, requireModel, wo
         return failure("Could not confirm the first submission. Check this thread before starting another.", reserved.child);
       }
     },
-  })], hooks: [hook(GenerationTask, { async beforeRequest({ messages }, api, ctx) {
-    const tools = getCurrentTools(messages);
-    if (!tools.some(t => t.name === threadStartName)) return;
-    const index = messages.findLastIndex(m => m.role === "system"), system = messages[index];
-    if (system?.role !== "system") return;
-    const allowed = await harness().commit(async tx => {
-      const input = await placedInput(tx, api.conversationId, { generation: api.taskId });
-      return input !== undefined && !(await tx.doc(Starts, api.conversationId, String(input.id), null)).start;
-    }, ctx);
-    if (allowed) {
-      const profile = await policy.prepare(api.conversationId, api.taskId, ctx);
-      if (profile.kind === "default" && profile.workspace !== null) {
-        const open = tools.some(t => t.name === "thread_open")
-          ? " If the user asks to start work in a fresh thread and open it without moving this conversation, first call thread_start, then pass the returned threadId to thread_open." : "";
-        return { messages: messages.with(index, { ...system, sections: { ...system.sections, hushThreadStart: moveHint + open } }) };
-      }
-    }
-    return { messages: messages.with(index, { ...system, toolsAdded: system.toolsAdded?.filter(t => t.name !== threadStartName),
-      toolsRemoved: [...system.toolsRemoved ?? [], { name: threadStartName }] }) };
-  } })] });
+  })] });
 }
 
 function receipt(start: Start, submission: SubmissionId, uncommitted?: number, opened?: boolean | "unknown") {

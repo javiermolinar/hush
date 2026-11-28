@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { lstat, mkdir, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { validPlanCheckoutPath } from "../../server/src/plan.js";
@@ -7,7 +7,6 @@ import { discoverGitWorkspace, workspaceGit, type DirectoryIdentity, type Worksp
 
 export type ManagedCheckout = { cwd: string; branch: string; repository: string };
 export type PlannedCheckout = ManagedCheckout & { root: string; head: string };
-export type PlanWorktreeIdentity = { directory: string; git: string };
 // Every caller publishes its thread before Git writes anything, so a failed
 // or interrupted checkout always has a thread to find it by.
 type Reservation = {
@@ -23,28 +22,15 @@ const directoryKey = ({ path, device, inode, birth }: DirectoryIdentity) => `${p
 const slug = (label: string | undefined) => label?.normalize("NFKD").toLowerCase().replace(/[^a-z0-9]+/g, "-")
   .replace(/^-|-$/g, "").slice(0, 40).replace(/-$/, "");
 
-async function verifyCheckout({ cwd, root, branch, head }: PlannedCheckout, signal: AbortSignal, source?: DirectoryIdentity) {
+async function verifyCheckout({ cwd, root, branch, head }: PlannedCheckout, signal: AbortSignal, source: DirectoryIdentity) {
   try {
     const git = await discoverGitWorkspace(cwd, signal);
     if (git.cwd.path !== cwd || git.root.path !== root || git.gitDir.path === git.path ||
-        source && directoryKey(git) !== directoryKey(source)) return;
+        directoryKey(git) !== directoryKey(source)) return;
     if (await workspaceGit(cwd, signal, "symbolic-ref", "HEAD") !== `refs/heads/${branch}\n` ||
         await workspaceGit(cwd, signal, "rev-parse", "--verify", "HEAD^{commit}") !== `${head}\n`) return;
-    const identity: PlanWorktreeIdentity = { directory: `${git.cwd.device}:${git.cwd.inode}:${git.cwd.birth}`, git: createHash("sha256")
-      .update(JSON.stringify([git.cwd, git.root, git.gitDir, git].map(directoryKey))).digest("hex") };
-    return { identity, directory: git.cwd };
+    return git.cwd;
   } catch { signal.throwIfAborted(); }
-}
-
-export async function planWorktreeIdentity(checkout: PlannedCheckout, signal: AbortSignal,
-    source?: DirectoryIdentity): Promise<PlanWorktreeIdentity | undefined> {
-  return (await verifyCheckout(checkout, signal, source))?.identity;
-}
-
-export async function checkoutIdentity(cwd: string) {
-  const info = await lstat(cwd, { bigint: true }).catch(() => undefined);
-  if (!info?.isDirectory() || await realpath(cwd).catch(() => undefined) !== cwd) return;
-  return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
 }
 
 const within = (parent: string, path: string) => {
@@ -95,7 +81,7 @@ export class ThreadWorktrees {
 
   constructor(private readonly dataDir: string, private readonly workspaceTrust: WorkspaceTrust) {}
 
-  async create(workspace: string, signal: AbortSignal, plan: Reservation): Promise<PlannedCheckout & { identity: PlanWorktreeIdentity }> {
+  async create(workspace: string, signal: AbortSignal, plan: Reservation): Promise<PlannedCheckout> {
     if (this.#active >= 4) throw new WireError("limit");
     this.#active++;
     try {
@@ -156,10 +142,10 @@ export class ThreadWorktrees {
       // the directory just verified, not whatever the path names by now.
       await this.workspaceTrust.withGit(workspace, write, async () => {
         await sourceGrant();
-        await this.workspaceTrust.grantIdentity(verified.directory, write);
+        await this.workspaceTrust.grantIdentity(verified, write);
       }, identity);
       await plan.created?.(allocation);
-      return { ...allocation, identity: verified.identity };
+      return allocation;
     } catch (error) {
       signal.throwIfAborted();
       // No stderr or local git configuration on the wire.

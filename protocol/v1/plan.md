@@ -29,23 +29,10 @@ replaces `plan:1`, `planWorkspace:1`, `planChat:1`, `planChatActivity:1`,
 
 ## Save from chat
 
-Ask for a plan in any words. Every ordinary turn with a trusted workspace
-offers three model tools alongside its normal tools:
-
-- `plan_save({ planId?, baseRevision, title, steps })` saves a new plan
-  (`baseRevision` 0, no `planId`) in the thread's workspace, or a revision of
-  one. A revision must name the current revision; a stale one fails without
-  changing the plan. A closed plan cannot be revised.
-- `plan_read({ planId? })` reads a plan with its statuses, or without
-  `planId` lists the workspace's plans.
-- `plan_report({ steps })` records `done` or `blocked` for steps selected in
-  the current run. It fails outside a run, for unselected steps, and for
-  `blocked` on a done step.
-
-Saving a plan or opening `/plan` does not authorize implementation, and the
-model is told not to start the work unless asked. There are no drafts,
-previews or restricted planning turns. Earlier preview entries stay readable
-as text.
+An ordinary trusted turn offers `plan_read` and `plan_save`; only a plan run
+is offered `plan_report`. See the [model tool calls](../../docs/agent-tools.md#thread-and-plan-tools).
+Saving does not authorize implementation. Earlier preview entries remain
+readable, but there is no current draft or restricted planning turn.
 
 ## Runs
 
@@ -53,9 +40,9 @@ A run selects steps of one revision and submits one turn for them. The turn's
 input is a `hush.plan.chat` entry whose display text is
 `Plan run · rN · Title · K steps`; the model sees the whole plan with statuses
 and the selected IDs. The model works inline steps itself, calls `subagent`
-with `{ step }` for delegated ones, and reports with `plan_report`. A step the
-turn does not report stays `pending`. A delegate's result is input to the
-report, not the status itself.
+with `{ step }` for delegated ones, and reports with `plan_report`. An
+unreported step has no outcome for that run and keeps its prior plan status.
+A delegate's result is input to the report, not the status itself.
 
 - **Run here** (`run`) submits the turn in a thread of the plan's workspace. It
   queues behind a busy turn and continues that thread's conversation.
@@ -89,24 +76,13 @@ delete it.
 Plans are global so they stay discoverable: the list covers every workspace,
 the caller's workspace first, open plans before closed ones. `list`, `get`,
 `history` and `close` name a directory (`cwd`) that must be trusted; it
-authorizes the read, not a run. `activity` is keyed by thread instead, like
-core `history`, and returns only that thread's own run. Running needs a thread
-in the plan's workspace or `runInWorktree`.
+authorizes browsing, not a run. Closing or reopening requires the plan's own
+workspace. `activity` is keyed by thread instead, like core `history`. Run
+here uses a thread whose effective working directory is the plan's workspace;
+`runInWorktree` creates a new thread from a source in that workspace.
 
-## TUI
-
-`/plan` (`ctrl+x i n`) opens the plan list. Enter opens a plan; `h` shows its
-run history; `c` closes or reopens a plan of this workspace. In a plan, Space
-selects steps (none selected means the focused step), Enter runs them here and
-`w` runs them in a new worktree, which switches to the new thread. `tab` shows
-details: the prompt, prerequisites, delegate specification, active run and
-blocked reason. Enter in history opens the run's thread. A plan from another
-workspace opens read-only. Without a thread, Run here creates one in the
-launch directory and keeps the composer draft.
-
-While a thread has an active run, a strip above the prompt shows the selected
-steps (`✓` done, `⏸` blocked, `●` working), the count done and the turn's
-state; `↑` peeks at the steps and Enter opens the plan.
+See [TUI work views](../../docs/tui.md#work-views) for controls and
+[Thread model](../../docs/thread-model.md#plans) for plan and thread semantics.
 
 ## Wire operations
 
@@ -137,7 +113,10 @@ connection.
   `finished` or `failed`. `outcomes` are `{ stepId, status, detail }`.
 - `ActivityRun` is the thread's oldest active run, or else its last one: a
   `RunRecord` with `planId`, `title` and its selected `steps` (`{ id, title,
-  status, reason? }`). A fork starts with none.
+  status, reason? }`). Titles come from the run's pinned revision and statuses
+  from its own outcomes. An unreported step displays as `pending` in this
+  activity view without changing its plan status. Another run does not
+  change this report. A fork starts with no activity.
 - `runInWorktree` from a launch directory may stage a `model` and
   `thinkingLevel`, supplied together; otherwise the thread's or the host's
   defaults apply.

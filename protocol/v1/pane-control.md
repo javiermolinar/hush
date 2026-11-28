@@ -1,6 +1,6 @@
 # Interactive view routing (`paneControl:1` and `paneControl:2`)
 
-This optional capability routes a [pane operation](../../docs/pane-contract.md)
+This optional capability routes a [pane operation](../../docs/agent-tools.md#pane-and-thread-view-tools)
 back to the interactive client. Negotiation alone does not authorize a command.
 Negotiate it independently of `clientEnvironment`.
 The reference client offers it on its command connection only. Version 1
@@ -81,7 +81,7 @@ and no later than any active input's lease. The request has one of these shapes:
 
 | `op` | Other fields |
 | --- | --- |
-| `open` | `placement`, `dir` and `directory` from the authorized host, and `launch` as in the pane contract |
+| `open` | `placement`, `dir` and `directory` from the authorized host, and `launch` as in [Agent tools](../../docs/agent-tools.md#pane-and-thread-view-tools) |
 | `list` | None |
 | `focus` | `pane` (Hush handle) |
 | `read` | `pane` and `lines` (1–200) |
@@ -101,8 +101,8 @@ accepts it. A confirmed `thread_open` echoes `threadId` and `where`.
 Dispatch occurs off the protocol reader and TUI loop. The client replies via
 `ext.paneControl.result` with `{callId, result}` on the **same connection**.
 `callId` is the push frame's `id`, distinct from the request's correlation ID.
-A confirmed result has the payload defined by the pane contract; nonconfirmed
-results carry only `outcome`. Pane handles are `hp_` followed by 26 Base32
+A confirmed result has the [tool result payload](../../docs/agent-tools.md#pane-and-thread-view-tools);
+nonconfirmed results carry only `outcome`. Pane handles are `hp_` followed by 26 Base32
 characters (`A`–`Z`, `2`–`7`). Handles and readback grants are issued per
 connection. Native errors and identities never travel in these replies.
 An empty acknowledgement means the result message was handled, not that an

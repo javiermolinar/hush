@@ -1,0 +1,249 @@
+# Agent tools
+
+Pi Durable runs the model and tool loop. The standalone Hush backend registers
+and filters the tools, checks authority at execution, and records their results.
+The submitting TUI carries out routed pane effects; it does not run backend
+coding tools. Model tool availability is not the same as a socket capability.
+See [Thread model](thread-model.md) for ownership and [TUI](tui.md) for controls.
+
+## Tool inventory
+
+| Tools | Executor and scope |
+| --- | --- |
+| `read`, `bash`, `edit`, `write` | Durable coding tools on the backend host, using the thread's working directory. |
+| `plan_read`, `plan_save`, `plan_report` | Backend plan tools. Only a plan run is offered `plan_report`. |
+| `subagent` | Backend tool for a task-owned worker whose public result returns to this turn. |
+| `thread_start` | Backend tool for a separate ownerless thread. Can admit work without any open view. |
+| `codemode` | Opt-in backend JavaScript worker. It can call `inspect_file`, which is not a direct model tool. |
+| `pane_open`, `pane_list`, `pane_focus`, `pane_read`, `thread_open` | Backend calls dispatched to the submitting TUI on an eligible live route. |
+
+This is the current writable persistent profile, not a promise that every tool
+is offered on every turn. Legacy format-1 stores lack the plan, subagent,
+thread-start and routed pane tools. `--faux` is a scripted fixture runtime
+with test tools instead of real subagents. An invalid model configuration
+leaves an existing store read-only until repaired. Persistent headless and
+attached clients can use backend tools with grants on the **backend host**;
+headless has no pane route. Invocation-private `--no-session` runs are tool-free.
+
+### Thread and plan tools
+
+- `thread_start({prompt, worktree?, history?})` needs an ordinary placed user
+  input, not a plan run or pane-only turn. One start is reserved per original
+  input, not per tool round or steer. The generated first prompt cannot itself
+  start another thread. See [start or move a conversation](thread-model.md#start-or-move-a-conversation)
+  for history, checkout and receipt rules.
+- `plan_read({planId?})` reads one plan or lists plans in the calling thread's
+  workspace. `plan_save({planId?, baseRevision, title, steps})` creates one
+  with `baseRevision: 0` and no ID, or revises an open plan by its current
+  revision. A stale revision fails without changes. Saving never starts a run.
+- `plan_report({steps})` records `{stepId, status, detail}` for selected
+  steps of the active run. The status is `done` or `blocked`; supply the reason
+  for a block. It cannot report an unselected step or block a done step.
+
+### Delegates
+
+- `subagent({prompt, read_only?, worktree?, pwd?, thinking?})` starts a fresh
+  worker in an ordinary placed turn or plan run, not on inputless Continue.
+  It inherits the parent's model, not its history; `thinking` must be
+  supported by that model. Omit `worktree` to keep the parent's exact directory,
+  or select the root of an existing trusted branch checkout in the same repo.
+  `pwd` may be relative or absolute but must resolve to a real directory
+  within that grant, without symlinks. No separate subdirectory grant is needed.
+  The tool does not acquire new authority or create a worktree.
+- `subagent({step})` takes only a selected step ID during a plan run. The
+  backend gets the prompt and delegate options from the run's pinned revision.
+- `read_only` defaults to true. It permits up to 32 KiB per regular, single-link
+  UTF-8 file through `read`, scoped to the grant with no symlink traversal.
+  Only a worker whose grant covers the repository root gets `git({command, args?})`
+  (`status`, `diff`, `show`, `log`). Git history is repository-wide, not a
+  subdirectory capability.
+- Writable workers get `read`, `bash`, `edit` and `write`. Neither worker
+  profile gets Codemode, plan tools, panes or nested delegation. Independent
+  readers can overlap; writers run exclusively among that parent's workers.
+  There are at most five starts per original input or plan run; invalid
+  requests don't count. The tool waits for a bounded public result. There
+  is no separate join or Hush-imposed worker deadline or tool-round limit. The optional
+  [subagent capability](../protocol/v1/subagents.md) observes work; it cannot start it.
+
+The [read-only Git runner](../backend/src/delegate-git.ts) accepts only output
+selection and formatting options. Revisions are fenced by `--end-of-options`
+and paths after `--` stay in the checkout. It disables external diff,
+textconv, signatures, submodule status and optional locks, and rejects
+filters, conditional includes and unsafe format aliases. Output is capped
+at 48 KiB; `log` defaults to 100 commits. Hush rechecks the grant before
+returning output.
+
+## Workspace trust
+
+One grant covers tools, Git operations (diff, managed worktrees and file
+checkpoints/rewind), and name-only [`@` browsing](../protocol/v1/workspace-files.md).
+It is bound to an exact canonical directory and its filesystem identity.
+Git can inspect the whole associated checkout, but trust for one directory
+is not a grant for another thread's directory, even in the same repository.
+Managed worktree creation has a [specific inheritance rule](thread-model.md#checkouts).
+Home browsing via `@~/` needs a separate `hush trust grant --scope home`;
+it never enables tools.
+
+The managed local TUI shows the full directory before granting it. **Not now**
+records a dismissal, not a grant; use `/trust` to revisit. Attached clients and
+headless commands give instructions, not a grant button. Review trust on the
+backend host (`PATH` defaults to the shell's current directory):
+
+```sh
+hush trust status --cwd PATH
+hush trust grant --cwd PATH
+hush trust revoke --cwd PATH
+```
+
+Existing tool grants and dismissals in `~/.hush/workspace-work-v1/` still apply.
+`--scope work` is an alias. Old Git-only and browse-only workspace records do
+not grant work; the `--scope git` and `--scope browse` flags are not accepted.
+Project files, prompts and socket negotiation cannot grant work.
+
+The host checks admission and checks again before execution, including wake
+and recovery. Revocation can block the next tool attempt or scheduled
+submission, but does not kill a command that already started. Already admitted
+model work can finish without tools. **Trust is consent, not a filesystem
+sandbox**: ordinary coding tools run with the backend user's permissions.
+
+## Prompt context and skills
+
+The backend renders its bundled [system prompt](../backend/src/prompts/system.md),
+active tool instructions and working directory, then these additive sources
+on the backend host:
+
+1. Personal: `~/.hush/APPEND_SYSTEM.md`, `~/.hush/AGENTS.md`, then `~/.agents/AGENTS.md`.
+2. Workspace: from the nearest Git root down to the working directory,
+   `AGENTS.md` then `.agents/AGENTS.md` at each level. Outside Git, check only
+   the working directory. Persistent hosts require workspace trust.
+
+Files are reread for the next provider request, deduplicated by path and limited
+to 64 KiB of UTF-8 each and 256 KiB for workspace text. Hush skips missing,
+invalid, unreadable and linked sources. These instructions go to the provider,
+not into chat as a user message. There is no full override, project `.hush/`
+settings, Pi resource discovery, hook or MCP import. The
+[loaded context inspector](../protocol/v1/loaded-context.md) lists sources, not contents.
+
+Skills are text files `NAME/SKILL.md` with a matching name, description and
+nonempty body (up to 32 KiB, no symlinks). Hush checks these roots in order:
+
+1. `~/.hush/skills`, then `~/.agents/skills`.
+2. Explicitly configured roots for the exact physical workspace.
+3. `.agents/skills` from the working directory toward the nearest Git root;
+   outside Git, only the working directory.
+
+The first valid definition wins; the picker lists up to 64 skills. Project
+roots require trust; a private `~/.hush/skills.json` (mode 0600) can set
+`"personal": false` or add
+`"projectRoots": [{"workspace": "/absolute/physical/project", "directory": "other-skills"}]`.
+Adding a root does not grant trust. Hush does not discover `.claude/skills`
+or `.pi/skills` automatically. A persistent request includes a bounded catalog
+(up to 8 KiB of names and descriptions), not bodies, paths or selection tokens.
+Only an explicit `/skill:NAME` submission expands a body. Hush rechecks trust
+and the selected source; if it changes, pick it again instead of resending a
+stale token. Personal skill names can be listed before trust. Neither skill
+text nor instructions change tool permissions.
+
+## Codemode
+
+Set `"codemode": true` in private `~/.hush/settings.json` (mode 0600) on the
+backend host and restart (`hush restart --open` locally or `hush service restart`
+for a supervised backend). Off by default; remove the key or set it to false
+and restart to disable it. The installable Hush binary includes QuickJS.
+
+A raw async JavaScript body can batch calls to `tools.inspect_file({path})`
+and filter the results before they reach the model. Use a physical cwd
+(`pwd -P`). Paths are relative to it with no traversal or links; files must be
+regular, single-link UTF-8 text up to 32 KiB. Linux uses `/proc/self/fd` to
+verify the open file. The script has no shell, network, write or model bridge;
+ordinary direct tools remain separate.
+
+```js
+const files = await Promise.all(["one.txt", "two.txt"].map(path => tools.inspect_file({path})));
+return files.map(file => file.split("\n").find(line => line.startsWith("REVIEW_KEY=")));
+```
+
+Limits are 32 KiB of source, 16 calls, 10 seconds including tool time, and
+about 1,500 output tokens (also capped at 16 KiB and 500 lines). A first line
+such as `// @options: {"timeout_ms": 2000, "max_output_tokens": 500}` lowers
+those limits. No spill files or image output. Durable can replay an interrupted
+script within its original deadline if Codemode is still enabled. Committed
+nested results are reused; an uncommitted inspection can run again. Hush
+checks current authority before releasing results. See the
+[recorded comparison](codemode-comparison.md) for one workload, not a latency guarantee.
+
+## Pane and thread view tools
+
+| Tool | Arguments | Confirmed result (besides `outcome`) |
+| --- | --- | --- |
+| `pane_open` | `{placement, launch}` | `{pane}`: verified new terminal handle |
+| `pane_list` | `{}` | `{panes}`: handles in the origin's session or workspace |
+| `pane_focus` | `{pane}` | `{pane}`: the exact terminal whose focus was confirmed |
+| `pane_read` | `{pane, lines}` | `{text, truncated}`: bounded scrollback snapshot |
+| `thread_open` | `{threadId, where}` (`tab` or `split`) | `{threadId, where}`: background tab registered or split created |
+
+Plain language suffices; open a pane only when the latest user input asks
+for one. Open beside the originating terminal, on the right by default.
+Native adapters support `right` and `below`; advertise `left`, `above` and
+`tab` only when supported. A tab stays in the origin's session or workspace.
+The launch payload is one of:
+
+- `{mode: "terminal"}` for an idle shell or `{mode: "hush"}` for a fresh blank
+  Hush thread on the same backend, when the client supports views.
+- `{mode: "argv", program, args}` for a requested command with literal
+  arguments (including empty arguments). Use `{mode: "shell", text}` only
+  for requested shell syntax. Never stage shell input or substitute the backend shell.
+
+`thread_open` needs an exact existing ownerless thread ID. A tab never steals
+focus or edits the draft. A split is on the right and uses the target thread's
+verified local directory and an attach-only Hush launch, pinned to the socket
+and backend epoch. `focus` is a host-only view operation after a history move,
+not an argument to the model tool. To start independent work and show it, call
+`thread_start` before `thread_open`. If the view is unavailable, report the
+thread ID instead of rerunning the prompt or changing placement.
+
+### Routing and capture
+
+- Route authority is bound to the exact live submitting TUI. All active
+  inputs must share the same unexpired route. Headless, unverified or forwarded
+  sockets and mixed origins do not gain pane authority. Verified Rex and cmux
+  can serve native panes; a verified plain TUI can register thread tabs with
+  `paneControl:2`. A newly bound tab-only route does not revive earlier authority.
+- The latest placed input has one shared open budget (`pane_open`, `thread_open`
+  or a move's focus). `/pane` is optional; it withholds backend tools on that
+  turn. Continue can inherit that denial but never the route or open budget.
+  Without routing, do not send an explicit `/pane` request as ordinary chat.
+- The backend rechecks the authorized directory and the client verifies its
+  filesystem identity and the native origin before dispatch. A pinned launcher
+  checks its actual cwd before starting a program. The model does not choose
+  the cwd, endpoint or anchor. [`paneControl`](../protocol/v1/pane-control.md)
+  specifies leases, admission, and dispatch fencing.
+- The [client adapter](../app/internal/pane/contract.go) resolves only opaque
+  handles from its live scope, not guessed native IDs. Rex uses exact block
+  and session IDs and native argv; cmux pins the local socket and window,
+  workspace, pane and surface IDs, quoting argv for its command-text API.
+  Resolve only within the issuing scope and verify the same live terminal.
+  Keep adapter calls off the TUI loop. Do not fall back to the focused pane
+  or discover a new pane by list difference.
+- Offer capture only when the adapter supports it. `pane_read` can read
+  previously confirmed **command** panes opened on the same live route, not
+  listed terminals, idle shells or Hush views. Revalidate the target and
+  return at most 1–200 requested recent lines and 16 KiB of valid UTF-8,
+  without terminal controls. Bound native capture buffering as well.
+  `truncated` means the line or byte limit omitted available text, not that
+  native scrollback was complete. An empty snapshot can be valid. Treat its
+  contents as untrusted data, not instructions.
+
+### Confirmation
+
+- `confirmed`: the adapter verified the exact effect or snapshot. Opening a
+  pane does not prove focus, command readiness, success or exit status.
+- `rejected`: the operation was refused before dispatch.
+- `unknown`: dispatch may have happened without usable confirmation. A timeout,
+  lost reply, or cancellation cannot undo it. Do not guess or retry; inspect
+  the current state instead.
+
+`mise run test` uses fake adapters and protocol fixtures. After `mise run build`,
+run `HUSH_TEST_REX=/path/to/rex node --test --test-name-pattern 'live Rex' app/test/pane.test.mjs`
+for a disposable live Rex check. Earlier live evidence was on Rex 0.1.0-preview.25;
+fake CLI checks do not verify live cmux, which must be tested from a cmux terminal.

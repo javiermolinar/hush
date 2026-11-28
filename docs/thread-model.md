@@ -1,168 +1,137 @@
 # Thread model
 
-Hush models work as Pi Durable conversations. This document records the target design and the
-migration order. It describes a direction, not shipped behavior; the protocol documents under
-[`protocol/v1`](../protocol/v1/README.md) remain the contract until each phase lands.
+A thread is the unit of durable work. Pi Durable stores conversations, inputs,
+transcript entries and tasks. Hush gives ownerless conversations a directory,
+views and a tool policy. See [Agent tools](agent-tools.md) for what the model
+can do, [TUI](tui.md) for controls, and [protocol v1](../protocol/v1/README.md)
+for the wire contract.
 
-## Concepts
-
-| Concept | What it is |
+| Concept | Meaning |
 | --- | --- |
-| Thread | An ownerless conversation. Users talk to it and can open, fork and archive it. |
-| Turn | One run in a thread. Work happens in turns. |
-| Delegate | A conversation owned by a turn. It is hidden from core thread reads, and its result returns to that turn. |
-| Review | A read-only delegate. |
-| Plan | A global document with numbered revisions. Threads refer to plans; plans never own threads. |
-| Plan step | A description of work with a status and an optional delegate specification. |
+| Thread | An ownerless conversation with a fixed backend working directory. It can be opened, forked or archived. |
+| Turn | A run in a thread. It can take more than one placed input, as when a user steers it. |
+| Delegate | A fresh conversation owned by a worker task under the calling tool. Its result returns to the parent turn. A code review uses a read-only delegate. |
+| Plan | A store-wide document with numbered revisions and a workspace. A thread can run its steps; a plan never owns a thread. |
+| View | A TUI tab, split or other client attached to a thread. A view is not a thread owner or a run. |
 
-`thread_start` and `w` (run a plan selection in a new worktree) create new ownerless threads. They
-are independent work, not delegates.
+## History, views and discovery
 
-Delegates stay hidden by design. Core history exposes reasoning and tool arguments, a delegate's tool
-profile is bound to its owner, and accepting input would keep the owning turn busy. To continue from a
-delegate's result, start or fork a thread.
-
-## Delegate
-
-```
-delegate({ prompt, pwd?, read_only = true, worktree?, thinking?, step? })
-```
-
-- The child starts in the parent's authorized workspace, or at the root of an existing trusted
-  worktree of the same repository. `pwd` must stay inside that checkout. A delegate never acquires a
-  new trust grant.
-- `read_only` workers get `read` and, when their grant covers the repository root, a read-only Git
-  tool (`diff`, `show`, `log`, `status`) bound to the checkout. Git history covers the whole
-  repository, so a subdirectory grant gets no Git. Writable workers get the normal coding tools.
-- `thinking` overrides the parent's thinking level, validated against the parent's model.
-- `step` names a step of the plan selected for the current run. The backend fills the prompt,
-  `read_only`, `worktree`, `pwd` and `thinking` from the pinned revision, so the model cannot change a
-  step's specification. `step` cannot be combined with the other fields.
-- Delegates keep the current subagent rules: at most five starts per turn, including retries and plan
-  runs; no nested delegation; writers run one at a time; aborting the parent stops the child; and a
-  restart does not replay interrupted work. Five results bound what returns to the parent's context.
-
-The tool keeps the name `subagent` and the `subagents:2` capability. Renaming would change stored tool
-names and the wire without changing behavior.
-
-## Plans
-
-A step has:
-
-```
-{ id, title, prompt, requires?, delegate?, status, reason? }
-```
-
-- A step without `delegate` runs inline in the thread's turn. A review step is a step with
-  `delegate: { read_only: true }`.
-- `status` is `pending`, `done` or `blocked`. `blocked` carries a reason.
-  - `done` is final. To redo work, revise the plan with a new step ID. Editing a done step's text does
-    not reset it.
-  - `blocked` is not final. Selecting the step again retries it.
-  - Statuses are keyed by step ID and carry across revisions. A removed step drops its status.
-- A plan is complete when every step is done.
-
-Plans are created and revised by an ordinary tool call in any turn. Plan tools take an explicit plan
-ID; the model can list the workspace's plans to find one. There are no drafts, previews or
-restricted planning turns. Saving a plan does not authorize implementation.
-
-### Runs
-
-- Enter on selected steps submits one model-driven turn in a thread in the plan's workspace, or in a
-  new worktree thread with `w`. The model works inline steps itself and calls `delegate({ step })` for
-  delegated ones.
-- The turn reports `done` or `blocked` only for steps selected in that run. A step without a report
-  stays `pending`. A delegate's outcome is input to that report, not the status itself.
-- A run can select at most five steps with a delegate specification, matching the per-turn start
-  limit. Inline steps' own delegates and retries share that limit; a step that cannot start stays
-  `pending`.
-- A step can be in at most one active run. A selection that includes a step already being worked on
-  is rejected. The UI derives "running" from the active run record; it is not a status.
-- Each run records `{ thread, submission, stepIds, outcomes }`. History opens the thread.
-
-### Discovery
-
-Plans stay global so they remain discoverable: `/plan` lists plans across workspaces. Running still
-requires a thread in the plan's workspace or a new worktree thread.
+- A submit receipt means the input was admitted, possibly queued. It does not
+  mean the model answered. Track the exact submission to learn its outcome;
+  an idle thread or lost connection is not settlement.
+- Committed history and live state are separate. Core forks inherit an
+  inclusive prefix of history; later entries are independent. Forking a
+  transcript does not snapshot or restore files.
+- Opening or closing a view never submits, stops or deletes work. Archive
+  changes directory visibility only. An archived thread remains attachable
+  by ID; Hush refuses to archive an active run or compaction.
+- The [thread directory](../protocol/v1/thread-directory.md) indexes recent
+  committed chat, not tool output or reasoning. It can group and search
+  linked worktrees and Git subdirectories together using the Git common
+  directory. That group is a browse scope, not a trust grant or a plan workspace.
+- An explicit title wins. By default Hush derives a provisional label from
+  the first prompt and a settled topic from the first completed exchange,
+  without a model call. `--thread-title-model provider/model` (or the same key
+  in backend config) opts into a best-effort title request with bounded prompt
+  and answer excerpts, no tools, instructions or image bytes. A claimed
+  attempt is not replayed after restart.
+- Delegates are not threads the user can attach to or fork. The observer
+  exposes a bounded public log and separate usage, not the child's private
+  reasoning, tool arguments or raw tool output. To continue from findings,
+  use an ownerless thread, not the worker's conversation. Ordinary client
+  disconnection does not cancel work; stopping the parent stops its workers.
+  Interrupted workers are not replayed after a backend restart.
 
 ## Checkouts
 
-A thread lives in exactly one checkout, and its working directory never changes. Working in another
-checkout means working in another thread.
+The thread's working directory stays fixed. A `cd` inside a shell command
+changes neither the thread nor its policy. Working in another checkout means
+using another thread.
 
-- Git review follows the thread's checkout. Before a thread exists, it follows the launch directory:
-  Git calls accept a thread ID or a trusted backend directory, as workspace files already do.
-- `thread_start({ prompt, worktree?, history? })` starts the other thread.
-  - `worktree: "new"` creates a managed checkout from committed `HEAD`, as `/worktree` does, keeping
-    the source's subdirectory. A branch name selects an existing trusted checkout of the same
-    repository; `new` is reserved and cannot name one. Omitting it keeps the current checkout.
-  - `history: true` forks the current conversation at the entry before the current input, with the new
-    checkout as its working directory. Without it the new thread starts empty.
-  - `prompt` becomes the new thread's first input.
-- Moving the conversation to a new worktree is `thread_start({ prompt, worktree: "new", history: true })`
-  followed by opening the new thread. The original thread keeps its history and records a notice that
-  names the new thread.
-- Uncommitted changes are not copied. The tool result says so.
-- The shell is not a sandbox, so `cd` in a command still reaches other directories. It does not move
-  the thread. The model is told to use `thread_start` to work in another checkout.
-- A checkout Hush creates from a trusted source inherits the source's grant for the same directory:
-  `/worktree`, plan `w` and `thread_start({ worktree: "new" })`. Its files are the source's committed
-  `HEAD`, and the agent already had a shell in the source, so it gains no new access. This removes the
-  separate trust step from plan `w`. All three keep the source's subdirectory, which must exist in
-  committed `HEAD`, so the grant keeps its scope. Each reserves its thread before Git writes, and grants
-  only the directory it verified afterwards. Read-only subagents can read managed checkouts even though
-  they live in the backend's data directory.
-- A move (`history: true`) opens and focuses the new thread through the submitting TUI's pane route.
-  `thread_open` stays background-only. Without a route, for example on a headless turn, the receipt
-  has no `opened` field and the thread stays unopened. A declined open reports `opened: false`, and an
-  open with an unknown outcome reports `opened: "unknown"`.
-- A move forks at the last entry before the current input that every core reader can see, the same rule
-  as core `thread.fork`. If none turns up within the 2,048 entries core history reads scan, the move
-  fails instead of starting without history. If anything is added to the new thread before its first prompt is admitted,
-  for example because you opened it and typed, the prompt is not submitted. A `worktree` branch must
-  still be checked out when the first prompt is admitted.
+- Git review uses the thread's checkout. With `gitDiff:2`, a verified local
+  launch directory can be reviewed against `HEAD` before the first thread
+  exists. The backend requires the [workspace grant](agent-tools.md#workspace-trust).
+- `/worktree`, `hush thread new --worktree`, plan `w` and
+  `thread_start({worktree: "new", …})` allocate a thread before Git writes.
+  Hush creates a managed worktree under the private data directory on a new
+  `hush/…` branch from committed `HEAD`; it copies no uncommitted changes and
+  does not switch or merge the original checkout. The data directory must be
+  outside the source checkout and its Git directory. The source's subdirectory
+  must exist in `HEAD`. After verifying the new checkout, Hush grants its
+  corresponding directory at the same scope as the source. A failed allocation
+  can leave a thread or checkout to inspect; Hush does not delete it or assume
+  it is safe to reuse. Closing and archiving do not clean it up.
+- A branch name selects an existing checkout of the same repository. Its
+  root needs a separate live grant, and its working files, including
+  uncommitted edits, are already there. Selecting it neither creates nor
+  resets it. `new` is reserved in `thread_start`.
 
-## Removed
+### Start or move a conversation
 
-- Plan review (`planReview:1`).
-- Review delegation: `delegation:1`, `reviewEvidence:1`, `workerActivity:1`, the `hush review` CLI,
-  the `review` pane mode, and the spawn and join tools. Code review becomes a read-only delegate.
-- Scoped runs and `verified`: `s`, the `edit` and `scope` step fields, acceptance scripts and the file
-  helper's plan publication path.
-- Fixture plan runs (`--faux` `!plan-fixture`).
-- Drafts: previews (`planDraft:1`) and the restricted planning turn.
-- Plan bindings: attach, `planWorkspace.use`, fork pins and `hush.plan.pin` entries.
+[`thread_start`](agent-tools.md#thread-and-plan-tools) submits a self-contained
+first prompt to a separate ownerless thread and returns its IDs after
+admission. Omit `worktree` to use the current directory. An ordinary start
+uses host defaults and an empty transcript. `history: true` keeps the current
+model and thinking effort and forks at the entry immediately before the
+triggering input, across fork ancestry. It never includes that input. If
+there is no predecessor, it starts with an empty transcript and the receipt
+omits `history`.
 
-## Phases
+The source transcript records allocation and admission separately. If the new
+thread is used before admission or the selected branch is no longer checked
+out, Hush does not submit the first prompt. Inspect the reported thread before
+trying again. A move attempts to focus the new thread through the submitting
+TUI after admission. Its receipt omits `opened` without an eligible route,
+reports `false` for a declined open and `"unknown"` if it cannot confirm the
+effect. [Opening a view](agent-tools.md#pane-and-thread-view-tools) never retries
+an unknown outcome or resubmits the prompt.
 
-1. **Remove plan review.** Independent of the other phases. Done.
-2. **Delegate.** Make `read_only` default to true, add `pwd` and `thinking`, add the read-only Git tool,
-   and accept plan-run inputs in the turn check. The limit stays five starts per turn. Done. `step` moved
-   to phase 3, which adds the step `delegate` field it reads.
-3. **Plans (`plan:2`).** Step schema, `delegate({ step })`, three statuses, model-driven runs, explicit plan IDs, one active
-   run per step, and removal of drafts, the planning turn, scoped runs, the fixture and bindings.
-   Stored progress maps `verified` and reported `done` to `done`, `blocked` to `blocked`, and `failed`
-   and `incomplete` to `pending`. Stored `edit`, `scope`, `after` and `thinking` fields are read and
-   ignored. Depends on phase 2. Done; see [the plan protocol](../protocol/v1/plan.md).
-4. **Remove review delegation.** Depends on the read-only Git tool from phase 2. Done. Old worker
-   notices stay readable in every client: with no delegation clients left, core history no longer hides
-   any entries.
-5. **TUI cleanup.** One delegate roster, status glyphs that follow [the UI style](ui-style.md), a
-   `UsageChanged` event when only delegate usage changes, and one meaning for extension
-   `Thread.Usage`: the thread's own usage, with delegates' usage in `SubagentUsage`. Done.
-6. **Checkouts.** Git calls accept a thread or a launch directory, and the TUI shows Git before the
-   first thread exists. Checkouts Hush creates inherit the source's grant. `thread_start` gains
-   `worktree` and `history`, a move switches to the new thread, and the model instruction replaces
-   `cd` with `thread_start`. Independent of phases 2–5; runs before phase 2. Done.
+## Checkpoints and schedules
 
-## Compatibility
+Bookmarks identify a transcript entry. A file checkpoint also pins committed
+Git `HEAD`, not uncommitted files. Preview is read-only. Confirmation can fork
+the transcript only or restore files into a **new** checkout; it never resets
+the original. The file rewind path does not inherit a working-directory grant.
+Use the [rewind receipt](../protocol/v1/checkpoints.md) after an interruption;
+a changed or incomplete checkout is left for inspection.
 
-- Removed task kinds keep abort-only definitions for one release so stored tasks drain after a
-  restart instead of reporting a missing definition: `hush.plan-review` v1 (phase 1),
-  `hush.review-worker` (phase 4), and `hush.plan-scoped-run` v1–2 and `hush.plan-fixture-run` v1
-  (phase 3).
-- Old transcript entries (`hush.plan.review`, `hush.worker.notice`) remain readable as display-only
-  text.
-- The TUI and backend always ship together. Removed capabilities need no fallback for older TUIs;
-  after phases 3 and 4, a mismatched TUI loses `/plan` and the review roster rather than receiving
-  partial behavior.
+[Scheduled occurrences](../protocol/v1/scheduling.md) are explicit background
+inputs to a fixed thread. They follow up rather than steer a busy thread. The
+backend must be running to dispatch; a late or unavailable occurrence may
+need a decision. The default late grace is 15 minutes (`--schedule-late-ms N`
+or `"schedule-late-ms"` in backend config). This is not a timer for provider
+retries or tools and does not install an OS service.
+
+## Plans
+
+- Save or revise a plan from chat; saving does not authorize implementation.
+  Revisions are immutable and a save must match the current revision. Each
+  step has a self-contained prompt, optional earlier prerequisites and an
+  optional delegate specification. Prerequisites give context, not an
+  execution gate. A step without a delegate runs inline.
+- The plan workspace is the **effective backend working directory** used at
+  save time. The catalog can show plans across the store, but Run here needs
+  a thread in that exact workspace. A plan in another workspace is read-only
+  there. Run in a new worktree takes a source in the plan workspace and starts
+  an independent thread; it copies neither the transcript nor working edits.
+  Before setup, Hush tries a separate model request with the plan and selected
+  step titles to name the new thread and branch. The plan title is the fallback.
+- One selection submits one turn pinned to a revision. A step can be in only
+  one active selection; running is not a step status. A selection can include
+  at most five delegated steps. Inline delegates and retries share that budget.
+- Step statuses are `pending`, `done` and `blocked` (with a reason). They
+  follow step IDs across revisions; removed steps drop their status. Done is
+  final for a retained ID. Use a new ID to redo it. A plan is complete when
+  every step is done. A blocked step can be selected again.
+- The model reports outcomes for selected steps. A delegate's conclusion is
+  input to the report, not the status itself. An unreported step has no
+  outcome for that run and retains its prior plan status. The run record
+  keeps its own outcomes, revision, thread and submission, even if the plan
+  changes later. Retry an uncertain admission with the same request key and
+  selection. To retry a settled run's unfinished work, reselect the steps;
+  Continue does not replay it.
+
+The [plan protocol](../protocol/v1/plan.md) covers the wire and legacy data
+conversion. There is no current plan-draft mode, thread binding, scoped run
+or separate review workflow. Old plan and review notices remain readable as
+text; retired task definitions let stored work drain without re-executing it.

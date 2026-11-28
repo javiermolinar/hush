@@ -520,20 +520,24 @@ export class Plans implements PlanHost {
         const ref = value.runs[0];
         return ref && h.snapshot(HeadDoc, ref.planId, ctx).then(head => this.#settle(ref.planId, head?.runs.filter(r => r.id === ref.runId) ?? [], abort));
       });
-    const ref = runs.runs[0] ?? runs.last;
-    if (!ref) return { revision: runs.cursor, run: null };
-    const run = await h.commit(async tx => {
+    if (!runs.runs.length && !runs.last) return { revision: runs.cursor, run: null };
+    // Read the current cursor and its record together. The plan head can change
+    // in another thread without changing this thread's run or waking its watch.
+    return h.commit(async tx => {
+      const current = await tx.doc(ThreadRunsDoc, owner);
+      const revision = current.cursor, ref = current.runs[0] ?? current.last;
+      if (!ref) return { revision, run: null };
       const record = (await tx.doc(RunLog, ref.planId, null)).runs.findLast(r => r.id === ref.runId);
-      const head = await tx.doc(HeadDoc, ref.planId, null);
-      if (!record || !head.revision) return null;
+      if (!record) return { revision, run: null };
       const plan = await readDefinition(tx, ref.planId, record.revision);
       const steps = record.stepIds.flatMap(id => {
-        const step = plan.steps.find(s => s.id === id), s = statusOf(head, id);
-        return step ? [{ id, title: step.title, status: s?.status ?? "pending" as const, ...(s?.reason !== undefined && { reason: s.reason }) }] : [];
+        const step = plan.steps.find(s => s.id === id);
+        const outcome = record.outcomes.find(o => o.stepId === id);
+        return step ? [{ id, title: step.title, status: outcome?.status ?? "pending" as const,
+          ...(outcome?.status === "blocked" && { reason: outcome.detail }) }] : [];
       });
-      return { ...copy(record), planId: ref.planId, title: plan.title, steps };
+      return { revision, run: { ...copy(record), planId: ref.planId, title: plan.title, steps } };
     }, ctx);
-    return { revision: runs.cursor, run };
   }
 
   // Selection checks shared by both run forms; the caller holds the head.

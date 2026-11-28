@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { createRegistry, defineTask, Harness, MemoryStorage, ToolResultEntry } from "@earendil-works/pi-durable";
+import { modelToolOffer } from "../../dist/backend/src/model-tools.js";
 import { LocalEnvironment } from "../../dist/backend/src/resources.js";
 import { Subagents } from "../../dist/backend/src/subagents.js";
 import { ToolPolicy } from "../../dist/backend/src/tool-policy.js";
@@ -47,7 +48,8 @@ for (const [name, change, failure] of [
   await grant(target);
 
   const policy = new ToolPolicy(() => h, trust, cwd => cwd ?? repo, [agentDir]);
-  const promptExtension = { name: "fixture-subagent-prompt" }, coding = { name: "fixture-subagent-tools" };
+  const promptExtension = { name: "fixture-subagent-prompt", hooks: [modelToolOffer(() => h, policy)] };
+  const coding = { name: "fixture-subagent-tools" };
   const service = new Subagents(() => h, trust, policy, promptExtension, coding);
   const { definition } = service.extension.tasks[0];
   let child;
@@ -79,7 +81,7 @@ for (const [name, change, failure] of [
   }));
   const storage = new MemoryStorage();
   h = await Harness.open(storage, { models, registry, env: ({ cwd }) => new LocalEnvironment(cwd ?? repo),
-    settings: { extensions: [extension], compaction: { enabled: false }, retry: { enabled: false } } }, ctx);
+    settings: { extensions: [promptExtension, extension], compaction: { enabled: false }, retry: { enabled: false } } }, ctx);
   const parent = await h.root(ctx, { agent: { cwd: repo, model: { provider: "faux", modelId: "faux-1" } } });
   const input = await parent.submit({ type: "input", content: prompt }, ctx);
   assert.equal((await input.wait(ctx)).status, "done");

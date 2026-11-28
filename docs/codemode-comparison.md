@@ -1,8 +1,10 @@
 # Codemode: four independent reads
 
-With `OPENAI_API_KEY` set, run `npm run backend:bundle` and `node backend/bench/codemode.mjs`.
-This makes real provider requests with a generated fixture, not source files from your checkout.
-The optional argument is the number of paired runs (default 3).
+Historical measurements, not a current performance target. The opt-in runner
+[`backend/bench/codemode.mjs`](../backend/bench/codemode.mjs) makes real provider
+requests against generated files. Before rerunning on the current backend,
+the runner needs to grant its temporary workspace in each fresh profile;
+direct Harness submission does not bypass tool-time trust.
 
 Both variants use `openai/gpt-5.4-mini` with thinking `off`, the same Hush base prompt and working
 directory, an empty starting thread, and the same prompt and four 81-line fixture files. The script

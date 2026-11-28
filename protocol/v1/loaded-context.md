@@ -6,7 +6,7 @@ unarchived native thread. Its result is `{sources:[{kind,path}]}` in next-prompt
 order, or `{sources:[]}` when none are eligible. Paths are absolute backend
 paths; do not probe them on the client.
 
-- Version 2 reports the full [instruction source list](../../backend/README.md#standalone-system-prompt):
+- Version 2 reports the full [instruction source list](../../docs/agent-tools.md#prompt-context-and-skills):
   up to three `personal` files (`APPEND_SYSTEM.md` first if present, then the
   personal `AGENTS.md` files), followed by up to 128 `workspace` files. It lists
   direct and `.agents/AGENTS.md` workspace files from the repository boundary

@@ -1,7 +1,6 @@
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
-import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
-import { AgentDoc, AssistantEntry, configure, defineDocFamily, defineExtension, defineTask, defineTool, GenerationTask, hook, LiveDoc,
+import { AgentDoc, AssistantEntry, configure, defineDocFamily, defineExtension, defineTask, defineTool, LiveDoc,
   SubmissionSettled, ToolTask, UsageDoc, UserEntry, type Agent, type ConversationId, type Cursor, type EntryRecord, type Extension, type Harness,
   type SubmissionId, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { environmentInputKind } from "../../server/src/client-environment.js";
@@ -22,7 +21,7 @@ const workerKind = "hush.subagent";
 const maxStarts = 5, maxPrompt = 8192, logBytes = 16 * 1024;
 const childKey = (task: TaskId) => `subagent:${task}`;
 const settledKey = "settled";
-const modelHint = "Use subagent without waiting for the user to ask when delegating a focused task or getting an independent second opinion would improve the answer. " +
+export const subagentHint = "Use subagent without waiting for the user to ask when delegating a focused task or getting an independent second opinion would improve the answer. " +
   "For example, a review might benefit from separate passes on security and design, or from a second look at one risky change. Choose the scope and number of workers based on the task. " +
   "Give it a self-contained prompt. Workers are read-only by default, with file reads and, when the repository root is trusted, read-only Git (status, diff, show, log); " +
   "set read_only: false for work that needs edits or shell tools. Set pwd to start in a subdirectory of the checkout, and thinking to change the reasoning effort. " +
@@ -74,6 +73,10 @@ async function parentTurn(tx: Tx, owner: ConversationId, caller: { tool: TaskId 
   const first = await tx.entry(input.entry);
   if (first?.conversationId !== owner || !UserEntry.is(first) && first.kind !== environmentInputKind && first.kind !== planChatKind) return;
   return { id: input.id, cwd: (await tx.doc(AgentDoc, owner)).cwd };
+}
+
+export async function canOfferSubagent(tx: Tx, owner: ConversationId, generation: TaskId) {
+  return (await parentTurn(tx, owner, { generation })) !== undefined;
 }
 
 function validInput({ prompt, worktree, pwd, thinking }: Input) {
@@ -222,18 +225,7 @@ export class Subagents implements SubagentsHost {
         return result.status === "ok" ? output(text) : output([result.detail, text].filter(Boolean).join("\n"), true);
       },
     });
-    return defineExtension({ name: "hush-subagents", tools: [tool], tasks: [this.#worker], hooks: [
-      hook(GenerationTask, { async beforeRequest({ messages }, api, ctx) {
-        const tools = getCurrentTools(messages);
-        if (!tools.some(t => t.name === subagentToolName)) return;
-        const last = messages.findLastIndex(m => m.role === "system"), msg = messages[last];
-        if (msg?.role !== "system") return;
-        const allowed = await service.harness().commit(tx => parentTurn(tx, api.conversationId, { generation: api.taskId }), ctx);
-        if (allowed) return { messages: messages.with(last, { ...msg, sections: { ...msg.sections, hushSubagents: modelHint } }) };
-        return { messages: messages.with(last, { ...msg, toolsAdded: msg.toolsAdded?.filter(t => t.name !== subagentToolName),
-          toolsRemoved: [...msg.toolsRemoved ?? [], { name: subagentToolName }] }) };
-      } }),
-    ] });
+    return defineExtension({ name: "hush-subagents", tools: [tool], tasks: [this.#worker] });
   }
 
   // Git reads history and objects for the whole repository, so only a grant

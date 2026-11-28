@@ -8,6 +8,7 @@ import { createRegistry, defineExtension, defineTool, Harness, MemoryStorage } f
 import { createCoreServer } from "../../dist/server/src/index.js";
 import { PaneRoutes } from "../../dist/server/src/pane-control.js";
 import { PaneRouting } from "../../dist/backend/src/pane-routing.js";
+import { modelToolOffer } from "../../dist/backend/src/model-tools.js";
 import { paneToolParameters } from "../../dist/backend/src/pane-contract.js";
 import { context } from "../../protocol/v1/native-probe.mjs";
 import { dial } from "../../server/test/client.mjs";
@@ -35,8 +36,9 @@ async function fixture(t) {
   models.setProvider(faux.provider);
   const registry = createRegistry();
   const schema = paneToolParameters({ left: true, above: true, tabs: true, read: true });
-  let h;
-  const ext = defineExtension({ name: "fixture-pane-route", hooks: [routing.gate(() => h)], tools: Object.entries(schema).map(
+  let h, prepared = 0;
+  const offer = modelToolOffer(() => h, { async prepare() { prepared++; return { kind: "default", workspace: {} }; } }, routing);
+  const ext = defineExtension({ name: "fixture-pane-route", hooks: [offer], tools: Object.entries(schema).map(
     ([name, parameters]) => defineTool({ name, parameters, description: `Faux ${name}`, replay: "unsafe", callers: ["model"],
       async execute(_args, api, ctx) {
         assert.equal(name, "pane_open");
@@ -68,6 +70,7 @@ async function fixture(t) {
     const declared = tools.map(t => t.name).sort();
     const places = tools.find(t => t.name === "pane_open")?.parameters.properties.placement.enum;
     observations.push({ text, declared, places, prompt: JSON.stringify(messages) });
+    assert.equal(prepared, observations.length, "one tool-policy preparation per provider request");
     const hold = held.get(text);
     if (hold) {
       hold.arrived.resolve();

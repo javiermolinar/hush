@@ -17,7 +17,9 @@ type menuFrame struct {
 	cursor                *tea.Cursor
 	listWidth, bodyHeight int
 	bodyStart             int
+	keysDrawn             bool
 	consequence           menuLine // optional override once the body knows its visible window
+	planRun               planRunOffer
 }
 
 func (m *Model) menuFrame(d *dialog, available int) menuFrame {
@@ -133,6 +135,7 @@ func (m *Model) menuShell(w, n int, c menuChrome, body func(int) menuFrame) menu
 	}
 	if keys {
 		out.add(c.keys.text, c.keys.target)
+		out.keysDrawn = true
 	}
 	if gaps {
 		out.add("", -1)
@@ -169,11 +172,15 @@ func (m *Model) menuAction(label, effect string) string {
 	return strongText("↵ "+label) + "  " + m.quiet(effect)
 }
 
-// Keys are in descending importance. Keep Escape visible in compact frames.
 func (m *Model) menuKeys(w int, hints ...string) string {
+	return m.quiet(strings.Join(fitMenuKeys(w, hints), "  "))
+}
+
+// Keys are in descending importance. Keep Escape visible in compact frames.
+func fitMenuKeys(w int, hints []string) []string {
 	const back = "esc back"
 	if w <= len(back) {
-		return m.quiet(ansi.Truncate(back, w, "…"))
+		return []string{ansi.Truncate(back, w, "…")}
 	}
 	var kept []string
 	space := w - len(back)
@@ -186,7 +193,7 @@ func (m *Model) menuKeys(w int, hints ...string) string {
 			space -= need
 		}
 	}
-	return m.quiet(strings.Join(append(kept, back), "  "))
+	return append(kept, back)
 }
 
 const menuGutter = " │ "

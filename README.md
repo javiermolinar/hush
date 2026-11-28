@@ -22,7 +22,7 @@ Run `~/.local/bin/hush` in your project. The local TUI asks before trusting a ne
 workspace for tools, `@` file browsing, and Git. You can choose **Not now** and
 change your mind with `/trust`.
 Type `/login` to choose an [OAuth provider](backend/README.md#host-local-provider-login), then use `/model` to select a model. The binary embeds the backend. You need Node.js 22.19.0 or newer, but not a separate Pi installation.
-[Codemode](backend/README.md#standalone-codemode) is an optional host setting for batching workspace reads.
+[Codemode](docs/agent-tools.md#codemode) is an optional host setting for batching workspace reads.
 
 For a [release candidate](CONTRIBUTING.md#release-candidates), use the GitHub Actions
 workflow or run `mise run release` locally with [Mise](https://mise.jdx.dev/) and Python 3.
@@ -56,54 +56,10 @@ $ hush --thread 7 --print 'Now check the install instructions'
 Faux: Now check the install instructions
 ```
 
-In the Go TUI, open the thread switcher with `Ctrl+X S` or `/threads`. It groups
-threads under workspace names and shows which are running, need attention, or have stopped.
-Type a workspace name, thread title, or phrase from a message to search. Chat search starts
-at three characters. Local sessions start in the launch workspace; choose **Browse all
-workspaces** or run `/threads-all` to search across them. To start a thread in a known
-workspace, filter to it, then move up to **+ New thread here** and press Enter.
-You can also press `Ctrl+X N` on a thread in that workspace. If there’s more than one
-working directory, choose which one to use. At the prompt, `/new` still uses the launch
-directory. Use `/close` to close the current tab without deleting its thread or stopping
-its run.
-
-At the prompt, `Tab` switches to the next open thread unless it is completing a command
-or path. Use `Ctrl+X` then `←` for the previous open thread. Both wrap in tab-bar order
-and include tabs hidden behind `+N`. `Shift+Tab` still opens the thinking-level picker.
-
-The TUI caches transcript blocks and renders the visible window rather than rewrapping
-the whole thread on each keystroke. Use `/config` to set the default model and thinking effort for new threads, and to show live and
-historical reasoning without expanding tool output. `/model` still changes only the current thread.
-
-On a supported standalone backend, click the `±` badge or use `/diff` or
-`Ctrl+X I D` to review the active thread’s trusted Git worktree. The review
-shows the thread’s working directory and, when available, the local Git branch.
-Open a file with Enter, go back with Esc, or use Tab in the list to compare with
-the last file checkpoint. Review is read-only; it does not stage or restore files.
-Git review and `@` use the same [workspace grant](backend/README.md#workspace-trust)
-as agent tools. Use `/trust` in the local TUI or `hush trust grant --cwd PATH`
-on the backend host.
-
-Type `@name` to fuzzy-search the active thread’s trusted workspace, including nested
-files and the top-level `.github` directory. Other hidden names are excluded.
-Use ↑/↓ to scroll through matches, or add a parent path term inside quotes
-(e.g. `@"tempo.fork generator.go"`). Type `@` or `@dir/` to browse one directory at
-a time. Tab or Enter completes the path without submitting. In a new local
-session this works before your first message, without creating a thread. `@~/` browses the
-backend’s home only after a separate `hush trust grant --scope home`, which does not
-permit tool execution.
-
-You can also type `~` or `~/` without `@` to browse the granted backend home.
-Type `/` after other text (for example, `Read /`) to choose a granted location.
-At the start of the prompt, `/` still opens the command menu; choose **Browse paths…**
-to see the same locations. An absolute path inside the recorded workspace can
-be completed directly. The `/` shortcut shows granted locations, not the
-filesystem root, and browsing stays within those grants.
-
-Open `?` → **Show loaded context** to see the instruction files the backend
-resolves for the active thread’s next submission. The inspector lists paths,
-not contents. Hush [discovers skills](backend/README.md#standalone-skills) from
-personal roots and trusted workspaces. Use `/skills` to stage one without submitting.
+In the TUI, use `/threads` (`Ctrl+X S`) to browse the launch workspace and
+`/threads-all` to search across workspaces. Use `/close` to hide the current tab
+without stopping its run. See [work views](docs/tui.md#work-views) for Git review
+and plans, and [workspace paths](docs/tui.md#workspace-paths) for `@` completion.
 
 ## Open terminal panes
 
@@ -121,7 +77,7 @@ chat, for example: “Review these changes in a fresh thread and open it on the
 right.” Hush submits the new thread's prompt first, then opens that thread by ID.
 Ask for a tab to open it in the current TUI without switching away. A tab works
 in a verified local Hush TUI without a multiplexer; a split requires an adapter.
-See the [pane contract](docs/pane-contract.md) for supported placements and unavailable-client behavior.
+See [pane and thread view tools](docs/agent-tools.md#pane-and-thread-view-tools) for supported placements and routing.
 
 ## Rex activity and notifications
 
@@ -137,51 +93,13 @@ Ask in chat, for example: “Have a subagent review my uncommitted changes.” T
 model starts a read-only subagent with file reads and, when the repository root
 is trusted, read-only Git (`status`, `diff`, `show`, `log`). Its findings return
 to the turn that asked; nothing is pinned, approved or verified. See
-[backend subagents](protocol/v1/subagents.md).
+[delegates](docs/agent-tools.md#delegates).
 
 ## TUI themes
 
-Hush uses the terminal palette by default. Open `/theme` (or `?` → **Themes**) and use ↑/↓ or
-click a row to preview it. The sample shows the active accent, link, status, and syntax colors.
-Press Enter or click the row again to apply and save locally, or Esc to restore the previous theme
-without saving.
-
-Built-in choices are `panther`, `gruvbox`, `keanu`, `kitt`, `rose-pine`, and `rose-pine-moon`.
-They only change foreground colors, so each has a set for dark terminals and one for light
-terminals, and Hush picks the set from the background the terminal reports. On a light terminal
-both Rosé Pine presets use Dawn. Gruvbox and Rosé Pine use foreground adaptations of the MIT-licensed
-[Gruvbox palette](https://github.com/ellisonleao/gruvbox.nvim) and
-[Rosé Pine palette](https://github.com/rose-pine/rose-pine-palette)
-([notices](app/redistribution/THIRD_PARTY_NOTICES/INDEX.tsv)). Panther, Keanu, and KITT are Hush
-interpretations of the palettes previewed in Crush.
-
-Custom themes live in `~/.hush/themes/<name>.json`. Version 2 declares four semantic
-colors, a surface, and a base. For example:
-
-```json
-{"version":2,"base":"auto","surface":"tinted","colors":{"accent":"#8b9df5","ok":"#a6e3a1","warn":"#f9e2af","err":"#f38ba8"}}
-```
-
-Choose `transparent`, `tinted`, or `solid` for `surface`, and `auto`, `dark`, or `light` for
-`base`. Auto uses the OSC 11 terminal background report. Solid panels use that background color;
-Hush never changes the terminal background itself. Omit a color to use the terminal default.
-The client raises measurable low-contrast roles to about 4.5:1 when it can emit RGB.
-
-Use a lowercase name with letters, digits, hyphens or underscores (starting with a letter or
-digit). Existing version 1 files with `base: "terminal"` and individual foreground roles still
-load; **Copy starter JSON** copies the version 1 template.
-
-Reopen `/theme` to load the file. A local JSON file takes precedence over a built-in theme
-of the same name; `terminal` is reserved. `hush --theme NAME` overrides the saved choice for
-that launch; `hush --theme terminal` always uses the terminal palette. If the
-override is invalid, Hush reports the error and keeps the saved choice if it is valid.
-Custom RGB needs truecolor and a reported background. If colors fall back to the terminal palette,
-the picker title and the save notice say why. `NO_COLOR` suppresses custom colors and fills.
-
-Fills can tint the tab band, focused rows, tool cards, inline code, and menu surfaces. In `/theme`, use ←/→ (or
-click the **fills** row) to choose `auto` (on, except in Rex), `on`, or `off`. Enter saves the choice
-with the theme in `~/.hush/fills`; `hush --fills MODE` overrides it for one launch. With fills off,
-backgrounds stay unpainted.
+Use `/theme` to preview a theme and Enter to save it. Esc reverts the preview.
+See [theme configuration](docs/tui.md#theme-configuration) for custom files,
+contrast fallbacks and fills.
 
 ## Restart the local backend
 
@@ -237,5 +155,11 @@ a Developer ID signature would show the Hush icon.
 A scheduled run can’t fire while the backend is down. A new thread worktree starts
 from committed `HEAD`, not your uncommitted edits. It’s not a sandbox: the agent’s
 tools run with the backend user’s permissions.
+
+## Reference guides
+
+- [Thread model](docs/thread-model.md): history, checkouts, delegates and plans.
+- [Agent tools](docs/agent-tools.md): execution, grants, prompt context and pane routing.
+- [TUI](docs/tui.md): interactions, UI style and rendering.
 
 [MIT license](LICENSE)

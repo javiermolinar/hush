@@ -1,10 +1,12 @@
 package tui
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -61,10 +63,12 @@ type planPicker struct {
 type planRequest struct {
 	selection sdk.PlanSelection
 	title     string
-	worktree  bool
+	worktree  sdk.PlanWorktreeSource // zero for Run here; retain the original source on retry
 	sending   bool
 	thread    sdk.ID // the thread a startup Run here created; a retry reuses it
 }
+
+func (r *planRequest) inWorktree() bool { return r.worktree.Thread.Valid() || r.worktree.CWD != "" }
 
 // pendingPlanRun is the thread's outstanding request for any plan.
 func (m *Model) pendingPlanRun(owner sdk.ID) *planRequest {
@@ -441,54 +445,71 @@ func (p *planPicker) planSelection() []string {
 			ids = append(ids, s.ID)
 		}
 	}
-	if len(ids) == 0 && p.focus < len(plan.Steps) && planSelectable(plan, plan.Steps[p.focus].ID) {
+	if len(ids) == 0 && p.focus >= 0 && p.focus < len(plan.Steps) && planSelectable(plan, plan.Steps[p.focus].ID) {
 		ids = []string{plan.Steps[p.focus].ID}
 	}
 	return ids
 }
 
-// planRunKey identifies the run the consequence line offers now: the plan's
-// watch revision and the steps Enter would send. Empty when it can't run.
-func (m *Model) planRunKey(d *dialog) string {
-	p := d.plan
-	if !p.ready || m.planRequest(d) != nil || m.planBlocker(d) != "" {
-		return ""
-	}
-	return p.snapshot.Revision + ":" + strings.Join(p.planSelection(), ",")
+type planRunMode uint8
+
+const (
+	planRunHere planRunMode = 1 << iota
+	planRunWorktree
+)
+
+// planRunOffer describes the selection behind the drawn consequence. A retry
+// points to the existing request instead of using the current plan selection.
+type planRunOffer struct {
+	modes    planRunMode
+	revision string
+	stepIDs  []string
+	retry    *planRequest
 }
 
-// planBlocker says why neither run action can start now, or returns "".
-func (m *Model) planBlocker(d *dialog) string {
+func (m *Model) offerPlanRun(d *dialog) (offer planRunOffer, blocker string) {
 	p := d.plan
 	plan := &p.snapshot.Plan
+	t := m.threads[d.route.owner]
+	if !p.ready || t == nil {
+		return offer, "Plan unavailable"
+	}
+	req, cwd := m.pendingPlanRun(d.route.owner), m.planCWD(d.route.owner)
 	switch {
+	case req != nil && req.selection.PlanID != p.id:
+		return offer, "Retry the unconfirmed run of " + oneLine(req.title) + " first"
+	case req != nil && req.sending:
+		return offer, "Starting the run…"
+	case t.sending || t.aborting || t.attaching:
+		return offer, "Wait for the current thread action"
+	case req != nil:
+		mode := planRunHere
+		if req.inWorktree() {
+			mode = planRunWorktree
+		}
+		return planRunOffer{modes: mode, retry: req}, ""
 	case plan.Complete:
-		return "Complete · every step is done"
+		return offer, "Complete · every step is done"
 	case plan.Closed:
 		if plan.Workspace == p.cwd {
-			return "Closed · c reopen"
+			return offer, "Closed · c reopen"
 		}
-		return "Closed"
-	case plan.Workspace != m.planCWD(d.route.owner):
-		return "Runs from " + filepath.Base(plan.Workspace) + " · open the plan from a thread there"
-	case m.planRequest(d) != nil && m.planRequest(d).sending:
-		return "Starting the run…"
-	}
-	if req := m.pendingPlanRun(d.route.owner); req != nil && m.planRequest(d) == nil {
-		return "Retry the unconfirmed run of " + oneLine(req.title) + " first"
+		return offer, "Closed"
+	case cwd == "" || plan.Workspace != cwd:
+		return offer, "Runs from " + filepath.Base(plan.Workspace) + " · open the plan from a thread there"
 	}
 	ids := p.planSelection()
 	if len(ids) == 0 {
-		if p.focus < len(plan.Steps) {
+		if p.focus >= 0 && p.focus < len(plan.Steps) {
 			s := plan.Steps[p.focus]
 			if s.Status == "done" {
-				return "Done · select a pending step"
+				return offer, "Done · select a pending step"
 			}
 			if run := plan.Running(s.ID); run != nil {
-				return "Running in thread #" + string(run.ThreadID)
+				return offer, "Running in thread #" + string(run.ThreadID)
 			}
 		}
-		return "Select the steps to run"
+		return offer, "Select the steps to run"
 	}
 	delegated := 0
 	for _, id := range ids {
@@ -497,26 +518,36 @@ func (m *Model) planBlocker(d *dialog) string {
 		}
 	}
 	if delegated > 5 {
-		return "A run can delegate at most 5 steps"
+		return offer, "A run can delegate at most 5 steps"
 	}
-	return ""
+	return planRunOffer{modes: planRunHere | planRunWorktree, revision: p.snapshot.Revision, stepIDs: ids}, ""
 }
 
-func (m *Model) togglePlanStep(d *dialog) {
+func (m *Model) canSelectPlanSteps(d *dialog) bool {
 	p := d.plan
-	if !p.ready || m.pendingPlanRun(d.route.owner) != nil || p.focus >= len(p.snapshot.Plan.Steps) {
+	cwd := m.planCWD(d.route.owner)
+	return p.ready && cwd != "" && !p.snapshot.Plan.Closed && p.snapshot.Plan.Workspace == cwd && m.pendingPlanRun(d.route.owner) == nil
+}
+
+// Both the mouse and Space use the current plan's drawn row, but a row can
+// still take focus without being selectable (for example, in another workspace).
+func (m *Model) pickPlanStep(d *dialog, index int) {
+	p := d.plan
+	if !p.ready || index < 0 || index >= len(p.snapshot.Plan.Steps) || !m.dialogVisible(d) ||
+		m.frame.dialogPlanRev != p.snapshot.Revision || !slices.Contains(m.frame.dialogChoices, index) {
 		return
 	}
-	id := p.snapshot.Plan.Steps[p.focus].ID
-	if !planSelectable(&p.snapshot.Plan, id) {
+	p.focus, p.details, p.scroll = index, false, 0
+	id := p.snapshot.Plan.Steps[index].ID
+	if !m.canSelectPlanSteps(d) || !planSelectable(&p.snapshot.Plan, id) {
 		return
-	}
-	if p.selected == nil {
-		p.selected = make(map[string]bool)
 	}
 	if p.selected[id] {
 		delete(p.selected, id)
 	} else {
+		if p.selected == nil {
+			p.selected = make(map[string]bool)
+		}
 		p.selected[id] = true
 	}
 	p.note = ""
@@ -549,12 +580,12 @@ func (m *Model) planKey(d *dialog, chord string) tea.Cmd {
 		p.details, p.scroll = !p.details, 0
 	case "space":
 		if !p.details {
-			m.togglePlanStep(d)
+			m.pickPlanStep(d, p.focus)
 		}
 	case "enter":
-		return m.runPlan(d, false)
+		return m.runPlan(d, planRunHere)
 	case "w":
-		return m.runPlan(d, true)
+		return m.runPlan(d, planRunWorktree)
 	case "h":
 		titles := make(map[string]string, len(steps))
 		for _, s := range steps {
@@ -570,44 +601,43 @@ func (m *Model) planKey(d *dialog, chord string) tea.Cmd {
 	return nil
 }
 
-func (m *Model) runPlan(d *dialog, worktree bool) tea.Cmd {
+func (m *Model) runPlan(d *dialog, mode planRunMode) tea.Cmd {
 	b, ok := m.backend.(planBackend)
-	p := d.plan
-	if !ok || !p.ready || !m.dialogVisible(d) {
+	if !ok || !m.dialogVisible(d) {
 		return nil
 	}
-	r := d.route
+	drawn := m.frame.dialogPlanRun
+	if drawn.modes&mode == 0 {
+		return nil
+	}
+	// A changed plan, selection, or retry state needs a new offer on screen.
+	current, _ := m.offerPlanRun(d)
+	if current.modes&mode == 0 || current.revision != drawn.revision || current.retry != drawn.retry || !slices.Equal(current.stepIDs, drawn.stepIDs) {
+		return nil
+	}
+	p, r := d.plan, d.route
 	t := m.threads[r.owner]
-	if t == nil || t.sending || t.aborting || t.attaching {
-		return nil
-	}
-	req := m.planRequest(d)
+	req := drawn.retry
 	if req == nil {
-		// Run only what the drawn frame offered. A plan update, a new
-		// selection or a focus move since then needs a new frame first.
-		if key := m.planRunKey(d); key == "" || key != m.frame.dialogPlanRun {
-			return nil
-		}
 		plan := &p.snapshot.Plan
-		req = &planRequest{worktree: worktree, title: plan.Title, selection: sdk.PlanSelection{PlanID: plan.ID, Revision: plan.Revision,
-			StepIDs: p.planSelection(), RequestID: submissionKey()}}
-		t.planRequest = req
-	} else if req.sending || req.worktree != worktree {
-		return nil
-	}
-	req.sending, p.note = true, ""
-	selection := req.selection
-	if worktree {
-		source := sdk.PlanWorktreeSource{Thread: r.owner}
-		if !r.owner.Valid() {
-			source = sdk.PlanWorktreeSource{CWD: m.planCWD("")}
-			if model := t.info.Model; model != (sdk.Model{}) {
-				source.Model, source.ThinkingLevel = &model, t.info.Thinking
-				if source.ThinkingLevel == "" {
-					source.ThinkingLevel = "off"
+		req = &planRequest{title: plan.Title, selection: sdk.PlanSelection{PlanID: plan.ID, Revision: plan.Revision,
+			StepIDs: drawn.stepIDs, RequestID: submissionKey()}}
+		if mode == planRunWorktree {
+			req.worktree.Thread = r.owner
+			if !r.owner.Valid() {
+				req.worktree.CWD = m.planCWD("")
+				if model := t.info.Model; model != (sdk.Model{}) {
+					req.worktree.Model = &model
+					req.worktree.ThinkingLevel = cmp.Or(t.info.Thinking, "off")
 				}
 			}
 		}
+		t.planRequest = req
+	}
+	req.sending, p.note = true, ""
+	selection := req.selection
+	if req.inWorktree() {
+		source := req.worktree
 		return m.startWork(r, func(ctx context.Context) (any, error) {
 			ctx, cancel := context.WithTimeout(ctx, planWorktreeTimeout)
 			defer cancel()
@@ -783,23 +813,20 @@ func (m *Model) planRows(d *dialog, w, n int) menuFrame {
 		c.scope += " · " + filepath.Base(plan.Workspace)
 	}
 	c.count = fmt.Sprintf("%d/%d done", done, len(plan.Steps))
-	blocker := m.planBlocker(d)
-	bar, runnable := m.planRunBar(d, w, blocker)
-	c.consequence = chromeLine(bar)
-	if runnable && stringWidth(bar) <= w {
-		c.consequence.target = planRunTarget
-	}
+	offer, blocker := m.offerPlanRun(d)
+	c.consequence = m.planRunBar(d, w, offer, blocker)
 	move, tab := "↑↓ move", "tab details"
 	if p.details {
 		move, tab = "↑↓ scroll", "tab steps"
 	}
 	var hints []string
-	canSelect := !plan.Closed && m.pendingPlanRun(d.route.owner) == nil && plan.Workspace == m.planCWD(d.route.owner)
+	canSelect := m.canSelectPlanSteps(d)
 	if canSelect && !p.details {
 		hints = append(hints, "space select")
 	}
-	if runnable {
-		hints = append(hints, "↵ run here", "w new worktree")
+	const worktreeHint = "w new worktree"
+	if c.consequence.target == planRunTarget && offer.retry == nil {
+		hints = append(hints, "↵ run here", worktreeHint)
 	}
 	hints = append(hints, tab, move, "h history")
 	if plan.Workspace == p.cwd {
@@ -809,9 +836,9 @@ func (m *Model) planRows(d *dialog, w, n int) menuFrame {
 			hints = append(hints, "c close")
 		}
 	}
-	hints = append(hints, d.zoomKey())
-	c.keys = chromeLine(m.menuKeys(w, hints...))
-	return m.menuShell(w, n, c, func(h int) menuFrame {
+	hints = fitMenuKeys(w, append(hints, d.zoomKey()))
+	c.keys = chromeLine(m.quiet(strings.Join(hints, "  ")))
+	frame := m.menuShell(w, n, c, func(h int) menuFrame {
 		if h == 1 && p.details && w == menuListWidth(w) {
 			return menuFrame{rows: m.planDetailWindow(p, w, 1), targets: []int{-1}}
 		}
@@ -826,7 +853,7 @@ func (m *Model) planRows(d *dialog, w, n int) menuFrame {
 					switch {
 					case p.selected[s.ID]:
 						item.selection = "■"
-					case planSelectable(plan, s.ID):
+					case canSelect && planSelectable(plan, s.ID):
 						item.selection = "□"
 					default:
 						item.selection = " " // done or running: keep the column, offer no box
@@ -837,48 +864,60 @@ func (m *Model) planRows(d *dialog, w, n int) menuFrame {
 			return out
 		})
 	})
+	if slices.Contains(frame.targets, planRunTarget) {
+		// A new worktree run needs both the selection and its own shortcut
+		// on screen. A worktree retry describes its action in the bar itself.
+		if offer.retry == nil && (!frame.keysDrawn || !slices.Contains(hints, worktreeHint)) {
+			offer.modes &^= planRunWorktree
+		}
+		frame.planRun = offer
+	}
+	return frame
 }
 
-// planRunBar says what Enter does now, or why it can't run.
-func (m *Model) planRunBar(d *dialog, width int, blocker string) (string, bool) {
+// planRunBar describes the primary action and marks it only if its label fits.
+func (m *Model) planRunBar(d *dialog, width int, offer planRunOffer, blocker string) menuLine {
 	p := d.plan
 	plan := &p.snapshot.Plan
-	if req := m.planRequest(d); req != nil && !req.sending {
-		label := "↵ retry the same run"
-		if req.worktree {
-			label = "w retry the same worktree run"
-		}
-		return strongText(label) + m.paint(x.Muted, " · no receipt"), !req.worktree
-	}
 	if blocker != "" {
 		tone := x.Muted
 		if strings.HasPrefix(blocker, "A run can") {
 			tone = x.Warning
 		}
-		return m.paint(tone, blocker), false
+		return chromeLine(m.paint(tone, blocker))
 	}
-	ids := p.planSelection()
-	head := fmt.Sprintf("↵ Run %d here @ r%d", len(ids), plan.Revision)
-	if stringWidth(head) > width {
-		return strongText(fmt.Sprintf("↵ Run %d", len(ids))), true
-	}
-	labels := make([]string, 0, len(ids))
-	for _, id := range ids {
-		labels = append(labels, planTitle(plan, id))
-	}
-	tail := strings.Join(labels, " → ")
-	if p.note != "" {
-		tail = p.note
-	}
-	room := width - stringWidth(head) - 2
-	if room <= 3 {
-		return strongText(head), true
-	}
+	var head, short, tail string
 	tone := x.Muted
-	if p.note != "" {
-		tone = x.Warning
+	if offer.retry != nil {
+		head, short = "↵ retry the same run", "↵ retry"
+		if offer.retry.inWorktree() {
+			head, short = "w retry the same worktree run", "w retry worktree"
+		}
+		tail = "· no receipt"
+	} else {
+		head = fmt.Sprintf("↵ Run %d here @ r%d", len(offer.stepIDs), plan.Revision)
+		short = fmt.Sprintf("↵ Run %d", len(offer.stepIDs))
+		if p.note != "" {
+			tail, tone = p.note, x.Warning
+		} else if width-stringWidth(head) > 5 {
+			labels := make([]string, 0, len(offer.stepIDs))
+			for _, id := range offer.stepIDs {
+				labels = append(labels, planTitle(plan, id))
+			}
+			tail = strings.Join(labels, " → ")
+		}
 	}
-	return strongText(head) + m.paint(tone, "  "+ansi.Truncate(tail, room, "…")), true
+	if stringWidth(head) > width {
+		head, tail = short, ""
+	}
+	line := chromeLine(strongText(head))
+	if room := width - stringWidth(head); room >= 0 {
+		line.target = planRunTarget
+		if tail != "" && room > 5 {
+			line.text += m.paint(tone, "  "+ansi.Truncate(tail, room-2, "…"))
+		}
+	}
+	return line
 }
 
 func (m *Model) planDetailWindow(p *planPicker, width, height int) []string {

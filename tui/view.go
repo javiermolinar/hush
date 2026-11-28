@@ -28,7 +28,7 @@ type frameMemo struct {
 	planPeekable, planPeek, planOpen            bool
 	dialogToken                                 uint64
 	dialogPlanRev                               string
-	dialogPlanRun                               string // the run the plan panel's consequence line offered
+	dialogPlanRun                               planRunOffer
 	dialogX, dialogY, dialogWidth, dialogHeight int
 	dialogChoices                               []int
 	dialogListWidth, dialogBodyHeight           int
@@ -378,7 +378,7 @@ func (m *Model) View() tea.View {
 		f.dialogListWidth, f.dialogBodyHeight, f.dialogBodyStart = panel.listWidth, panel.bodyHeight, panel.bodyStart
 		if d.plan != nil {
 			f.dialogPlanRev = d.plan.snapshot.Revision
-			f.dialogPlanRun = m.planRunKey(d)
+			f.dialogPlanRun = panel.planRun
 		}
 		if panel.cursor != nil && m.focused {
 			panel.cursor.Position.X += pane.edge
@@ -790,10 +790,7 @@ func (m *Model) mouse(msg tea.Msg) tea.Cmd {
 							return m.planWorkspaceKey(d, "enter")
 						}
 						if d.plan != nil {
-							if d.plan.ready && f.dialogPlanRev == d.plan.snapshot.Revision && target < len(d.plan.snapshot.Plan.Steps) {
-								d.plan.focus, d.plan.details, d.plan.scroll = target, false, 0
-								m.togglePlanStep(d)
-							}
+							m.pickPlanStep(d, target)
 							return nil
 						}
 						if p := d.themePicker; p != nil {
@@ -814,7 +811,11 @@ func (m *Model) mouse(msg tea.Msg) tea.Cmd {
 						return m.acceptChoice(d)
 					}
 					if d.plan != nil && target == planRunTarget {
-						return m.planKey(d, "enter")
+						mode := planRunHere
+						if f.dialogPlanRun.modes == planRunWorktree {
+							mode = planRunWorktree // a worktree retry is the primary action
+						}
+						return m.runPlan(d, mode)
 					}
 					if target == themeFillsTarget && d.themePicker != nil {
 						m.moveFills(d, 1)

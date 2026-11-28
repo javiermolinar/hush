@@ -171,7 +171,8 @@ test("ordinary turns save, list and revise plans by ID, revision-checked", { tim
 test("a run works inline steps, delegates a step and frees its steps when it settles", { timeout: 25_000 }, async t => {
   const { boot, stop, config } = await layout(t);
   const gate = Promise.withResolvers(), busy = Promise.withResolvers(), reported = Promise.withResolvers(), finish = Promise.withResolvers();
-  t.after(() => { gate.resolve(); finish.resolve(); });
+  const retryStarted = Promise.withResolvers(), retryReport = Promise.withResolvers();
+  t.after(() => { gate.resolve(); finish.resolve(); retryReport.resolve(); });
   const delegated = `Plan "Interface preferences", step review: Review the round trip\n\n${draftArgs().steps[2].prompt}`;
   let planId, runs = 0;
   const provider = await planProvider(t, config.agentDir, async ({ text, tools, results, messages }) => {
@@ -185,6 +186,7 @@ test("a run works inline steps, delegates a step and frees its steps when it set
     assert.match(text, /^Plan run\n/);
     const run = JSON.parse(text.split("\n")[1]);
     assert.ok(tools.includes("plan_report") && tools.includes("subagent") && tools.includes("write"));
+    assert.ok(!tools.includes("thread_start"), "a plan input cannot start another thread");
     if (run.selected.join() === "save,review") {
       if (!results.length) {
         runs++;
@@ -216,8 +218,12 @@ test("a run works inline steps, delegates a step and frees its steps when it set
     assert.equal(run.selected.join(), "restore,review");
     assert.deepEqual(run.steps.map(s => [s.id, s.status, s.reason]), [["save", "done", undefined], ["restore", "pending", undefined],
       ["review", "blocked", "Restore drops the theme."]]);
-    if (!results.length) return [call("plan_report", { steps: [{ stepId: "restore", status: "done", detail: "Restore keeps the theme." },
-      { stepId: "review", status: "done", detail: "Reviewed the fix." }] })];
+    if (!results.length) {
+      retryStarted.resolve();
+      await retryReport.promise;
+      return [call("plan_report", { steps: [{ stepId: "restore", status: "done", detail: "Restore keeps the theme." },
+        { stepId: "review", status: "done", detail: "Reviewed the fix." }] })];
+    }
     if (results.length === 1) return [call("plan_report", { steps: [{ stepId: "restore", status: "blocked", detail: "Late." }] })];
     assert.match(last, /Step restore is already done; done is final/);
     return "Done.";
@@ -272,11 +278,17 @@ test("a run works inline steps, delegates a step and frees its steps when it set
   assert.match(entries.find(e => e.kind === "hush.plan.result").messages[0].blocks[0].text, /^Plan run finished · 1 done · 1 blocked\n/);
 
   denied(await run({ stepIds: ["save"], requestId: "again" }), "invalid_request", /done step/);
-  const second = okay(await run({ stepIds: ["restore", "review"], requestId: "run-2" }));
+  const second = okay(await run({ threadId: peer, stepIds: ["restore", "review"], requestId: "run-2" }));
+  await retryStarted.promise;
+  const retryActivity = await activity(undefined, peer);
+  assert.deepEqual(retryActivity.run.steps.map(s => [s.id, s.status, s.reason]), [["restore", "pending", undefined], ["review", "pending", undefined]],
+    "a new run does not inherit a prior run's block");
+  retryReport.resolve();
   const complete = await until(get, v => v.plan.runs.length === 0 && v.plan.complete);
   assert.deepEqual(statuses(complete.plan), { save: "done", restore: "done", review: "done" });
+  assert.deepEqual(await activity(), finished, "a later run cannot change an older run's activity or cursor");
   const log = await a.rpc("ext.plan.history", { cwd: config.cwd, planId });
-  assert.deepEqual(log.runs.map(r => [r.id, r.state, r.stepIds, r.threadId]), [[second.runId, "finished", ["restore", "review"], threadId],
+  assert.deepEqual(log.runs.map(r => [r.id, r.state, r.stepIds, r.threadId]), [[second.runId, "finished", ["restore", "review"], peer],
     [receipt.runId, "finished", ["save", "review"], threadId]]);
   assert.equal(log.next, null);
   assert.deepEqual((await a.rpc("ext.plan.list", { cwd: config.cwd, page: 0 })).plans[0], { id: planId, title: "Interface preferences",
@@ -288,7 +300,8 @@ test("a run works inline steps, delegates a step and frees its steps when it set
   connect = await boot(options);
   const b = await connect();
   assert.deepEqual(await b.rpc("ext.plan.history", { cwd: config.cwd, planId }), log);
-  assert.equal((await b.rpc("ext.plan.activity", { threadId })).run.id, second.runId);
+  assert.deepEqual(await b.rpc("ext.plan.activity", { threadId }), finished);
+  assert.equal((await b.rpc("ext.plan.activity", { threadId: peer })).run.id, second.runId);
   assert.deepEqual(await b.rpc("ext.plan.run", selection), receipt, "the receipt survives a restart");
 });
 

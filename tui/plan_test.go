@@ -351,6 +351,7 @@ func TestPlanWorktreeRunSendsTheSelectionFromThisThread(t *testing.T) {
 	m, s := demo(t, Options{ReducedMotion: true, Fills: FillOff})
 	d := planPickerFixture(m, s)
 	press(m, tea.KeyDown, 0)
+	assertFrame(t, m)
 	press(m, tea.KeySpace, 0)
 	assertFrame(t, m)
 	var got []sdk.PlanWorktreeSource
@@ -394,10 +395,126 @@ func TestPlanRunNeedsAThreadInThePlansWorkspace(t *testing.T) {
 	if !strings.Contains(body, "Runs from elsewhere") || strings.Contains(body, "space select") {
 		t.Fatalf("a plan of another workspace should explain where it runs:\n%s", body)
 	}
-	press(m, tea.KeyEnter, 0)
-	press(m, 'w', 0)
-	if calls != 0 {
-		t.Fatal("a plan of another workspace started a run")
+	if cmd := press(m, tea.KeyEnter, 0); cmd != nil {
+		t.Fatal("Enter offered a run in another workspace")
+	}
+	if cmd := press(m, 'w', 0); cmd != nil {
+		t.Fatal("w offered a run in another workspace")
+	}
+	press(m, tea.KeySpace, 0)
+	f := m.frame
+	for i, target := range f.dialogChoices {
+		if target == 1 {
+			m.Update(tea.MouseClickMsg(tea.Mouse{X: f.dialogX + 1, Y: f.dialogY + i, Button: tea.MouseLeft}))
+			break
+		}
+	}
+	if d.plan.focus != 1 || len(d.plan.selected) != 0 || calls != 0 || m.planRequest(d) != nil {
+		t.Fatal("a read-only plan should allow focus to move, but neither select nor run steps")
+	}
+}
+
+func TestPlanRunRequiresVisibleConsequence(t *testing.T) {
+	m, s := demo(t, Options{ReducedMotion: true, Fills: FillOff})
+	d := planPickerFixture(m, s)
+	m.backend = planFixtureBackend{}
+	m.Update(tea.WindowSizeMsg{Width: 12, Height: 3})
+	assertFrame(t, m)
+	for _, key := range []rune{tea.KeyEnter, 'w'} {
+		if cmd := press(m, key, 0); cmd != nil || m.planRequest(d) != nil {
+			t.Fatalf("%q started a run without a drawn consequence", key)
+		}
+	}
+
+	// A short frame can show the consequence without the key line. Only
+	// the drawn primary action (Run here) is available at that height.
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 4})
+	body := ansi.Strip(assertFrame(t, m))
+	if !strings.Contains(body, "Run 1 here") || strings.Contains(body, "w new worktree") {
+		t.Fatalf("expected the consequence without the worktree hint:\n%s", body)
+	}
+	if cmd := press(m, 'w', 0); cmd != nil || m.planRequest(d) != nil {
+		t.Fatal("w started a run without a drawn worktree action")
+	}
+	if cmd := press(m, tea.KeyEnter, 0); cmd == nil || m.planRequest(d) == nil {
+		t.Fatal("Enter did not admit the drawn Run here action")
+	}
+}
+
+func TestPlanRetryRequiresVisibleAction(t *testing.T) {
+	for _, worktree := range []bool{false, true} {
+		t.Run(fmt.Sprintf("worktree=%t", worktree), func(t *testing.T) {
+			m, s := demo(t, Options{ReducedMotion: true, Fills: FillOff})
+			d := planPickerFixture(m, s)
+			m.backend = planFixtureBackend{}
+			key := tea.KeyEnter
+			if worktree {
+				key = 'w'
+			}
+			req := &planRequest{title: d.plan.snapshot.Plan.Title, selection: sdk.PlanSelection{
+				PlanID: d.plan.id, Revision: 7, StepIDs: []string{"restore"}, RequestID: "original-key"}}
+			if worktree {
+				req.worktree.Thread = m.active
+			}
+			s.planRequest = req
+			m.Update(tea.WindowSizeMsg{Width: 12, Height: 3})
+			assertFrame(t, m)
+			if cmd := press(m, key, 0); cmd != nil || req.sending {
+				t.Fatal("retried an unconfirmed request without showing the retry")
+			}
+			m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+			if body := ansi.Strip(assertFrame(t, m)); !strings.Contains(body, "retry the same") {
+				t.Fatalf("the retry was not drawn:\n%s", body)
+			}
+			if cmd := press(m, key, 0); cmd == nil || s.planRequest != req || !req.sending {
+				t.Fatal("the drawn retry did not reuse the pending request")
+			}
+		})
+	}
+}
+
+func TestStartupPlanWorktreeRetryKeepsItsSource(t *testing.T) {
+	m := modelFor(t, Options{WorkspaceLocal: true, ReducedMotion: true, Fills: FillOff})
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	s := m.threads[""]
+	s.info.Model, s.info.Thinking = sdk.Model{Provider: "original", ModelID: "pick"}, "low"
+	planPickerFixture(m, s)
+	type runCall struct {
+		source    sdk.PlanWorktreeSource
+		selection sdk.PlanSelection
+	}
+	var calls []runCall
+	m.backend = planFixtureBackend{worktree: func(source sdk.PlanWorktreeSource, selection sdk.PlanSelection) (sdk.PlanWorktreeRun, error) {
+		calls = append(calls, runCall{source, selection})
+		if len(calls) == 1 {
+			return sdk.PlanWorktreeRun{}, &sdk.TransportError{Err: context.DeadlineExceeded, Indeterminate: true}
+		}
+		return sdk.PlanWorktreeRun{RunID: "12", ThreadID: "77"}, nil
+	}}
+	assertFrame(t, m)
+	cmd := press(m, 'w', 0)
+	if cmd == nil {
+		t.Fatal("the worktree action was not offered")
+	}
+	msg, ok := cmd().(workMsg)
+	if !ok || !isIndeterminate(msg.err) {
+		t.Fatalf("expected an indeterminate reply, got %+v", msg)
+	}
+	m.Update(msg)
+	s.info.Model, s.info.Thinking = sdk.Model{Provider: "changed", ModelID: "pick"}, "high"
+	assertFrame(t, m)
+	f := m.frame
+	for i, target := range f.dialogChoices {
+		if target == planRunTarget {
+			click := tea.MouseClickMsg(tea.Mouse{X: f.dialogX + 1, Y: f.dialogY + i, Button: tea.MouseLeft})
+			_, cmd := m.Update(click)
+			workflowWork(t, m, cmd)
+			break
+		}
+	}
+	if len(calls) != 2 || !reflect.DeepEqual(calls[0], calls[1]) || calls[0].source.CWD != "/workspace" ||
+		calls[0].source.Model == nil || calls[0].source.Model.Provider != "original" || calls[0].source.ThinkingLevel != "low" || s.planRequest != nil {
+		t.Fatalf("retry did not use the original worktree request: %+v", calls)
 	}
 }
 
