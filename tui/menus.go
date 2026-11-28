@@ -17,6 +17,7 @@ import (
 const menusID = "hush/menus"
 const newThreadID x.ActionID = menusID + ".new"
 const renameID x.ActionID = menusID + ".name"
+const copyThreadID x.ActionID = menusID + ".copy-thread-id"
 const modelPickerID x.ActionID = menusID + ".model"
 const filePickID x.ActionID = menusID + ".file"
 const pageChoice = "more"
@@ -536,6 +537,9 @@ func menusRegistration(options Options) x.Registration {
 		}),
 		da("switch-all", "Browse all workspaces", "", "shift+s", "threads-all", 0, func(x.Context, x.Invocation) x.Outcome {
 			return x.Outcome{x.Local{Op: openThreadPickerOp, Text: "all"}}
+		}),
+		da("copy-thread-id", "Copy thread ID", "ctrl+y", "i i", "", 0, func(_ x.Context, v x.Invocation) x.Outcome {
+			return x.Outcome{x.Local{Op: x.CopyText, Text: v.Target}}
 		}),
 		da("new", "New thread", "ctrl+n", "n", "new", 0, func(_ x.Context, _ x.Invocation) x.Outcome {
 			// Use the launch directory, not the active thread's workspace.

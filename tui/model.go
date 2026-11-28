@@ -815,6 +815,9 @@ func (m *Model) eligibleFor(a registeredAction, owner sdk.ID, target string) boo
 	if a.action.ID == openPlanRunID {
 		return owner == m.active && m.currentPlanRun(m.threads[owner]) != nil
 	}
+	if a.action.ID == copyThreadID {
+		return target != "" && target == string(m.focusedDialog().selectedThreadID())
+	}
 	if a.action.ID == retryFailureID || a.action.ID == dismissFailureID {
 		recovery := m.recoveryFor(owner, target)
 		return recovery.task.Valid() && (a.action.ID == dismissFailureID || recovery.retry)

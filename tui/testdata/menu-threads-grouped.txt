@@ -18,7 +18,7 @@
                                                    │         stack below the list.
 
   ↵ Switch to  Go TUI
-  ↑↓ move  ↵ choose  type to filter  ctrl+x n new here  esc back
+  [Copy ID] ctrl+y  ↑↓ move  ↵ choose  type to filter  ctrl+x n new here  esc back
 
   ────────────────────────────────────────────────────────────────────────────────────────────────
   you ›

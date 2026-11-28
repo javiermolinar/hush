@@ -273,9 +273,19 @@ func TestReleaseFrames(t *testing.T) {
 			if body := shot("thread-switcher"); !strings.Contains(body, "Deployment tools") ||
 				!strings.Contains(body, "Parked") || !strings.Contains(body, "Stopped") ||
 				!strings.Contains(body, "+ New thread here") || !strings.Contains(body, "ctrl+x n new here") ||
-				!strings.Contains(body, "Last turn") || !strings.Contains(body, "below the list.") {
-				t.Fatal("the thread picker did not show groups, statuses, workspace creation, and the last turn")
+				!strings.Contains(body, "[Copy ID] ctrl+y") || !strings.Contains(body, "Last turn") || !strings.Contains(body, "below the list.") {
+				t.Fatal("the thread picker did not show groups, statuses, shortcuts, and the last turn")
 			}
+			m.Update(interceptedKeys{"ctrl+y": true})
+			press(m, 'x', tea.ModCtrl)
+			press(m, 'i', 0)
+			workflowWork(t, m, press(m, 'i', 0))
+			if body := shot("thread-id-copied"); clipboard != "3" || !strings.Contains(body, "Copied") ||
+				!strings.Contains(body, "[Copy ID] ctrl+x i i") {
+				t.Fatalf("leader copy wrote %q, frame:\n%s", clipboard, body)
+			}
+			m.notice = noticeState{}
+			m.Update(interceptedKeys(nil))
 			press(m, tea.KeyDown, 0)
 			press(m, tea.KeyDown, 0)
 			threadPickerStep(t, m, press(m, tea.KeyEnter, 0))

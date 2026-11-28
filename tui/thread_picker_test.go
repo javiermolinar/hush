@@ -140,6 +140,74 @@ func TestGoldenThreadPickerGroupsAndStatus(t *testing.T) {
 	}
 }
 
+func TestThreadPickerCopiesSelectedID(t *testing.T) {
+	m, _ := demo(t, Options{ReducedMotion: true})
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.editor.set("Keep this draft")
+	const want = "1234567890123456"
+	m.backend = threadPickerBackend{list: func(opts sdk.ThreadDirectoryOptions) (sdk.ThreadDirectoryPage, error) {
+		return sdk.ThreadDirectoryPage{
+			Threads:    []sdk.ThreadDirectoryRow{{ID: "21", Title: "Latency"}, {ID: want, Title: "Latency"}},
+			Workspaces: []*sdk.ThreadWorkspace{nil, nil},
+		}, nil
+	}}
+	threadPickerStep(t, m, m.runAction(m.host.byID[switcherID], ""))
+	d := m.sheet
+	_, search := m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	if strings.Contains(ansi.Strip(assertFrame(t, m)), "[Copy ID]") || press(m, 'y', tea.ModCtrl) != nil {
+		t.Fatal("copy was available while the filter was loading")
+	}
+	threadPickerStep(t, m, search)
+	press(m, tea.KeyDown, 0)
+	checkCopy := func(via string, cmd tea.Cmd) {
+		t.Helper()
+		if cmd == nil {
+			t.Fatalf("%s did not schedule a clipboard write", via)
+		}
+		batch, ok := cmd().(tea.BatchMsg)
+		if !ok || len(batch) != 2 || batch[0]() != tea.SetClipboard(want)() {
+			t.Fatalf("%s did not copy exactly the focused thread ID", via)
+		}
+		if m.focusedDialog() != d || d.query != "y" || d.selectedThreadID() != want || m.active != "1" ||
+			m.editor.value() != "Keep this draft" || m.threads[want] != nil {
+			t.Fatalf("%s changed the pane, selection, filter, draft, or open threads", via)
+		}
+		if frame := ansi.Strip(assertFrame(t, m)); !strings.Contains(frame, "Copied") {
+			t.Fatalf("the copy notice was not visible in the picker:\n%s", frame)
+		}
+	}
+	checkCopy("Ctrl+Y", press(m, 'y', tea.ModCtrl))
+	m.Update(noticeExpired{m.notice.token})
+
+	m.Update(tea.WindowSizeMsg{Width: 39, Height: 12})
+	button := func() tea.Mouse {
+		t.Helper()
+		frame := ansi.Strip(assertFrame(t, m))
+		f := m.frame
+		row := slices.Index(f.dialogChoices, threadPickerCopyTarget)
+		if row < 0 || !strings.HasPrefix(ansi.Strip(f.rows[f.dialogY+row]), strings.Repeat(" ", f.dialogX)+"[Copy ID] ctrl+y") {
+			t.Fatalf("no copy button with keyboard hint:\n%s", frame)
+		}
+		return tea.Mouse{X: f.dialogX + len(threadPickerCopyButton) - 1, Y: f.dialogY + row, Button: tea.MouseLeft}
+	}
+	click := func(at tea.Mouse) tea.Cmd {
+		_, cmd := m.Update(tea.MouseClickMsg(at))
+		return cmd
+	}
+	at := button()
+	outside := at
+	outside.X++
+	if click(outside) != nil {
+		t.Fatal("clicking beside the button copied a thread ID")
+	}
+	press(m, tea.KeyUp, 0) // change focus before the frame has repainted
+	if click(at) != nil {
+		t.Fatal("a stale button click copied a thread ID")
+	}
+	press(m, tea.KeyDown, 0)
+	checkCopy("Click", click(button()))
+}
+
 func TestThreadPickerSearchDiscardsStaleResultsAndRetainsQueryOnPagination(t *testing.T) {
 	m, _ := demo(t, Options{ReducedMotion: true})
 	m.Update(tea.WindowSizeMsg{Width: 84, Height: 22})

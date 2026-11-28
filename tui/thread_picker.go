@@ -13,6 +13,8 @@ import (
 
 const openThreadPickerOp x.LocalOp = "thread.picker"
 const threadSearchDelay = 120 * time.Millisecond
+const threadPickerCopyTarget = -23
+const threadPickerCopyButton = "[Copy ID]"
 
 type threadPicker struct {
 	all, searchable, failed bool
@@ -40,6 +42,16 @@ func (p *threadPicker) selectedRow(d *dialog) threadPickerRow {
 	return threadPickerRow{}
 }
 
+func (d *dialog) selectedThreadID() sdk.ID {
+	if d != nil && d.threadPicker != nil {
+		choice, ok := d.choice()
+		if id := sdk.ID(choice.ID); ok && id.Valid() {
+			return id
+		}
+	}
+	return "" // navigation and creation rows are not threads
+}
+
 type threadPickerResult struct {
 	token  uint64
 	op     x.ListThreads
@@ -59,7 +71,8 @@ func (m *Model) openThreadPicker(r ownerRoute, all bool, budget *int) tea.Cmd {
 		return nil
 	}
 	d := &dialog{route: r, budget: budget, placement: x.Sheet, title: "Switch thread",
-		threadPicker: &threadPicker{all: all}, actions: []x.ActionID{newThreadID, forkPickerID, coreID + ".close", renameID}}
+		threadPicker: &threadPicker{all: all},
+		actions:      []x.ActionID{newThreadID, forkPickerID, coreID + ".close", renameID, copyThreadID}}
 	d.done = func(_ x.Context, value any, accepted bool) x.Outcome {
 		if !accepted {
 			return nil
@@ -458,4 +471,21 @@ func (m *Model) threadPickerAction(d *dialog, choice x.Choice) (string, string) 
 	default:
 		return "Switch to", oneLine(d.threadPicker.selectedRow(d).displayTitle(choice))
 	}
+}
+
+func (m *Model) threadPickerKeys(d *dialog, w int) menuLine {
+	var copyHint string
+	if i, ok := m.host.byID[copyThreadID]; ok && d.selectedThreadID() != "" {
+		copyHint = threadPickerCopyButton + " " + m.actionBinding(m.host.actions[i])
+	}
+	hints := []string{copyHint, "↑↓ move", "↵ choose", "type to filter"}
+	if i, ok := m.host.byID[newThreadID]; ok && d.threadPicker.selectedRow(d).destination != nil {
+		hints = append(hints, "ctrl+x "+m.host.actions[i].action.Binding.Leader+" new here")
+	}
+	keys := fitMenuKeys(w, hints)
+	line := strings.Join(keys, "  ")
+	if copyHint != "" && keys[0] == copyHint {
+		return menuLine{m.control(threadPickerCopyButton) + m.quiet(line[len(threadPickerCopyButton):]), threadPickerCopyTarget}
+	}
+	return chromeLine(m.quiet(line))
 }

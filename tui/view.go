@@ -141,7 +141,7 @@ func (m *Model) View() tea.View {
 		attachments = []displayRow{m.attachmentRow(t, w)}
 		free--
 	}
-	if free > 1 && m.notice.text != "" {
+	if free > 1 && m.notice.text != "" && (d == nil || d.threadPicker == nil) {
 		notice.text = m.paint(m.notice.tone, ansi.Truncate(oneLine(m.notice.text), w, "…"))
 		free--
 	}
@@ -372,6 +372,10 @@ func (m *Model) View() tea.View {
 			y := top + j
 			f.rows[y] = surface(margin+fit(row, w)+margin, m.palette.panelInk)
 			f.hits[y] = nil // the focused panel owns this row
+			if d.threadPicker != nil && panel.targets[j] == threadPickerCopyTarget {
+				f.hits[y] = []spanHit{{first: pane.edge, last: pane.edge + len(threadPickerCopyButton),
+					action: x.ActionRef{ID: copyThreadID, Target: string(d.selectedThreadID())}}}
+			}
 		}
 		f.dialogToken, f.dialogX, f.dialogY = d.token, pane.edge, top
 		f.dialogWidth, f.dialogHeight, f.dialogChoices = w, len(panel.rows), panel.targets
@@ -771,6 +775,14 @@ func (m *Model) mouse(msg tea.Msg) tea.Cmd {
 				i := p.Y - f.dialogY
 				if i >= 0 && i < len(f.dialogChoices) {
 					target := f.dialogChoices[i]
+					if target == threadPickerCopyTarget && d.threadPicker != nil {
+						if hit, ok := m.hitAt(p.X, p.Y); ok {
+							m.leader = ""
+							b := maxEffects
+							return m.invoke(d.route, hit.action, &b)
+						}
+						return nil
+					}
 					if d.subagent != nil {
 						if target == subagentOpenTarget {
 							return m.subagentKey(d, "enter")

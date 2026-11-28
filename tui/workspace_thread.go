@@ -178,11 +178,3 @@ func shortenDirectory(s string, w int) string {
 	}
 	return s
 }
-
-func (m *Model) threadPickerKeys(d *dialog, w int) string {
-	hints := []string{"↑↓ move", "↵ choose", "type to filter"}
-	if i, ok := m.host.byID[newThreadID]; ok && d.threadPicker.selectedRow(d).destination != nil {
-		hints = append(hints, "ctrl+x "+m.host.actions[i].action.Binding.Leader+" new here")
-	}
-	return m.menuKeys(w, hints...)
-}

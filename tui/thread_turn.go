@@ -45,11 +45,7 @@ func (m *Model) syncThreadTurn() tea.Cmd {
 		return nil
 	}
 	p := &d.threadPicker.turn
-	choice, ok := d.choice()
-	id := sdk.ID(choice.ID)
-	if !ok || !id.Valid() {
-		id = "" // navigation and creation rows have no transcript
-	}
+	id := d.selectedThreadID()
 	var answer sdk.ID
 	if id == m.active && id != "" {
 		// Refresh after another reply commits on the existing feed. Other

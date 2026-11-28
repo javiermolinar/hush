@@ -46,7 +46,7 @@ unless the change explicitly replaces them.
 
 | Surface | Behavior |
 | --- | --- |
-| `/threads` (`Ctrl+X S`), `/threads-all` | Browse workspace groups by name, title or committed message text. Preview the focused row's latest committed prompt and reply (possibly unanswered) without opening it. `/close` hides a tab without stopping work. |
+| `/threads` (`Ctrl+X S`), `/threads-all` | Browse workspace groups by name, title or committed message text. Preview the focused row's latest committed prompt and reply (possibly unanswered) without opening it. Click **Copy ID** or press `Ctrl+Y` (`Ctrl+X I I` if intercepted) to copy the focused thread's ID without switching to it. `/close` hides a tab without stopping work. |
 | `/diff` (`Ctrl+X I D`) | Read-only comparison in the active thread's checkout, or against `HEAD` in a trusted local launch directory before the first thread. Enter opens a file; Tab in the list switches range when a file checkpoint is available. |
 | `/worktree`, `/checkpoint`, `/rewind` | Create a separate checkout, mark a point in history or review a rewind. A rewind preview shows scope before confirmation. Closing a tab keeps its checkout. |
 | `/plan` (`Ctrl+X I N`) | Browse this workspace, other workspaces and closed plans without creating a thread. Enter opens a plan; Space selects steps, or the focused step is the default. Enter runs here, `w` runs in a new managed worktree and switches to its thread. `Tab` switches step details; `h` opens history, where Enter opens a run's thread. `c` closes or reopens a plan of this workspace when allowed. |

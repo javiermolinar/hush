@@ -788,7 +788,7 @@ func (m *Model) selectRows(d *dialog, w, n int) menuFrame {
 	}
 	c.keys = chromeLine(m.menuKeys(w, "↑↓ move", key, "type to filter"))
 	if d.threadPicker != nil {
-		c.keys = chromeLine(m.threadPickerKeys(d, w))
+		c.keys = m.threadPickerKeys(d, w)
 	} else if d.config != nil {
 		c.keys = chromeLine(m.menuKeys(w, "↑↓ move", "↵ use", "ctrl+d make default", "type to filter"))
 	}
@@ -796,6 +796,10 @@ func (m *Model) selectRows(d *dialog, w, n int) menuFrame {
 		var out menuFrame
 		if d.message != "" && h >= 3 {
 			out.add(m.quiet(oneLine(d.message)), -1)
+		}
+		if d.threadPicker != nil && m.notice.text != "" && h-len(out.rows) >= 2 {
+			// The picker covers the transcript notice, so show copy feedback here.
+			out.add(m.paint(m.notice.tone, oneLine(m.notice.text)), -1)
 		}
 		if h-len(out.rows) >= 2 {
 			placeholder := "Type to filter"

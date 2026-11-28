@@ -15,7 +15,7 @@
                                          │ Prompt: Open the fixture
                                          │ Reply:  Done
   ↵ Switch to  workspace
-  ↑↓ move  ↵ choose  type to filter  esc back
+  [Copy ID] ctrl+y  ↑↓ move  ↵ choose  type to filter  esc back
   ────────────────────────────────────────────────────────────────────────────
   you ›
   Workspace workspace

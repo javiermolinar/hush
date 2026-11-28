@@ -80,6 +80,8 @@ func TestWorkspaceNewThreadHereKeyboard(t *testing.T) {
 	}
 	if frame := ansi.Strip(assertFrame(t, m)); !(strings.Contains(frame, "› + New thread here") && strings.Contains(frame, deployCWD)) || !strings.Contains(frame, "ctrl+x n new here") {
 		t.Fatalf("missing creation row or keyboard hint:\n%s", frame)
+	} else if strings.Contains(frame, "[Copy ID]") || press(m, 'y', tea.ModCtrl) != nil {
+		t.Fatal("copy was available on the creation row")
 	}
 	lookup := press(m, tea.KeyEnter, 0)
 	if m.focusedDialog() == d || len(b.created) != 0 {
