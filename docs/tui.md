@@ -106,11 +106,12 @@ to follow the active thread.
 
 The optional [intro report](../protocol/v1/intro.md) supplies uptime, session
 activity, skill counts and context sizing from the backend, without a watch per
-conversation. Fallback counts are **listed**, not **open**. Context initially
-estimates one token per four UTF-8 bytes of prompt and tool declarations; for a
-qualifying current same-model reply it uses reported usage instead. Mark an
-estimate `~` and omit the meter when the model window is unknown. Cumulative
-spend is not context occupancy.
+conversation. Fallback counts are **listed**, not **open**. The context meter
+uses the last measured same-model context, including while tool results or
+user inputs are appended. With no applicable measurement, it estimates one
+token per four UTF-8 bytes of prompt and tool declarations. Mark the estimate
+`~` and omit the meter when the model window is unknown. Cumulative spend is
+not context occupancy.
 
 Show actionable failures separately from parked work; omit aborts, resets and
 nothing-to-answer continues. Use the current report's retry, switch model and

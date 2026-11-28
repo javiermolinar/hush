@@ -86,7 +86,7 @@ func TestFooterUsageDetails(t *testing.T) {
 	col := stringWidth(line[:strings.Index(line, "$5.48")])
 	m.Update(tea.MouseClickMsg(tea.Mouse{Button: tea.MouseLeft, X: col, Y: y}))
 	frame := ansi.Strip(assertFrame(t, m))
-	for _, want := range []string{"Usage details", "Total tokens: 16000000", "Current context: 26000 of 100000 tokens", "keep the draft"} {
+	for _, want := range []string{"Usage details", "Total tokens: 16000000", "Last measured context: 26000 of 100000 tokens", "keep the draft"} {
 		if !strings.Contains(frame, want) {
 			t.Fatalf("missing %q:\n%s", want, frame)
 		}

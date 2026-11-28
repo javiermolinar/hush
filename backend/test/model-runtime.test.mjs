@@ -222,7 +222,7 @@ test("standalone uses provider context usage and Durable's committed compaction 
   await new WorkspaceTrust(agentDir).change(dir, "grant", AbortSignal.timeout(5000));
   await save(join(agentDir, "auth.json"), { fixture: { type: "api_key", key: "fixture-key" } });
   await save(join(agentDir, "models.json"), { providers: { fixture: {
-    baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, api: "openai-completions", models: [custom("chat")],
+    baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, api: "openai-completions", models: [custom("chat"), custom("other")],
   } } });
   const options = { agentDir, dataDir, socket, cwd: dir, idleMs: 10_000,
     model: { provider: "fixture", modelId: "chat" }, faux: false, ephemeral: false };
@@ -236,21 +236,51 @@ test("standalone uses provider context usage and Durable's committed compaction 
   const threadId = String(app.root.id), scope = { threadId };
   const ask = async (text, requestId) => {
     const { submissionId } = ok(await wire.send("submit", { threadId, text, requestId, whenBusy: "reject" }));
-    assert.equal(ok(await wire.send("submission.wait", { threadId, submissionId })).status, "done");
+    const settled = ok(await wire.send("submission.wait", { threadId, submissionId }));
+    assert.equal(settled.status, "done");
+    return settled.answerEntryId;
   };
   const context = async () => ok(await wire.send("ext.intro.get", scope)).context;
   assert.equal((await context()).reportedTokens, undefined);
-  await ask("First fixture turn", "first");
+  const firstAnswer = Number(await ask("First fixture turn", "first"));
   assert.equal((await context()).reportedTokens, 123);
+
+  const { model: [reply] } = await app.root.commit(tx => tx.entry(firstAnswer), BACKGROUND_CONTEXT);
+  const append = entry => app.root.commit(tx => tx.appendEntry(app.root.id, entry), BACKGROUND_CONTEXT);
+  const call = { type: "toolCall", id: "fixture-call", name: "read", arguments: { path: "fixture.txt" } };
+  const toolReply = { ...reply, content: [call], stopReason: "toolUse", timestamp: Date.now(),
+    usage: { ...reply.usage, input: 220, totalTokens: 244 } };
+  await append({ kind: "pi.assistant", model: [toolReply] });
+  await append({ kind: "pi.tool-result", model: [{ role: "toolResult", toolCallId: call.id, toolName: call.name,
+    content: [{ type: "text", text: "fixture output" }], isError: false, timestamp: Date.now() }] });
+  assert.equal((await context()).reportedTokens, 244, "tool results retain the last measurement");
+  await append({ kind: "hush.fixture.notice" });
+  await append({ kind: "pi.user", model: [{ role: "user", content: "follow-up", timestamp: Date.now() }] });
+  await append({ kind: "pi.assistant", model: [{ ...reply, stopReason: "aborted", timestamp: Date.now() }] });
+  assert.equal((await context()).reportedTokens, 244, "trailing input and aborted replies do not replace the measurement");
+  await app.root.commit(async tx => {
+    for (let i = 0; i < 8; i++) await tx.appendEntry(app.root.id, { kind: "hush.fixture.notice" });
+  }, BACKGROUND_CONTEXT);
+  assert.equal((await context()).reportedTokens, 244, "the measurement can be behind more than one page of entries");
+
+  const configure = modelId => wire.send("thread.configure", { ...scope, change: { model: { provider: "fixture", modelId } } }).then(ok);
+  await configure("other");
+  assert.equal((await context()).reportedTokens, undefined, "a different model does not inherit the measurement");
+  await configure("chat");
+  await append({ kind: "hush.fixture.edit", edits: [{ target: firstAnswer, action: "omit" }] });
+  await append({ kind: "hush.fixture.notice" });
+  assert.equal((await context()).reportedTokens, undefined, "an edit invalidates pre-edit usage even with later entries");
   // Leave enough real text for the existing 20k keep-recent policy. The
   // provider reports small usage to prevent an autonomous threshold cut.
   await ask("latest " + "detail ".repeat(16_000), "second");
+  assert.equal((await context()).reportedTokens, 123, "a post-edit reply restores the measurement");
   const { taskId } = ok(await wire.send("thread.compact", scope));
   assert.ok(taskId);
   ok(await wire.send("thread.wait", scope));
   const history = async () => ok(await wire.send("history", { threadId, limit: 20, range: { kind: "before", beforeEntryId: null } })).entries;
   assert.ok((await history()).some(entry => entry.kind === "pi.compaction"), "Durable did not place the summary");
-  assert.equal((await context()).reportedTokens, undefined, "pre-cut usage is not current usage");
+  await append({ kind: "hush.fixture.notice" });
+  assert.equal((await context()).reportedTokens, undefined, "the report does not look past a compaction marker");
   wire.close();
   await app.close();
   assert.deepEqual(await connect(), identity);
@@ -259,4 +289,12 @@ test("standalone uses provider context usage and Durable's committed compaction 
   const current = await app.root.context(BACKGROUND_CONTEXT);
   assert.equal(current.head?.kind, "pi.compaction");
   assert.ok(requests.length > 2);
+
+  await ask("After compaction", "third");
+  await append({ kind: "hush.fixture.notice" });
+  assert.equal((await context()).reportedTokens, 123, "an answer after compaction counts");
+  ok(await wire.send("thread.reset", { ...scope, handoff: "Start over" }));
+  ok(await wire.send("thread.wait", scope));
+  await append({ kind: "hush.fixture.notice" });
+  assert.equal((await context()).reportedTokens, undefined, "the report does not look past a reset marker");
 });

@@ -67,7 +67,7 @@ type IntroAttention struct {
 type IntroContext struct {
 	Window         uint64
 	RenderedBytes  uint64  // rendered system sections, tool definitions, skills and project instructions combined
-	ReportedTokens *uint64 // actual context occupancy, not cumulative usage; nil uses the byte estimate
+	ReportedTokens *uint64 // last measured context occupancy, not cumulative usage; nil uses the byte estimate
 }
 
 // introEntry is a local scrollback anchor, not a valid durable ID. It is

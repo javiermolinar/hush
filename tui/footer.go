@@ -217,11 +217,13 @@ func (m *Model) refreshUsage(d *dialog, t *threadState) {
 		text += fmt.Sprintf("\n\nParent: %s\nSubagents: %s", spendLabel(t.info.Usage), spendLabel(agents))
 	}
 	if v := thread.ContextUse; v.Known && v.Window > 0 {
+		label := "Last measured context"
 		used := strconv.FormatUint(v.Tokens, 10)
 		if v.Estimated {
+			label = "Context estimate"
 			used = "~" + used
 		}
-		text += fmt.Sprintf("\n\nCurrent context: %s of %d tokens", used, contextLimit(thread))
+		text += fmt.Sprintf("\n\n%s: %s of %d tokens", label, used, contextLimit(thread))
 	}
 	if d.output == nil || d.output.raw != text {
 		m.setReviewText(d, text)

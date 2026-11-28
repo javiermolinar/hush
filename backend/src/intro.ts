@@ -3,8 +3,8 @@ import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-wor
 import type { Models } from "@earendil-works/pi-ai";
 import { calculateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { toToolDeclaration } from "@earendil-works/pi-ai/utils/transcript";
-import { AgentDoc, LiveDoc, configure, type CommitChange, type Conversation, type ConversationId, type Cursor,
-  type Agent, type AgentChange, type Harness, type LiveState, type RunFailure, type TaskGraph } from "@earendil-works/pi-durable";
+import { AgentDoc, AssistantEntry, LiveDoc, configure, type CommitChange, type Conversation, type ConversationId, type Cursor,
+  type Agent, type AgentChange, type Harness, type LiveState, type ModelRef, type RunFailure, type TaskGraph } from "@earendil-works/pi-durable";
 import type { IntroAction, IntroAttention, IntroHost, IntroQuery, IntroReport, IntroRunIssue, IntroThread,
   IntroVersion, NativeHost } from "../../server/src/index.js";
 import { checkPreparedModel } from "../../server/src/durable.js";
@@ -14,8 +14,29 @@ import { actionableFailure, displayTitle, failureDetail, ThreadPresentationDoc, 
 
 const MAX_SESSIONS = 256;
 const PAGE = 64;
+const CONTEXT_PAGE = 8;
+const CONTEXT_PAGES = 4;
 const bounded = (s: string, n: number) => Array.from(s.toWellFormed()).slice(0, n).join("");
 const uint = (v: number) => Number.isSafeInteger(v) && v >= 0;
+
+// Look backward in commit order, not model context order: a compaction
+// marker invalidates measurements even from entries it kept in context.
+async function lastMeasuredContext(conv: Conversation, model: ModelRef, ctx: Context): Promise<number | undefined> {
+  let cursor: Cursor | undefined;
+  for (let i = 0; i < CONTEXT_PAGES; i++) {
+    const { items, next } = await conv.entries({ order: "descending" }, CONTEXT_PAGE, cursor, ctx);
+    for (const entry of items) {
+      if (entry.head !== undefined || entry.edits?.length) return;
+      const reply = AssistantEntry.is(entry) ? entry.model?.[0] : undefined;
+      if (reply?.role !== "assistant" || !["stop", "length", "toolUse"].includes(reply.stopReason)) continue;
+      if (reply.provider !== model.provider || reply.model !== model.modelId) return;
+      const used = calculateContextTokens(reply.usage);
+      if (uint(used) && used > 0) return used;
+    }
+    if (!next) return;
+    cursor = next;
+  }
+}
 
 function rosterChange(change: CommitChange) {
   if (change.type === "conversation") return true;
@@ -313,23 +334,14 @@ export class IntroReports implements IntroHost {
     const ref = agent.model;
     const model = ref && this.runtime.getModel(ref.provider, ref.modelId);
     let context: IntroReport["context"];
-    if (model?.contextWindow && uint(model.contextWindow)) {
+    if (ref && model?.contextWindow && uint(model.contextWindow)) {
       const sections = await this.resources.promptSections(cwd, true, ctx.abortSignal);
       const prompt = Object.values(sections).filter(text => text !== undefined).join("\n\n");
       const instructions = agent.instructions ? `\n\n<instructions>\n${agent.instructions}\n</instructions>` : "";
       const tools = JSON.stringify(agent.tools.map(toToolDeclaration));
-      context = { window: model.contextWindow, renderedBytes: Buffer.byteLength(prompt + instructions) + Buffer.byteLength(tools) };
-      // One bounded read, not a history scan. A newer reset, compaction,
-      // edit, user message, or tool result makes the prior count inapplicable.
-      if (bound) {
-        const latest = (await conv.entries({}, 1, undefined, ctx)).items[0];
-        const message = latest?.model?.at(-1);
-        if (!latest?.head && !latest?.edits?.length && message?.role === "assistant" && message.model === ref!.modelId &&
-            message.provider === ref!.provider && message.stopReason !== "error" && message.stopReason !== "aborted") {
-          const used = calculateContextTokens(message.usage);
-          if (uint(used) && used > 0) context.reportedTokens = used;
-        }
-      }
+      const reportedTokens = bound ? await lastMeasuredContext(conv, ref, ctx) : undefined;
+      context = { window: model.contextWindow, renderedBytes: Buffer.byteLength(prompt + instructions) + Buffer.byteLength(tools),
+        ...(reportedTokens !== undefined && { reportedTokens }) };
     }
     const thread = bound && version === 2 ? await this.#thread(conv, ref, ctx) : undefined;
     return { cwd: bounded(cwd, 4096), ...(ref && { model: { provider: bounded(ref.provider, 160), modelId: bounded(ref.modelId, 160) } }),

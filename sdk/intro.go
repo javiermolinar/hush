@@ -72,7 +72,7 @@ type IntroRunIssue struct {
 type IntroContext struct {
 	Window         uint64  `json:"window"`
 	RenderedBytes  uint64  `json:"renderedBytes"`
-	ReportedTokens *uint64 `json:"reportedTokens,omitempty"`
+	ReportedTokens *uint64 `json:"reportedTokens,omitempty"` // last measured context, not cumulative usage
 }
 
 type IntroUpdate struct {
