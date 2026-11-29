@@ -38,7 +38,8 @@ headless has no pane route. Invocation-private `--no-session` runs are tool-free
 - `plan_read({planId?})` reads one plan or lists plans in the calling thread's
   workspace. `plan_save({planId?, baseRevision, title, steps})` creates one
   with `baseRevision: 0` and no ID, or revises an open plan by its current
-  revision. A stale revision fails without changes. Saving never starts a run.
+  revision. A stale revision or a bare placeholder step prompt (such as `x`,
+  `TODO` or `...`) fails without changes. Saving never starts a run.
 - `plan_report({steps})` records `{stepId, status, detail}` for selected
   steps of the active run. The status is `done` or `blocked`; supply the reason
   for a block. It cannot report an unselected step or block a done step.

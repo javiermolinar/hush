@@ -35,6 +35,8 @@ const saveParameters = { type: "object", additionalProperties: false, required: 
 } } as const;
 
 const plainText = (s: string, bytes: number) => s.isWellFormed() && !s.includes("\0") && Buffer.byteLength(s) <= bytes;
+// Match a single character or a bare placeholder, not concise instructions that mention one.
+const placeholderPrompt = /^(?:.|\.{3}|(?:TODO|TBD)[.:]?)$/iu;
 
 function checkSteps(steps: readonly PlanStepDefinition[]) {
   const prior = new Set<string>();
@@ -42,6 +44,8 @@ function checkSteps(steps: readonly PlanStepDefinition[]) {
     if (!planStepID(step.id) || prior.has(step.id) || step.requires?.some(dep => !prior.has(dep)))
       return "Step IDs must be unique; prerequisites must appear earlier.";
     if (!plainText(step.prompt, planPromptBytes) || !plainText(step.title, 640)) return `Step ${step.id} has invalid text.`;
+    if (placeholderPrompt.test(step.prompt.trim()))
+      return `Step ${step.id} has a placeholder prompt. Describe the outcome and how to verify it.`;
     const d = step.delegate;
     if (d && (d.worktree !== undefined && (!plainText(d.worktree, 255) || /[\s\p{Cc}]/u.test(d.worktree)) ||
         d.pwd !== undefined && !plainText(d.pwd, 1024) ||

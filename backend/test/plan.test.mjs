@@ -174,6 +174,51 @@ test("ordinary turns save, list and revise plans by ID, revision-checked", { tim
   denied(await (await connect([1], null)).send("ext.plan.list", { cwd: config.cwd, page: 0 }), "unsupported_capability");
 });
 
+test("placeholder prompts cannot create or revise plans", { timeout: 20_000 }, async t => {
+  const { boot, config } = await layout(t);
+  let draft;
+  const provider = await planProvider(t, config.agentDir, ({ results }) => results.length ? "Done." : [call("plan_save", draft)]);
+  const connect = await boot({ model: provider.model });
+  const a = await connect();
+  const owner = (await a.rpc("thread.new", {})).id;
+  const list = () => a.rpc("ext.plan.list", { cwd: config.cwd, page: 0 });
+  const save = async (requestId, args) => {
+    draft = args;
+    await ask(a, owner, "Save the plan", requestId);
+    const messages = (await transcript(a, owner)).flatMap(e => e.messages ?? []);
+    const result = messages.findLast(m => m.role === "toolResult" && m.name === "plan_save");
+    assert.ok(result, "expected a plan_save result");
+    return result;
+  };
+
+  const step = { id: "review", title: "P", prompt: "Review TODO comments." };
+  const create = { baseRevision: 0, title: "Review comments", steps: [step] };
+  const empty = await list();
+  assert.deepEqual(empty.plans, []);
+  const rejected = await save("stub-create", { ...create, steps: [{ ...step, prompt: "x" }] });
+  assert.equal(rejected.isError, true);
+  assert.match(rejected.blocks[0].text, /^Step review has a placeholder prompt\./);
+  assert.deepEqual(await list(), empty, "a rejected create leaves the catalog unchanged");
+
+  const saved = await save("complete-create", create);
+  assert.equal(saved.isError, false);
+  const planId = savedPlanId(saved.blocks[0].text);
+  assert.ok(planId);
+  const get = () => a.rpc("ext.plan.get", { cwd: config.cwd, planId });
+  const before = await get(), catalog = await list();
+  assert.equal(before.plan.revision, 1);
+  assert.deepEqual(before.plan.steps, [{ ...step, status: "pending" }], "a concise one-step plan is valid");
+
+  for (const [i, prompt] of ["x", " \tToDo:\n", "TBD", "..."].entries()) {
+    const revised = await save(`stub-revision-${i}`, { ...create, planId, baseRevision: 1,
+      steps: [step, { id: "followup", title: "Follow up", prompt }] });
+    assert.equal(revised.isError, true);
+    assert.match(revised.blocks[0].text, /^Step followup has a placeholder prompt\./);
+    assert.deepEqual(await get(), before, "a rejected revision leaves the saved definition unchanged");
+    assert.deepEqual(await list(), catalog, "a rejected revision leaves the catalog unchanged");
+  }
+});
+
 test("a run works inline steps, delegates a step and frees its steps when it settles", { timeout: 25_000 }, async t => {
   const { boot, stop, config } = await layout(t);
   const gate = Promise.withResolvers(), busy = Promise.withResolvers(), reported = Promise.withResolvers(), finish = Promise.withResolvers();
