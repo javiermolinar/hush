@@ -9,7 +9,10 @@ import { projectView } from "../../dist/server/src/durable.js";
 import { cleanJSON, encode, patchShape } from "../../dist/server/src/wire.js";
 import { checkTarget, samples, summary } from "./perf.mjs";
 
-const count = samples(1000), warmup = 500; // warm the JIT before timing
+// With a shorter warmup, the first case still times V8 tiering up the
+// projection and diff code, whatever its size. The answer restarts after the
+// warmup, so the timed flushes cover the same answer lengths in every case.
+const count = samples(1000), warmup = 3000;
 const target = 0.1; // ms p99 per flush, projection-memo
 
 function entries(n, toolBytes) {
@@ -39,6 +42,7 @@ function measure(n, toolBytes) {
   const phases = { project_and_validate: [], diff: [], encode: [] }, total = [];
   let before = projectView(view(records, "")), rev = 0, text = "";
   for (let i = 0; i < warmup + count; i++) {
+    if (i === warmup) before = projectView(view(records, text = ""));
     text += " token";
     const t0 = performance.now();
     const next = projectView(view(records, text));

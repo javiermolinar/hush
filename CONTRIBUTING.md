@@ -68,7 +68,8 @@ The performance contract has a case for each clause. They run in `mise run test`
 enforces their targets on a quiet native host by default; hosted CI sets
 `HUSH_PERF_MODE=report` and only reports them. A case that misses its target today logs
 `performance target missed (known, until <step>)` instead of failing, naming the plan step that
-fixes it. After the development build:
+fixes it. `go test` runs the replica case beside other packages, so it enforces the best p99 of
+five identical rounds. After the development build:
 
 ```sh
 go test -count=1 -v ./sdk -run TestReplicaApplyBudget                # replica patch cost
