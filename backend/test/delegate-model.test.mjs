@@ -111,7 +111,7 @@ async function fixture(t, answer, validate) {
   h = await Harness.open(new MemoryStorage(), { models, registry,
     env: () => new LocalEnvironment(repo), settings: { compaction: { enabled: false }, retry: { enabled: false } } }, ctx);
   const parent = await h.root(ctx, { agent: { cwd: repo, model: first, thinkingLevel: "off" } });
-  t.after(() => h.close(ctx));
+  t.after(async () => { await h.close(ctx); await rm(dir, { recursive: true, force: true }); });
   return { h, ctx, parent, service, models };
 }
 

@@ -45,7 +45,7 @@ async function fixture(t, { policyHook } = {}) {
   h = await Harness.open(new MemoryStorage(), { models, registry, env: ({ cwd }) => new LocalEnvironment(cwd ?? repo),
     settings: { compaction: { enabled: false }, retry: { enabled: false } } }, ctx);
   const caller = await h.root(ctx, { agent: { cwd: repo, model } });
-  t.after(() => h.close(ctx));
+  t.after(async () => { await h.close(ctx); await rm(dir, { recursive: true, force: true }); });
   const target = async (cwd, entries = []) => {
     const conversation = await h.createConversation({ ownership: { kind: "ownerless" }, agent: { cwd, model } }, ctx);
     for (const entry of entries) await conversation.commit(tx => tx.appendEntry(conversation.id, entry), ctx);

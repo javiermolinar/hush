@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
@@ -50,7 +50,7 @@ async function fixture(t, answer, { maxTurns, coding = { name: "fixture-subagent
     settings: { compaction: { enabled: false }, retry: { enabled: false } } }, ctx);
   const parent = await h.root(ctx, { agent: { cwd: repo, model: { provider: "faux", modelId: "faux-1" }, ...(maxTurns && { maxTurns }) } });
   const unwatch = service.watchFailures();
-  t.after(async () => { unwatch(); await h.close(ctx); });
+  t.after(async () => { unwatch(); await h.close(ctx); await rm(dir, { recursive: true, force: true }); });
   const entries = async () => (await parent.entries({}, 128, undefined, ctx)).items.toSorted((a, b) => a.id - b.id);
   const workers = async () => (await h.commit(async tx =>
     (await tx.scanTasks({ conversationId: parent.id, kind: "hush.subagent", order: "ascending" }, 16)).items, ctx));
