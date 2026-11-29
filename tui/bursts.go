@@ -101,8 +101,9 @@ func (t *threadState) projectionAdd(ids []sdk.ID, appendOnly bool) {
 	}
 }
 
+// A merge input continues its run, so it does not start a turn.
 func (r *record) startsTurn() bool {
-	return len(r.entry.Record.Messages) > 0 && r.entry.Record.Messages[0].Role == "user"
+	return len(r.entry.Record.Messages) > 0 && r.entry.Record.Messages[0].Role == "user" && !mergeInput(r.entry.Record)
 }
 
 func (t *threadState) projectRecord(p *activityProjection, r *record) bool {
@@ -110,9 +111,10 @@ func (t *threadState) projectRecord(p *activityProjection, r *record) bool {
 	r.voice = voiceAgent
 	r.thoughts = 0
 	e := r.entry.Record
-	if e.Kind == planReviewEntry || e.Kind == workerNoticeEntry || e.Kind == scheduleNoticeEntry {
-		// A background review or park notice does not break the current
-		// turn's tool burst.
+	if e.Kind == planReviewEntry || e.Kind == workerNoticeEntry || e.Kind == scheduleNoticeEntry ||
+		e.Kind == subagentResultsEntry || mergeInput(e) {
+		// A background review, park notice or merge does not break the
+		// current turn's tool burst.
 		r.visible = true
 		return true
 	}

@@ -1,7 +1,9 @@
 # Backend subagents (`subagents:1–2`)
 
 The backend's [`subagent` model tool](../../docs/agent-tools.md#delegates)
-starts workers for a parent turn or plan run. This capability only observes
+starts workers for a parent turn or plan run and returns at once; the run
+merges their results after the parent answers
+([subagents](../../docs/thread-model.md#subagents)). This capability only observes
 public logs and usage; there is no socket method to launch, attach to or
 mutate the child. The model tool does not need this capability to be negotiated.
 
@@ -24,8 +26,10 @@ Events are grouped by worker in start order:
   `cancelled`, or `timed_out` for results saved by older builds. Transport EOF without a terminal event isn't
   evidence of completion.
 
-The parent's tool result uses the bounded committed public text, not uncommitted provider partials, and indicates
-failure separately. Native print keeps stdout for the final parent answer.
+The merge places the bounded committed public text, not uncommitted provider partials, in the model's copy of one
+`hush.subagent.results` entry. Core history projects that entry as display text with one `Subagent <id> · <status>`
+line per worker and no log text, not as an answer; the roster serves the logs. The parent submission
+settles after the merge. Native print keeps stdout for the final parent answer.
 
 ## Thread overview (`subagents:2`)
 
@@ -68,4 +72,6 @@ capability does not expose this: `ext.subagents.wait` and
 
 Worker rows gain `model` and `thinking` without a version bump. A strict client
 of an earlier build may fail closed on them after successful negotiation;
-support matched client and backend builds.
+support matched client and backend builds. A client of an earlier build also
+shows a `hush.subagent.results` entry as plain text and the merge input as a
+user message; no capability gates core history entries.

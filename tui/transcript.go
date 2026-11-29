@@ -250,7 +250,7 @@ func (t *threadState) merge(values []sdk.Entry) []*record {
 		added = append(added, r)
 		ids = append(ids, e.ID)
 		if e.Kind != planPreviewEntry && e.Kind != workerNoticeEntry && e.Kind != scheduleNoticeEntry &&
-			!checkpointMarker(e.Kind) && lessID(t.lastAnswerID, e.ID) {
+			e.Kind != subagentResultsEntry && !checkpointMarker(e.Kind) && lessID(t.lastAnswerID, e.ID) {
 			var parts []string
 			for _, msg := range r.entry.Record.Messages {
 				if msg.Role != "assistant" {
@@ -402,7 +402,10 @@ func (m *Model) recordContent(ctx extension.RenderContext, t *threadState, r *re
 	var content extension.Content
 	var cards []blockRange
 	var handled bool
-	if hook, ok := m.host.entries[r.entry.Kind()]; ok {
+	if mergeInput(r.entry.Record) {
+		// Durable stores the merge input as a user entry; it is not a prompt.
+		content, handled = extension.Content{{Text: "Merging subagent results", Tone: extension.Muted}}, true
+	} else if hook, ok := m.host.entries[r.entry.Kind()]; ok {
 		content, handled = hook.Render(ctx, detachEntryForRender(r.entry))
 	}
 	if !handled {

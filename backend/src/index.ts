@@ -121,6 +121,7 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
   let wasm: WasmAssets | undefined;
   let workspaceFiles: WorkspaceFiles | undefined;
   let gitDiff: GitDiffService | undefined;
+  let stopSubagentWatch: (() => void) | undefined;
   let stopGrantWatch: (() => void) | undefined;
   let codemode: Awaited<ReturnType<typeof workspaceCodemode>> | undefined;
   let h: Harness | undefined, server: ReturnType<typeof createCoreServer> | undefined;
@@ -143,6 +144,7 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
       () => gitDiff?.close(),
       () => workspaceFiles?.close(),
       () => threadDirectory?.close(),
+      () => stopSubagentWatch?.(),
       () => h?.close(context),
       () => codemode?.sandbox.close(),
       () => wasm?.close(),
@@ -353,6 +355,8 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
     const root = modelIssue ? await h.conversation(ROOT_CONVERSATION_ID, context)
       : await h.root(context, { agent: await defaults(config.cwd, context) });
     if (!root) throw modelIssue; // A store without a root has no history to serve.
+    // A failed run's workers end with it; see Subagents.watchFailures.
+    if (subagents && !modelIssue) stopSubagentWatch = subagents.watchFailures();
     let connected = false;
     let quiescentSince: number | undefined;
     const check = () => {

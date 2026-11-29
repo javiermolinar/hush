@@ -19,7 +19,7 @@ const removed = (name, initial, version) => defineTask({ name, version, initial:
 }, abort: () => { throw new Error("the removed definition must not run after restart"); } });
 
 const kinds = [["hush.plan-review", "open", 1], ["hush.review-worker", "gate", 1], ["hush.plan-scoped-run", "next", 1],
-  ["hush.plan-scoped-run", "next", 2], ["hush.plan-fixture-run", "next", 1]];
+  ["hush.plan-scoped-run", "next", 2], ["hush.plan-fixture-run", "next", 1], ["hush.subagent.join", "check", 1]];
 for (const [name, initial, version] of kinds) test(`a stored ${name} v${version} task drains after restart`, { timeout: 8_000 }, async t => {
   const removedReview = removed(name, initial, version);
   const ctx = withAbortSignal(t.signal, BACKGROUND_CONTEXT);

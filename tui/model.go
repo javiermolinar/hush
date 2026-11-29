@@ -1002,6 +1002,8 @@ func (m *Model) localEffect(r ownerRoute, e extension.Local, budget *int) tea.Cm
 		return m.openGitDiff(r)
 	case openSubagentsOp:
 		return m.openSubagents(r)
+	case openSubagentLogOp:
+		return m.openSubagentLog(r, sdk.ID(e.Text))
 	case openWorkspaceTrustOp:
 		return m.openWorkspaceTrust(r)
 	case openUsageOp:

@@ -25,4 +25,7 @@ export const retiredTasks = defineExtension({ name: "hush-retired-tasks", tasks:
   // Scoped plan runs and the faux plan fixture, removed with `plan:1`.
   retired("hush.plan-scoped-run", "next", ["next", "submit", "settle", "settleMain", "publishMain", "interrupted"], 2),
   retired("hush.plan-fixture-run", "next", ["next", "submit", "settle", "settleMain", "publishMain", "interrupted"]),
+  // The join-claim resolver of an unreleased background-subagent build,
+  // replaced by the merge at the end of the parent's turn.
+  retired("hush.subagent.join", "check", ["check"]),
 ] });

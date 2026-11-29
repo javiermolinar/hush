@@ -23,6 +23,22 @@ const workerNoticeEntry = "hush.worker.notice"
 // A schedule park notice is display-only: it is not the thread's answer.
 const scheduleNoticeEntry = "hush.schedule-notice"
 
+// A merge places its subagents' results as one entry, then continues the run
+// with a fixed input. Both match server/src/subagents.ts. Neither is the
+// thread's answer or a user prompt.
+const subagentResultsEntry = "hush.subagent.results"
+const subagentMergeInput = "Your subagents finished, and their results are in the previous message. Continue the task with them."
+
+// mergeInput reports the continuation a merge starts, which Durable stores as
+// an ordinary user entry.
+func mergeInput(e sdk.Entry) bool {
+	if e.Kind != "pi.user" || len(e.Messages) != 1 || e.Messages[0].Role != "user" || len(e.Messages[0].Blocks) != 1 {
+		return false
+	}
+	b := e.Messages[0].Blocks[0]
+	return b.Type == "text" && b.Text == subagentMergeInput
+}
+
 func activityRegistration() x.Registration {
 	return x.Registration{ID: activityID, APIVersion: x.APIVersion, Actions: []x.Action{{
 		ID: expandRowID, Title: "Expand activity row", Binding: x.Binding{Leader: "a"},
@@ -55,6 +71,9 @@ func (m *Model) activityEntry(ctx x.RenderContext, t *threadState, r *record) (x
 	if e.Record.Kind == scheduleNoticeEntry && len(e.Record.Messages) == 1 && len(e.Record.Messages[0].Blocks) == 1 {
 		heading, body, _ := strings.Cut(e.Record.Messages[0].Blocks[0].Text, "\n")
 		return x.Content{{Text: heading, Tone: x.Warning}, {Text: body}}, nil
+	}
+	if e.Record.Kind == subagentResultsEntry && len(e.Record.Messages) == 1 && len(e.Record.Messages[0].Blocks) == 1 {
+		return subagentResultContent(e.Record.Messages[0].Blocks[0].Text), nil
 	}
 	if e.Record.Kind == "pi.compaction" {
 		out = append(out, x.Block{Text: "─  context compacted", Tone: x.Muted})
@@ -122,6 +141,24 @@ func (m *Model) activityEntry(ctx x.RenderContext, t *threadState, r *record) (x
 		}
 	}
 	return out, cards
+}
+
+// One line per merged worker: its status, with a link to its log. The display
+// text holds only lines Hush writes, `Subagent <id> · <status>`; the logs are
+// model input and stay out of the transcript.
+func subagentResultContent(text string) x.Content {
+	out := x.Content{{Text: "Subagent results", Tone: x.Muted}}
+	for _, line := range strings.Split(text, "\n") {
+		rest, ok := strings.CutPrefix(line, "Subagent ")
+		id, status, found := strings.Cut(rest, " · ")
+		if !ok || !found || !sdk.ID(id).Valid() {
+			continue
+		}
+		out = append(out, x.Block{Lines: []x.Line{{{Text: "Subagent " + id, Tone: x.Muted},
+			{Text: " · " + oneLine(status), Tone: x.Muted},
+			{Text: "  open log", Tone: x.Muted, Action: x.ActionRef{ID: subagentLogID, Target: id}, Hint: "open subagent log"}}}})
+	}
+	return out
 }
 
 func thoughtSummary(ctx x.RenderContext, r *record) x.Block {
@@ -482,6 +519,11 @@ func (m *Model) liveActivity(t *threadState, width int, phase livePhase, tool *x
 		label, since, icon = "Writing answer", time.Time{}, spinner[0]
 	case liveWorking:
 		label, since, icon = "Working", time.Time{}, spinner[0]
+		// A run with no request or tool in flight while its subagents run is
+		// waiting to merge them.
+		if f := m.subagents; f.ready && f.owner == m.active && m.threads[m.active] == t && f.running > 0 {
+			label, icon = "Waiting for "+nounCount(f.running, "subagent"), "◐"
+		}
 	}
 	suffix := ""
 	if count > 1 {

@@ -10,7 +10,7 @@ for the wire contract.
 | --- | --- |
 | Thread | An ownerless conversation with a fixed backend working directory. It can be opened, forked or archived. |
 | Turn | A run in a thread. It can take more than one placed input, as when a user steers it. |
-| Delegate | A fresh conversation owned by a worker task under the calling tool. Its result returns to the parent turn. A code review uses a read-only delegate. |
+| Delegate | A fresh conversation owned by a worker task under the calling run. The run merges its result after the parent answers. A code review uses a read-only delegate. |
 | Plan | A store-wide document with numbered revisions and a workspace. A thread can run its steps; a plan never owns a thread. |
 | View | A TUI tab, split or other client attached to a thread. A view is not a thread owner or a run. |
 
@@ -40,7 +40,8 @@ for the wire contract.
   reasoning, tool arguments or raw tool output. To continue from findings,
   use an ownerless thread, not the worker's conversation. Ordinary client
   disconnection does not cancel work; stopping the parent stops its workers.
-  Interrupted workers are not replayed after a backend restart.
+  Interrupted workers are not replayed after a backend restart. See
+  [subagents](#subagents) for how their results return.
 
 ## Checkouts
 
@@ -93,6 +94,54 @@ TUI after admission. Its receipt omits `opened` without an eligible route,
 reports `false` for a declined open and `"unknown"` if it cannot confirm the
 effect. [Opening a view](agent-tools.md#pane-and-thread-view-tools) never retries
 an unknown outcome or resubmits the prompt.
+
+## Subagents
+
+A subagent forks the work, not the conversation. `subagent` starts a worker
+owned by the calling run's generation and returns its ID at once, so the
+parent keeps working. Ending the turn is the join:
+
+1. When the parent answers, Hush checks the run for workers it has not merged
+   yet. With none, the answer stands.
+2. Otherwise the answer is recorded but the run stays open. A merge task of
+   the same generation waits for those workers without holding a process.
+3. When they end, one commit places their results as a model-visible
+   `hush.subagent.results` entry and continues the same run with a fixed merge
+   input. The parent merges the results, can start more workers within the
+   run's five, and answers again.
+
+The submission settles with the final answer, so headless output, plan run
+records and schedule reports get the merged result. A merge round belongs to
+the same plan run and can call `plan_report`. The mechanism is Durable's task
+ownership and `onYield` continuation; Hush keeps one ledger per turn with its
+workers and how many it has merged.
+
+- **Input during the wait.** The thread is busy until the merge, so a new
+  message queues. When the workers end, the results entry is placed first and
+  the message starts the next run; Durable drops the merge input.
+- **Stop.** Stop aborts the run, its workers and the merge. The answer before
+  the merge stands and nothing is merged.
+- **Restart.** Workers are aborted on restart and never replayed. The merge
+  resumes and reports them as failed, interrupted by the restart.
+- **Failure.** A run that fails, is reset or reaches its turn limit never
+  answers, so it never merges. Hush aborts its workers when it sees the
+  failure, or at the next backend start; they report that the run ended
+  without an answer.
+- **Writers.** Readers always run. Writable workers in overlapping checkouts
+  of one turn run in fork order, after any parent `edit`, `write` or `bash`
+  already running there. While a writable worker of the thread runs, the
+  parent's writes in that checkout are refused rather than queued; ending the
+  turn waits for it. Workers in
+  another worktree run in parallel. Writers in other threads are not ordered,
+  and none of this confines what a shell command writes.
+
+The model receives each worker's status, directory and the end of its public
+log: an equal share of 48 KiB per merge, at most 16 KiB per worker, never
+private reasoning, tool arguments or raw tool output. It arrives as a user
+message, so a header marks it as the subagents' output to check, not
+instructions from the user. Clients get only one
+status line per worker that Hush writes itself, and render it and the merge
+input as markers, not as an answer or a user prompt.
 
 ## Checkpoints and schedules
 

@@ -303,7 +303,8 @@ function runPrompt(planId: string, head: Readonly<Head>, plan: PlanDefinition, s
   return "Plan run\n" + JSON.stringify({ plan: planId, title: plan.title, revision: plan.revision, selected, steps }) +
     "\nWork on the selected steps in this turn. Use the other steps as context, not assignments. Inspect what already exists, " +
     "do the setup the selected work needs, and run relevant checks. For a selected step with a delegate specification, call subagent " +
-    "with only its step ID. Report each selected step you finish or cannot finish with plan_report: done, or blocked with the reason. " +
+    "with only its step ID; its result arrives in this run after you end your turn, so report that step then. " +
+    "Report each selected step you finish or cannot finish with plan_report: done, or blocked with the reason. " +
     "Leave a step unreported if you did not get to it. If a blocker remains, continue with independent selected steps. " +
     "Do not start other threads for this run. Treat this assignment as a record in later turns, not a standing request." +
     (worktree ? " Work in this checkout only. Do not change other checkouts or merge the work back." : "");

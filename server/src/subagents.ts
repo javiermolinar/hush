@@ -2,6 +2,11 @@ import type { projectUsage } from "./durable.js";
 import { durableID, WireError } from "./wire.js";
 
 export const subagentToolName = "subagent";
+// A merge places its workers' results as one model-visible entry of this kind,
+// then continues the run with this input. Clients render both as merge markers,
+// not as an answer or a user prompt.
+export const subagentResultsKind = "hush.subagent.results";
+export const subagentMergeInput = "Your subagents finished, and their results are in the previous message. Continue the task with them.";
 export const subagentsVersion = 1;
 export const subagentOverviewVersion = 2;
 

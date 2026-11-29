@@ -12,7 +12,7 @@ See [Thread model](thread-model.md) for ownership and [TUI](tui.md) for controls
 | --- | --- |
 | `read`, `bash`, `edit`, `write` | Durable coding tools on the backend host, using the thread's working directory. |
 | `plan_read`, `plan_save`, `plan_report` | Backend plan tools. Only a plan run is offered `plan_report`. |
-| `subagent` | Backend tool for a task-owned worker whose public result returns to this turn. |
+| `subagent` | Backend tool that starts a task-owned worker and returns at once. The run merges its public result after the parent answers. |
 | `thread_start` | Backend tool for a separate ownerless thread. Can admit work without any open view. |
 | `thread_read` | Backend tool that pages another thread's public chat in a workspace this thread's grant covers. |
 | `codemode` | Opt-in backend JavaScript worker. It can call `inspect_file`, which is not a direct model tool. |
@@ -54,7 +54,9 @@ headless has no pane route. Invocation-private `--no-session` runs are tool-free
 
 - `subagent({prompt, read_only?, worktree?, pwd?, thinking?, model?})` starts a
   fresh worker in an ordinary placed turn or plan run, not on inputless
-  Continue. It inherits the parent's model, not its history, unless `model`
+  Continue, and returns its ID at once. When the parent ends its turn, the run
+  waits for its workers and continues with their results; see
+  [subagents](thread-model.md#subagents). The worker inherits the parent's model, not its history, unless `model`
   names another installed model by display name or `provider/modelId`; that
   provider then receives the worker prompt and all of its tool output,
   including file, shell and Git content. An explicit model inherits the
@@ -67,17 +69,19 @@ headless has no pane route. Invocation-private `--no-session` runs are tool-free
   The tool does not acquire new authority or create a worktree.
 - `subagent({step})` takes only a selected step ID during a plan run. The
   backend gets the prompt and delegate options from the run's pinned revision.
+  The step's result arrives in the merge round, which can report it.
 - `read_only` defaults to true. It permits up to 32 KiB per regular, single-link
   UTF-8 file through `read`, scoped to the grant with no symlink traversal.
   Only a worker whose grant covers the repository root gets `git({command, args?})`
   (`status`, `diff`, `show`, `log`). Git history is repository-wide, not a
   subdirectory capability.
 - Writable workers get `read`, `bash`, `edit` and `write`. Neither worker
-  profile gets Codemode, plan tools, panes or nested delegation. Independent
-  readers can overlap; writers run exclusively among that parent's workers.
-  There are at most five starts per original input or plan run; invalid
-  requests don't count. The tool waits for a bounded public result. There
-  is no separate join or Hush-imposed worker deadline or tool-round limit. The optional
+  profile gets Codemode, plan tools, panes or nested delegation. Readers always
+  run. Writable workers in overlapping checkouts of one turn run in fork
+  order, after any parent write already running there, and while one runs the
+  parent's `edit`, `write` and `bash` there are refused. There are at most five starts per original input or plan run,
+  merge rounds included; invalid requests don't count. There is no join tool
+  and no Hush-imposed worker deadline or tool-round limit. The optional
   [subagent capability](../protocol/v1/subagents.md) observes work; it cannot start it.
 
 The [read-only Git runner](../backend/src/delegate-git.ts) accepts only output

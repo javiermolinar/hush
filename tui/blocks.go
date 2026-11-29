@@ -33,6 +33,11 @@ func builtins(workspaceTrust bool) x.Registration {
 		{ID: subagentsID, Title: "Subagents", Binding: x.Binding{Leader: "i g"}, Requires: x.Subagents,
 			Available: func(c x.Context) bool { return c.ActiveThreadID.Valid() },
 			Run:       func(x.Context, x.Invocation) x.Outcome { return x.Outcome{x.Local{Op: openSubagentsOp}} }},
+		{ID: subagentLogID, Title: "Open subagent log", Binding: x.Binding{Leader: "i j"}, Requires: x.Subagents,
+			Available: func(c x.Context) bool { return c.ActiveThreadID.Valid() },
+			Run: func(_ x.Context, v x.Invocation) x.Outcome {
+				return x.Outcome{x.Local{Op: openSubagentLogOp, Text: v.Target}}
+			}},
 		local("copy", "Copy last answer", "", "y", "copy", x.CopyLastAnswer),
 		local("code", "Copy last code block", "", "c", "", x.CopyLastCode),
 		local("queue", "Recall queued messages", "alt+up", "q", "", x.RecallQueued),

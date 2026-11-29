@@ -14,6 +14,7 @@ import { isPaneTool } from "./pane-contract.js";
 import { isPaneLaunchEntry, paneOnlyTurn } from "./pane-intent.js";
 import { StartedThread, threadStartName, threadStartRequest } from "./thread-start.js";
 import { threadReadName } from "./thread-read.js";
+import { liveWriter, parentWriters, writerBusy } from "./subagent-writers.js";
 import type { WorkspaceTrust } from "./workspace-trust.js";
 
 export const assignedToolPolicyKind = "hush.assigned-tool-policy";
@@ -335,6 +336,15 @@ export class ToolPolicy {
           ctx.abortSignal?.throwIfAborted();
           return failure(workspaceFileError);
         }
+      }
+      // A writable subagent owns its checkout until it ends. The parent's own
+      // writers there are refused rather than queued, so it can end its turn
+      // and let the merge wait. This orders Hush's tools, not what a shell
+      // command does elsewhere.
+      if (profile.kind === "default" && profile.workspace && parentWriters.has(name)) {
+        const root = profile.workspace.root;
+        const writer = await api.commit(tx => liveWriter(tx, api.conversationId, root), ctx);
+        if (writer !== undefined) return failure(writerBusy(writer));
       }
       const output = await tool.execute(args, api, ctx);
       if (name === "codemode") {

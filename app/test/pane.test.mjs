@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { call, planProvider } from "../../backend/test/plan-provider.mjs";
 import { WorkspaceTrust } from "../../dist/backend/src/workspace-trust.js";
+import { subagentMergeInput } from "../../dist/server/src/subagents.js";
 import { startBackend } from "../../dist/hush-backend.mjs";
 import { dial } from "../../server/test/client.mjs";
 
@@ -374,6 +375,13 @@ test("chat moves this conversation into a new worktree and switches the TUI to i
   const childDone = Promise.withResolvers();
   const f = await fixture(t, async turn => {
     if (turn.text === remember) return "Noted.";
+    if (turn.text === subagentMergeInput) {
+      const results = turn.messages.filter(m => m.role === "user").at(-2);
+      const text = typeof results?.content === "string" ? results.content : (results?.content ?? []).map(p => p.text ?? "").join("");
+      assert.match(text, /· ok · .+\nThe checkout file says one\.$/);
+      childDone.resolve();
+      return "Continuing in the worktree.";
+    }
     if (turn.text === first) {
       assert.ok(turn.messages.some(m => m.content === remember), "the moved conversation keeps its history");
       assert.ok(!turn.messages.some(m => m.content === move), "the move request itself stays in the source thread");
@@ -382,9 +390,8 @@ test("chat moves this conversation into a new worktree and switches the TUI to i
       assert.match(turn.results[0].content, /one/, "the new checkout has committed HEAD, not uncommitted files");
       // Managed checkouts sit in the data directory; a read-only subagent can still read them.
       if (turn.results.length === 1) return [call("subagent", { prompt: checkRead })];
-      assert.equal(turn.results[1].content, "The checkout file says one.");
-      childDone.resolve();
-      return "Continuing in the worktree.";
+      assert.match(turn.results[1].content, /^Started subagent \d+\./);
+      return "Checking the checkout.";
     }
     if (turn.text === checkRead) {
       if (!turn.results.length) return [call("read", { path: "file.txt" })];

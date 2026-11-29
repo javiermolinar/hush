@@ -11,6 +11,7 @@ import { LocalEnvironment } from "../../dist/backend/src/resources.js";
 import { Subagents } from "../../dist/backend/src/subagents.js";
 import { ToolPolicy } from "../../dist/backend/src/tool-policy.js";
 import { WorkspaceTrust } from "../../dist/backend/src/workspace-trust.js";
+import { subagentMergeInput, subagentResultsKind } from "../../dist/server/src/subagents.js";
 
 const branch = "fixture-worker";
 const unavailable = "The workspace or worktree is no longer trusted or available.";
@@ -62,7 +63,7 @@ for (const [name, change, failure] of [
       return runtime.commit(admit, context, options);
     } }, ctx);
   } } });
-  const extension = { ...service.extension, tasks: [worker] };
+  const extension = { ...service.extension, tasks: service.extension.tasks.map(task => task.definition.name === definition.name ? worker : task) };
   const registry = createRegistry();
   for (const ext of [extension, promptExtension, coding]) registry.install(ext);
 
@@ -70,10 +71,11 @@ for (const [name, change, failure] of [
   models.setProvider(faux.provider);
   const prompt = "Delegate a workspace check.", brief = "Check the selected checkout.";
   const childRequests = [];
-  faux.setResponses(Array(3).fill(({ messages }) => {
+  faux.setResponses(Array(6).fill(({ messages }) => {
     const last = messages.findLast(m => m.role !== "system");
     if (last.role === "toolResult") return fauxAssistantMessage("Parent finished.");
     const text = typeof last.content === "string" ? last.content : last.content[0].text;
+    if (text === subagentMergeInput) return fauxAssistantMessage("Parent merged.");
     if (text === prompt) return fauxAssistantMessage(fauxToolCall("subagent", { prompt: brief, read_only: true, worktree: branch }),
       { stopReason: "toolUse" });
     childRequests.push(text);
@@ -85,12 +87,17 @@ for (const [name, change, failure] of [
   const parent = await h.root(ctx, { agent: { cwd: repo, model: { provider: "faux", modelId: "faux-1" } } });
   const input = await parent.submit({ type: "input", content: prompt }, ctx);
   assert.equal((await input.wait(ctx)).status, "done");
-  const { items } = await parent.entries({}, 10, undefined, ctx);
-  const result = items.find(e => ToolResultEntry.is(e))?.model[0];
-  assert.ok(child, `the worker must reach the submission phase: ${JSON.stringify(result?.content)}`);
-  assert.ok(result);
-  assert.equal(result.content[0].text, failure ?? "Worker finished.");
-  assert.equal(!!result.isError, !!failure);
+  const { items } = await parent.entries({}, 20, undefined, ctx);
+  const receipt = items.find(e => ToolResultEntry.is(e))?.model[0];
+  const entry = items.find(e => e.kind === subagentResultsKind), results = entry?.model?.[0]?.content?.[0]?.text;
+  assert.ok(child, `the worker must reach the submission phase: ${JSON.stringify(results)}`);
+  assert.match(receipt.content[0].text, /^Started subagent \d+\./);
+  assert.equal(!!receipt.isError, false);
+  assert.ok(results, "the merge returns the worker's result");
+  assert.match(entry.data.text, new RegExp(`^Subagent results\\nSubagent \\d+ · ${failure ? "failed" : "ok"}$`),
+    "clients get only the status line, not the log");
+  if (failure) assert.match(results, new RegExp(`· failed · .+\n${failure.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`));
+  else assert.match(results, /· ok · .+\nWorker finished\.$/);
   const { items: submissions } = await storage.scanSubmissions({ conversationId: child }, 2, undefined, ctx);
   assert.equal(submissions.length, failure ? 0 : 1);
   assert.deepEqual(childRequests, failure ? [] : [brief]);

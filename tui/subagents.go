@@ -12,7 +12,9 @@ import (
 )
 
 const subagentsID x.ActionID = coreID + ".subagents"
+const subagentLogID x.ActionID = coreID + ".subagentLog"
 const openSubagentsOp x.LocalOp = "subagents.open"
+const openSubagentLogOp x.LocalOp = "subagents.log"
 const subagentOpenTarget = -22
 
 type subagentBackend interface {
@@ -159,6 +161,16 @@ func (m *Model) openSubagents(r ownerRoute) tea.Cmd {
 	}
 	d := &dialog{route: r, token: m.token(), subagent: &subagentPanel{}}
 	d.selected = max(0, slices.IndexFunc(m.subagents.update.Workers, sdk.Subagent.Active))
+	return m.pushDialog(d)
+}
+
+// openSubagentLog opens one worker's public log from a merged result.
+func (m *Model) openSubagentLog(r ownerRoute, id sdk.ID) tea.Cmd {
+	if !m.foreground(r) || !r.owner.Valid() || !id.Valid() || !m.menuFeaturesFromBackend.Has(x.Subagents) {
+		return nil
+	}
+	d := &dialog{route: r, token: m.token(), subagent: &subagentPanel{id: id, follow: true}}
+	m.refreshSubagent(d)
 	return m.pushDialog(d)
 }
 
