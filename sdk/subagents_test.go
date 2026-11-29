@@ -17,7 +17,8 @@ func TestSubagentOverviewReplacementAfterReconnect(t *testing.T) {
 	seen, done := make(chan struct{}), make(chan struct{})
 	defer close(done)
 	cursor := strings.Repeat("a", 64)
-	workers := []Subagent{{ID: "8", Title: "Check input", CWD: "/repo", Status: "waiting", ReadOnly: true, Usage: Usage{TotalTokens: 80}}}
+	workers := []Subagent{{ID: "8", Title: "Check input", CWD: "/repo", Status: "waiting", ReadOnly: true,
+		Model: "faux/faux-1", Thinking: "high", Usage: Usage{TotalTokens: 80}}}
 	var peers atomic.Int32
 	listener(t, path, func(c net.Conn, r *bufio.Reader) {
 		n := peers.Add(1)
@@ -70,6 +71,35 @@ func TestSubagentOverviewReplacementAfterReconnect(t *testing.T) {
 		return
 	}
 	t.Fatal("no overview after reconnect")
+}
+
+func TestSubagentOverviewAcceptsRowsFromABuildWithoutSelections(t *testing.T) {
+	ctx, path := runContext(t)
+	done := make(chan struct{})
+	defer close(done)
+	listener(t, path, func(c net.Conn, r *bufio.Reader) {
+		hello, err := readReq(r)
+		if err != nil {
+			return
+		}
+		reply(c, hello, Hello{Version: 1, Epoch: "fixture", Capabilities: map[string]uint64{subagentsCapability: SubagentOverviewVersion}})
+		q, err := readReq(r)
+		if err != nil {
+			return
+		}
+		reply(c, q, map[string]any{"threadId": "7", "cursor": strings.Repeat("e", 64), "usage": Usage{},
+			"workers": []Subagent{{ID: "1", Title: "Worker", CWD: "/repo", Status: "ok"}}})
+		_, _ = readReq(r)
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	})
+	c := NewClient(path, ClientOptions{Capabilities: map[string][]uint64{subagentsCapability: {SubagentOverviewVersion}}})
+	defer c.Close()
+	if v := <-c.WatchSubagents(ctx, "7"); v.Err != nil || len(v.Workers) != 1 || v.Workers[0].Model != "" {
+		t.Fatalf("a row without model or thinking must decode: %+v", v)
+	}
 }
 
 func TestSubagentOverviewRetriesSlowBaseline(t *testing.T) {

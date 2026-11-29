@@ -27,10 +27,12 @@ headless has no pane route. Invocation-private `--no-session` runs are tool-free
 
 ### Thread and plan tools
 
-- `thread_start({prompt, worktree?, history?})` needs an ordinary placed user
-  input, not a plan run or pane-only turn. One start is reserved per original
-  input, not per tool round or steer. The generated first prompt cannot itself
-  start another thread. See [start or move a conversation](thread-model.md#start-or-move-a-conversation)
+- `thread_start({prompt, worktree?, history?, model?})` needs an ordinary placed
+  user input, not a plan run or pane-only turn. One start is reserved per
+  original input, not per tool round or steer. The generated first prompt
+  cannot itself start another thread. `model` selects another installed model
+  for the new thread; `history: true` sends the forked conversation to that
+  provider too. See [start or move a conversation](thread-model.md#start-or-move-a-conversation)
   for history, checkout and receipt rules.
 - `plan_read({planId?})` reads one plan or lists plans in the calling thread's
   workspace. `plan_save({planId?, baseRevision, title, steps})` creates one
@@ -42,11 +44,16 @@ headless has no pane route. Invocation-private `--no-session` runs are tool-free
 
 ### Delegates
 
-- `subagent({prompt, read_only?, worktree?, pwd?, thinking?})` starts a fresh
-  worker in an ordinary placed turn or plan run, not on inputless Continue.
-  It inherits the parent's model, not its history; `thinking` must be
-  supported by that model. Omit `worktree` to keep the parent's exact directory,
-  or select the root of an existing trusted branch checkout in the same repo.
+- `subagent({prompt, read_only?, worktree?, pwd?, thinking?, model?})` starts a
+  fresh worker in an ordinary placed turn or plan run, not on inputless
+  Continue. It inherits the parent's model, not its history, unless `model`
+  names another installed model by display name or `provider/modelId`; that
+  provider then receives the worker prompt and all of its tool output,
+  including file, shell and Git content. An explicit model inherits the
+  parent's thinking level only when it supports it, `thinking` must be
+  supported by the effective model, and the resolved pair is pinned when the
+  worker starts. Omit `worktree` to keep the parent's exact directory, or
+  select the root of an existing trusted branch checkout in the same repo.
   `pwd` may be relative or absolute but must resolve to a real directory
   within that grant, without symlinks. No separate subdirectory grant is needed.
   The tool does not acquire new authority or create a worktree.

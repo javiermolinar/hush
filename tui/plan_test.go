@@ -27,7 +27,7 @@ func planFixture(workspace string) sdk.Plan {
 		{ID: "restore", Title: "Restore saved profiles", Prompt: "Read the saved profile and restore its settings.", Requires: []string{"save"}, Status: "pending"},
 		{ID: "doc", Title: "Document discovery", Prompt: "Describe the profile discovery path.", Status: "blocked", Reason: "Profile path undecided"},
 		{ID: "review", Title: "Review the profile code", Prompt: "Review save and restore for lost settings.", Requires: []string{"restore"},
-			Delegate: &sdk.PlanDelegate{ReadOnly: &readOnly, Thinking: "high"}, Status: "pending"},
+			Delegate: &sdk.PlanDelegate{ReadOnly: &readOnly, Thinking: "high", Model: "faux/kimi"}, Status: "pending"},
 	}}
 }
 
@@ -118,7 +118,7 @@ func TestGoldenPlanPicker(t *testing.T) {
 	press(m, tea.KeyDown, 0)
 	press(m, tea.KeyDown, 0)
 	press(m, tea.KeyTab, 0)
-	if body := ansi.Strip(assertFrame(t, m)); !strings.Contains(body, "Delegate: read-only subagent") || !strings.Contains(body, "Thinking: high") {
+	if body := ansi.Strip(assertFrame(t, m)); !strings.Contains(body, "Delegate: read-only subagent") || !strings.Contains(body, "Model: faux/kimi") || !strings.Contains(body, "Thinking: high") {
 		t.Fatalf("the delegate specification is missing:\n%s", body)
 	}
 	golden(t, "plan-delegate", m)

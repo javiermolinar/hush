@@ -245,6 +245,9 @@ func (m *Model) subagentRows(d *dialog, w, n int) menuFrame {
 			icon, status, tone = "○", "No longer followed", x.Muted
 		}
 		c.title, c.scope, c.count = "Subagent log", "", spendLabel(row.Usage)
+		if model := strings.TrimSpace(oneLine(row.Model) + " " + oneLine(row.Thinking)); model != "" {
+			c.scope = model
+		}
 		if f.failed {
 			c.scope = "Disconnected"
 		}
@@ -309,7 +312,13 @@ func (m *Model) subagentRows(d *dialog, w, n int) menuFrame {
 			if row.ReadOnly {
 				mode = "Read-only"
 			}
-			return m.menuDetail(oneLine(row.Title), strings.TrimSpace(strings.Join([]string{status + " · " + mode + " · " + spendLabel(row.Usage), oneLine(row.CWD), oneLine(row.Detail)}, "\n")), width, height)
+			model := strings.TrimSpace(oneLine(row.Model) + " " + oneLine(row.Thinking))
+			details := []string{status + " · " + mode + " · " + spendLabel(row.Usage)}
+			if model != "" {
+				details = append(details, "Model · "+model)
+			}
+			details = append(details, oneLine(row.CWD), oneLine(row.Detail))
+			return m.menuDetail(oneLine(row.Title), strings.TrimSpace(strings.Join(details, "\n")), width, height)
 		}, func(width, height int) menuFrame {
 			start, end := menuWindow(sel, len(rows), height)
 			var list menuFrame

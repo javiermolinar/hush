@@ -21,7 +21,7 @@ export const planDelegateLimit = 5;
 export const planThinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type PlanThinking = typeof planThinkingLevels[number];
 
-export type PlanDelegate = { read_only?: boolean; worktree?: string; pwd?: string; thinking?: PlanThinking };
+export type PlanDelegate = { read_only?: boolean; worktree?: string; pwd?: string; thinking?: PlanThinking; model?: string };
 export type PlanStepDefinition = { id: string; title: string; prompt: string; requires?: string[]; delegate?: PlanDelegate };
 export type PlanDefinition = { id: string; revision: number; title: string; steps: PlanStepDefinition[] };
 export type PlanStepStatus = "pending" | "done" | "blocked";

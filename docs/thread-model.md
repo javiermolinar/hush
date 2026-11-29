@@ -107,8 +107,9 @@ retries or tools and does not install an OS service.
 - Save or revise a plan from chat; saving does not authorize implementation.
   Revisions are immutable and a save must match the current revision. Each
   step has a self-contained prompt, optional earlier prerequisites and an
-  optional delegate specification. Prerequisites give context, not an
-  execution gate. A step without a delegate runs inline.
+  optional delegate specification, whose `model` names another installed model
+  for that step's worker. Prerequisites give context, not an execution gate. A
+  step without a delegate runs inline.
 - The plan workspace is the **effective backend working directory** used at
   save time. The catalog can show plans across the store, but Run here needs
   a thread in that exact workspace. A plan in another workspace is read-only

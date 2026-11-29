@@ -235,13 +235,14 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
       if (paneRouting && policy) base.push(paneTools(paneRouting, policy));
       if (policy && trust && !modelIssue) {
         base.push(threadStart({ harness: () => h!, policy, trust, defaults: (cwd, ctx) => defaults(cwd, ctx), requireModel: () => requireModel,
-          worktrees: () => worktrees, routing: paneRouting }));
+          models: () => runtime, validate: (ref, level) => validateSelection(ref, level), worktrees: () => worktrees, routing: paneRouting }));
       }
     }
     // Read-only subagents get Git through their own extension; parents never offer it.
     const subagentGit = policy && trust && !config.faux && !modelIssue ? delegateGit(trust, policy) : undefined;
     const subagents = policy && trust && subagentGit
-      ? new Subagents(() => h!, trust, policy, withWorkspaceChanges, codingTools, subagentGit, (model, level) => validateSelection(model, level)) : undefined;
+      ? new Subagents(() => h!, trust, policy, withWorkspaceChanges, codingTools, subagentGit,
+        () => runtime, (model, level) => validateSelection(model, level)) : undefined;
     // The tool calls ToolPolicy directly so it can carry the authorized pin.
     if (subagents) base.push(subagents.extension);
     if (subagentGit) registry.install(subagentGit);

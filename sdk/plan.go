@@ -35,6 +35,9 @@ type PlanDelegate struct {
 	Worktree string `json:"worktree,omitempty"`
 	PWD      string `json:"pwd,omitempty"`
 	Thinking string `json:"thinking,omitempty"`
+	// Model names another installed model; its provider receives the prompt
+	// and the worker's tool output.
+	Model string `json:"model,omitempty"`
 }
 
 // Writes reports whether a subagent for this step may edit files.
@@ -260,7 +263,7 @@ func (p Plan) valid() bool {
 				return false
 			}
 		}
-		if d := s.Delegate; d != nil && (len(d.Worktree) > 255 || len(d.PWD) > 1024 || d.Thinking != "" && !slices.Contains(catalogThinking, d.Thinking)) {
+		if d := s.Delegate; d != nil && (len(d.Worktree) > 255 || len(d.PWD) > 1024 || len(d.Model) > 255 || d.Thinking != "" && !slices.Contains(catalogThinking, d.Thinking)) {
 			return false
 		}
 		if s.Status == "done" {

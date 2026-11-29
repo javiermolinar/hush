@@ -393,3 +393,40 @@ test("plan capability is unavailable on invocation-private hosts", { timeout: 12
   const invocation = await connect([2], null);
   denied(await invocation.send("ext.plan.run", {}), "unsupported_capability");
 });
+
+test("a plan delegate can select another installed model", { timeout: 20_000 }, async t => {
+  const { boot, config } = await layout(t);
+  const create = "Create a plan with a model delegate";
+  const delegated = 'Plan "Model delegate", step review: Review with another model\n\nReview it.';
+  let planId;
+  const provider = await planProvider(t, config.agentDir, async turn => {
+    if (turn.text === create) {
+      if (turn.results.length) { planId = savedPlanId(turn.results.at(-1).content); return "Saved."; }
+      return [call("plan_save", { baseRevision: 0, title: "Model delegate", steps: [
+        { id: "review", title: "Review with another model", prompt: "Review it.", delegate: { read_only: true, model: "staged-chat" } }] })];
+    }
+    if (turn.text === delegated) {
+      assert.equal(turn.model, "staged-chat", "the delegate ran on the selected model");
+      return "Reviewed on the second model.";
+    }
+    if (turn.text.startsWith("Plan run")) {
+      if (!turn.results.length) return [call("subagent", { step: "review" })];
+      if (turn.results.length === 1) {
+        assert.match(turn.results[0].content, /Reviewed on the second model\./);
+        return [call("plan_report", { steps: [{ stepId: "review", status: "done", detail: "Reviewed." }] })];
+      }
+      return "Finished.";
+    }
+    return "Done.";
+  }, { alternate: true });
+  const connect = await boot({ model: provider.model });
+  const a = await connect();
+  const threadId = (await a.rpc("thread.new", {})).id;
+  await ask(a, threadId, create, "create");
+  const saved = await a.rpc("ext.plan.get", { cwd: config.cwd, planId });
+  assert.equal(saved.plan.steps[0].delegate.model, "staged-chat", "the pinned revision keeps the selected model");
+  await a.rpc("ext.plan.run", { threadId, planId, revision: 1, stepIds: ["review"], requestId: "model-run" });
+  const get = after => a.rpc("ext.plan.get", { cwd: config.cwd, planId, after });
+  const settled = await until(get, v => v.plan.runs.length === 0 && statuses(v.plan).review === "done");
+  assert.equal(statuses(settled.plan).review, "done");
+});

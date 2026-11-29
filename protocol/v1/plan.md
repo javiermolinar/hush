@@ -18,7 +18,9 @@ replaces `plan:1`, `planWorkspace:1`, `planChat:1`, `planChatActivity:1`,
 - `requires` lists earlier steps it builds on. It is context for the run, not
   a gate: a run can select a step whose prerequisites are pending.
 - `delegate` is a subagent specification, `{ read_only?, worktree?, pwd?,
-  thinking? }`. A review step is `{ read_only: true }`. The run's model passes
+  thinking?, model? }`. A review step is `{ read_only: true }`. `model` names
+  another installed model, resolved when the step runs; that provider receives
+  the step prompt and the worker's tool output. The run's model passes
   only the step ID to `subagent`; the backend fills the rest from the run's
   revision.
 - `status` is `pending`, `done` or `blocked`; `blocked` carries a `reason`.

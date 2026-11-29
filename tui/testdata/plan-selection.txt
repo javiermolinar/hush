@@ -6,12 +6,12 @@
 
 
 
-
   Workspace profiles · r7 ─────────────────────────────────────────── 0/4 done
     ■ ○ Save a profile     Pending       │ Restore saved profiles
   › ■ ○ Restore saved pr…  Pending       │ Read the saved profile and restore
     □ ⏸ Document discove…  Blocked       │ its settings.
     □ ○ Review the profi…  Pending       │ Needs: Save a profile
+                                         │
                                          │
                                          │
 

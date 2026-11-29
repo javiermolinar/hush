@@ -17,6 +17,7 @@ export type SubagentUsage = ReturnType<typeof projectUsage>;
 export type SubagentRow = {
   id: string; title: string; cwd: string; readOnly: boolean;
   status: SubagentStatus | "starting" | "waiting" | "reading" | "working" | "retrying" | "responding" | "stopping";
+  model: string; thinking: string;
   usage: SubagentUsage; text: string; truncated: boolean; detail?: string;
 };
 export type SubagentOverview = { threadId: string; cursor: string; workers: SubagentRow[]; usage: SubagentUsage };

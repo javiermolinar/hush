@@ -1,4 +1,5 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { Models } from "@earendil-works/pi-ai";
 import type { Context } from "@earendil-works/chord/context";
 import { AgentDoc, configure, defineDoc, defineDocFamily, defineExtension, defineTool, LiveDoc, ToolTask, UserEntry,
   type AgentChange, type ConversationId, type Cursor, type EntryId, type Harness, type SubmissionId, type TaskId, type Tx } from "@earendil-works/pi-durable";
@@ -6,6 +7,7 @@ import { environmentInputKind } from "../../server/src/client-environment.js";
 import type { NativeHost } from "../../server/src/durable.js";
 import { threadStartNoticeKind } from "../../server/src/pane-control.js";
 import { WireError } from "../../server/src/wire.js";
+import { delegateModels } from "./delegate-model.js";
 import { paneOnlyTurn } from "./pane-intent.js";
 import { bindExecutionWorkspace, type ExecutionWorkspace } from "./execution-workspace.js";
 import type { PaneRouting } from "./pane-routing.js";
@@ -104,6 +106,8 @@ export type ThreadStartDeps = {
   harness: () => Harness; policy: ToolPolicy; trust: WorkspaceTrust;
   defaults: (cwd: string, ctx: Context) => Promise<AgentChange>;
   requireModel: () => NativeHost["requireModel"];
+  models?: () => Models;
+  validate?: NativeHost["validateSelection"];
   worktrees: () => ThreadWorktrees | undefined;
   routing?: PaneRouting;
 };
@@ -112,17 +116,19 @@ export const threadMoveHint = "A thread works in one checkout. To work in anothe
   `worktree ("${newWorktree}" creates a checkout from committed HEAD; a branch name selects an existing trusted checkout of this repository) ` +
   "and history: true to move this conversation there. Hush tries to focus the new thread through an eligible submitting TUI. Uncommitted changes are not copied.";
 
-export function threadStart({ harness, policy, trust, defaults, requireModel, worktrees, routing }: ThreadStartDeps) {
+export function threadStart({ harness, policy, trust, defaults, requireModel, models, validate, worktrees, routing }: ThreadStartDeps) {
   return defineExtension({ name: "hush-thread-start", tools: [defineTool({ name: threadStartName,
     description: "When asked to start work in a separate conversation, create a durable thread and submit a self-contained first prompt. " +
       `Omit worktree for the current checkout; worktree "${newWorktree}" creates a checkout from committed HEAD; a branch name selects an existing ` +
-      "trusted checkout of this repository. history: true continues this conversation there and tries to focus it in the submitting TUI. Returns " +
+      "trusted checkout of this repository. history: true continues this conversation there and tries to focus it in the submitting TUI; it also sends the forked conversation to the selected provider. " +
+      "model selects another installed model by name or provider/modelId for the new thread. Returns " +
       "threadId and submissionId after admission; does not wait. For a delegated subtask that returns to this turn, use subagent instead.",
     callers: ["model"], replay: "unsafe", executionMode: "sequential", outputLimits: { maxBytes: 1024, maxLines: 1 },
     parameters: { type: "object", properties: { prompt: { type: "string", minLength: 1, maxLength: maxPrompt },
-      worktree: { type: "string", minLength: 1, maxLength: 255 }, history: { type: "boolean" } },
+      worktree: { type: "string", minLength: 1, maxLength: 255 }, history: { type: "boolean" },
+      model: { type: "string", minLength: 1, maxLength: 255 } },
       required: ["prompt"], additionalProperties: false } as const,
-    async execute({ prompt, worktree, history = false }, api, ctx) {
+    async execute({ prompt, worktree, history = false, model }, api, ctx) {
       if (!prompt.trim() || !prompt.isWellFormed() || prompt.includes("\0") || Buffer.byteLength(prompt) > maxPrompt)
         return failure("The first prompt must be nonblank text of at most 8192 UTF-8 bytes.");
       if (worktree !== undefined && !validBranch(worktree))
@@ -134,14 +140,29 @@ export function threadStart({ harness, policy, trust, defaults, requireModel, wo
       if (!source) return failure("The current checkout is not authorized for a new thread.");
       const h = harness();
       const forkAt = history ? await priorEntry(h, owner, input.entry, ctx) : undefined;
-      // A moved conversation keeps its current model; a fresh thread uses the defaults.
+      // A moved conversation keeps its current model; a fresh thread uses the
+      // defaults. An explicit model replaces either and inherits the source's
+      // thinking level only when the chosen model supports it.
       const parent = await api.agent(ctx);
-      const agent: AgentChange = history ? { model: parent.model ?? null, thinkingLevel: parent.thinkingLevel ?? null } : await defaults(source.cwd, ctx);
-      try { await requireModel()?.(agent.model ?? undefined); }
-      catch {
-        ctx.abortSignal?.throwIfAborted();
-        return failure(history ? "This thread's model is unavailable. Check your Hush model and credentials."
-          : "The default model is unavailable. Check your Hush model and credentials.");
+      const sourceAgent: AgentChange = history ? { model: parent.model ?? null, thinkingLevel: parent.thinkingLevel ?? null } : await defaults(source.cwd, ctx);
+      let agent: AgentChange = sourceAgent;
+      // A history move from a thread with no stored model keeps the null
+      // selection and lets the host fall back to its default, as before. There
+      // is nothing to resolve or validate until an explicit model arrives.
+      if (models && (model !== undefined || sourceAgent.model)) {
+        const resolved = await delegateModels(models, validate)
+          .choose(model, { model: sourceAgent.model ?? undefined, thinking: sourceAgent.thinkingLevel ?? undefined }, undefined,
+            ctx.abortSignal ?? new AbortController().signal);
+        if ("error" in resolved) return failure(resolved.error);
+        agent = { ...sourceAgent, model: resolved.model, thinkingLevel: resolved.thinking };
+      } else {
+        if (model !== undefined) return failure("Model selection is not available on this host.");
+        try { await requireModel()?.(agent.model ?? undefined); }
+        catch {
+          ctx.abortSignal?.throwIfAborted();
+          return failure(history ? "This thread's model is unavailable. Check your Hush model and credentials."
+            : "The default model is unavailable. Check your Hush model and credentials.");
+        }
       }
       let target: ExecutionWorkspace | undefined = worktree === undefined ? source : undefined;
       if (worktree !== undefined && worktree !== newWorktree) {

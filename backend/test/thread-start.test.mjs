@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
-import { createRegistry, Harness, MemoryStorage, ToolResultEntry } from "@earendil-works/pi-durable";
+import { AgentDoc, createRegistry, Harness, MemoryStorage, ToolResultEntry } from "@earendil-works/pi-durable";
 import { LocalEnvironment } from "../../dist/backend/src/resources.js";
 import { modelToolOffer } from "../../dist/backend/src/model-tools.js";
 import { threadStart } from "../../dist/backend/src/thread-start.js";
@@ -19,7 +19,7 @@ const text = message => typeof message.content === "string" ? message.content : 
 // A real Harness, ToolPolicy and trust store with a scripted model. `start`
 // is the thread_start call the parent makes for the "go" input; hooks let a
 // test act at the commit boundaries a user or another process could reach.
-async function fixture(t, { start, worktrees, routing, policyHook } = {}) {
+async function fixture(t, { start, worktrees, routing, policyHook, wantModels = false, defaultModel = model, validate } = {}) {
   const ctx = withAbortSignal(t.signal, BACKGROUND_CONTEXT);
   const dir = await realpath(await mkdtemp("/tmp/hush-thread-start-"));
   const repo = join(dir, "repo"), agentDir = join(dir, ".hush");
@@ -35,11 +35,12 @@ async function fixture(t, { start, worktrees, routing, policyHook } = {}) {
   const policy = new ToolPolicy(() => h, trust, cwd => cwd ?? repo, [agentDir]);
   // ToolPolicy has private state, so wrap methods on the instance itself.
   if (policyHook) for (const [name, wrap] of Object.entries(policyHook)) policy[name] = wrap(policy[name].bind(policy));
-  const ext = threadStart({ harness: () => h, policy, trust, defaults: async cwd => ({ cwd, model }), requireModel: () => undefined,
-    worktrees: () => worktrees?.(h, ctx), routing });
-  const promptExtension = { name: "hush-standalone-prompt", hooks: [modelToolOffer(() => h, policy, routing)] };
-  const faux = fauxProvider(), models = createModels(), registry = createRegistry();
+  const faux = fauxProvider({ models: [{ id: "faux-1", name: "Fixture Chat" }, { id: "faux-2", name: "Kimi 3.1", reasoning: true }] });
+  const models = createModels(), registry = createRegistry();
   models.setProvider(faux.provider);
+  const ext = threadStart({ harness: () => h, policy, trust, defaults: async cwd => ({ cwd, model: defaultModel }), requireModel: () => undefined,
+    ...(wantModels && { models: () => models, validate }), worktrees: () => worktrees?.(h, ctx), routing });
+  const promptExtension = { name: "hush-standalone-prompt", hooks: [modelToolOffer(() => h, policy, routing)] };
   faux.setResponses(Array(16).fill(({ messages }) => {
     const last = messages.findLast(m => m.role !== "system");
     if (last.role === "toolResult") return fauxAssistantMessage("Parent done.");
@@ -289,4 +290,35 @@ test("a source grant replaced after reservation stops the checkout before Git wr
   } };
   await assert.rejects(new ThreadWorktrees(f.dir, f.trust).create(f.repo, t.signal, reservation));
   assert.equal(f.git(f.repo, "worktree", "list", "--porcelain").match(/^worktree /gm).length, 1, "no checkout was written");
+});
+
+test("thread_start takes a model override and otherwise keeps defaults or history", { timeout: 15_000 }, async t => {
+  const chosen = { provider: "faux", modelId: "faux-2" };
+  const other = { provider: "faux", modelId: "faux-1" };
+  const validate = async (ref, level) => {
+    if (!["faux-1", "faux-2"].includes(ref.modelId) || level !== "off") throw new Error("unavailable");
+  };
+  const child = async f => {
+    await f.say("go");
+    const receipt = await f.receipt();
+    assert.equal(!!receipt.isError, false, JSON.stringify(receipt));
+    const id = Number(receipt.threadId);
+    return { receipt, agent: await f.h.snapshot(AgentDoc, id, f.ctx) };
+  };
+  // A fresh thread uses the default unless an explicit model replaces it.
+  const defaults = await fixture(t, { start: { prompt: "Fresh", model: "Kimi 3.1" }, wantModels: true, validate, defaultModel: other });
+  assert.deepEqual((await child(defaults)).agent.model, chosen);
+  const plain = await fixture(t, { start: { prompt: "Plain" }, wantModels: true, validate, defaultModel: chosen });
+  assert.deepEqual((await child(plain)).agent.model, chosen);
+  // A moved conversation keeps its own model unless an explicit one replaces it.
+  const moved = await fixture(t, { start: { prompt: "Move", history: true }, wantModels: true, validate, defaultModel: chosen });
+  await moved.say("remember mango");
+  const kept = await child(moved);
+  assert.deepEqual(kept.agent.model, other);
+  assert.equal(kept.receipt.history, true);
+  const overridden = await fixture(t, { start: { prompt: "Move elsewhere", history: true, model: "Kimi 3.1" }, wantModels: true, validate });
+  await overridden.say("remember mango");
+  const movedOver = await child(overridden);
+  assert.deepEqual(movedOver.agent.model, chosen);
+  assert.equal(movedOver.receipt.history, true);
 });

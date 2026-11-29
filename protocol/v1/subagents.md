@@ -36,8 +36,36 @@ usage from all the thread's own subagents, including failures and cancellations,
 uses the same fields as core `state.usage`, which is still parent-only. Add the two totals for thread spend;
 never add the same replacement update again. Neither total measures context window occupancy.
 
-Worker rows are `{id, title, cwd, readOnly, status, usage, text, truncated, detail?}`. `id` identifies the worker
-record, not a client-addressable thread. In addition to terminal statuses, active states distinguish starting,
-waiting on the model, reading, running other tools, retrying, responding, and stopping. The log retains the
-final committed public partial on Stop, but not abandoned retry attempts or private reasoning. The bottom-rule
-badge opens this roster; selecting a worker opens its live log and recorded spend in the same dock.
+Worker rows are `{id, title, cwd, readOnly, status, model, thinking, usage, text, truncated, detail?}`.
+`model` and `thinking` are optional so a newer client can read a roster from a
+build that predates delegation to another model; the row then shows no
+selection. `id`
+identifies the worker record, not a client-addressable thread. `model` is the exact resolved provider/model ID and
+`thinking` the resolved level, pinned when the worker started. In addition to terminal statuses, active states
+distinguish starting, waiting on the model, reading, running other tools, retrying, responding, and stopping. The
+log retains the final committed public partial on Stop, but not abandoned retry attempts or private reasoning. The
+bottom-rule badge opens this roster; selecting a worker opens its live log and recorded spend in the same dock.
+
+## Model selection
+
+`subagent` is a model tool, and it takes an optional `model` naming an
+installed model by display name or `provider/modelId`. The host resolves it
+against the models installed with working credentials: an unknown or ambiguous
+name fails with close matches instead of a catalog, an explicit model inherits
+the caller's thinking level only when that model supports it, and every
+effective model/thinking pair is validated before the worker starts. With no
+`model`, the worker keeps the caller's model and level. The resolved pair is
+pinned in the worker record, so a later restart or a changed default cannot
+switch it; lost credentials fail the start, or that worker run, with a clear
+reason.
+
+Choosing another model sends the worker prompt and all of its tool output,
+including file, shell and Git content, to that model's provider. The
+capability does not expose this: `ext.subagents.wait` and
+`ext.subagents.overview` only report the resolved `model` and `thinking`.
+
+## Compatibility
+
+Worker rows gain `model` and `thinking` without a version bump. A strict client
+of an earlier build may fail closed on them after successful negotiation;
+support matched client and backend builds.

@@ -11,7 +11,8 @@ const workspaceUnavailable = "The workspace is not authorized for plans.";
 export const planAuthorHint = `When the user asks for a plan, save it with ${savePlanTool}; don't ask for special wording. To revise a plan, read it with ` +
   `${readPlanTool} (without planId it lists this workspace's plans) and pass its planId and revision as baseRevision. Write each step's prompt ` +
   "as a self-contained outcome with how to check it. Give a step a delegate specification when a subagent should do it, for example " +
-  "{ read_only: true } for a review. Done steps stay done; to redo work, add a step with a new ID. Saving a plan does not authorize " +
+  "{ read_only: true } for a review, and set delegate.model (a name or provider/modelId) when it should use another installed model " +
+  "whose provider then receives the prompt and tool output. Done steps stay done; to redo work, add a step with a new ID. Saving a plan does not authorize " +
   "implementation: after saving, tell the user to open /plan, and don't start the work unless asked. If the save conflicts, report that " +
   "the plan changed rather than overwriting it. Do not write a Markdown file as a substitute for saving to /plan.";
 
@@ -27,6 +28,7 @@ const saveParameters = { type: "object", additionalProperties: false, required: 
       delegate: { type: "object", additionalProperties: false, properties: {
         read_only: { type: "boolean" }, worktree: { type: "string", minLength: 1, maxLength: 255 },
         pwd: { type: "string", minLength: 1, maxLength: 1024 }, thinking: { type: "string", enum: planThinkingLevels },
+        model: { type: "string", minLength: 1, maxLength: 255 },
       } },
     },
   } },
@@ -42,7 +44,10 @@ function checkSteps(steps: readonly PlanStepDefinition[]) {
     if (!plainText(step.prompt, planPromptBytes) || !plainText(step.title, 640)) return `Step ${step.id} has invalid text.`;
     const d = step.delegate;
     if (d && (d.worktree !== undefined && (!plainText(d.worktree, 255) || /[\s\p{Cc}]/u.test(d.worktree)) ||
-        d.pwd !== undefined && !plainText(d.pwd, 1024))) return `Step ${step.id} has an invalid delegate worktree or pwd.`;
+        d.pwd !== undefined && !plainText(d.pwd, 1024) ||
+        d.model !== undefined && (!plainText(d.model, 255) || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(d.model)))) {
+      return `Step ${step.id} has an invalid delegate worktree, pwd or model.`;
+    }
     prior.add(step.id);
   }
 }

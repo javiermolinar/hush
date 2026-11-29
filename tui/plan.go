@@ -984,6 +984,9 @@ func (m *Model) planDetails(p *planPicker, s sdk.PlanStep, width int) []string {
 			mode += " · " + oneLine(dl.PWD)
 		}
 		add("Delegate", mode, x.Plain)
+		if dl.Model != "" {
+			add("Model", oneLine(dl.Model), x.Plain)
+		}
 		if dl.Thinking != "" {
 			add("Thinking", dl.Thinking, x.Plain)
 		}

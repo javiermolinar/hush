@@ -18,6 +18,8 @@ type Subagent struct {
 	CWD       string `json:"cwd"`
 	ReadOnly  bool   `json:"readOnly"`
 	Status    string `json:"status"`
+	Model     string `json:"model"`    // exact resolved provider/model ID
+	Thinking  string `json:"thinking"` // resolved thinking level
 	Usage     Usage  `json:"usage"`
 	Text      string `json:"text"`
 	Truncated bool   `json:"truncated"`
@@ -65,8 +67,10 @@ func (c *Client) watchSubagents(ctx context.Context, thread ID, baselineTimeout 
 		}
 		seen := make(map[ID]bool, len(v.Workers))
 		for _, row := range v.Workers {
+			// Model and thinking are optional: a pre-delegate build omits them,
+			// and a matched-build client must not fail a whole roster for that.
 			if !row.ID.Valid() || seen[row.ID] || row.Title == "" || len(row.Title) > 512 || row.CWD == "" || utf8.RuneCountInString(row.CWD) > 4096 ||
-				len(row.Text) > 16*1024 || len(row.Detail) > 512 {
+				len(row.Model) > 256 || len(row.Thinking) > 64 || len(row.Text) > 16*1024 || len(row.Detail) > 512 {
 				return SubagentUpdate{}, "", ErrProtocol
 			}
 			switch row.Status {

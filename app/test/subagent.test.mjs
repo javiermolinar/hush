@@ -255,7 +255,7 @@ test("a default subagent is read-only, starts in pwd, and reads Git without runn
   const done = await until(peer, q, s => s.settled);
   assert.match(starts[0], /pwd must be an existing directory inside/);
   assert.match(starts[1], /pwd must be an existing directory inside/);
-  assert.match(starts[2], /Thinking level high is not available/);
+  assert.match(starts[2], /Thinking level "high" is not supported/);
   assert.match(starts[3], /pwd must be an existing directory inside/, "a link to another trusted checkout is not a subdirectory");
   assert.equal(starts[4], "No Git here.");
   assert.equal(starts[5], "The package adds new.txt; retry.txt has uncommitted work.");
