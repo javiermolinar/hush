@@ -162,14 +162,15 @@ test("an ordinary CLI prompt streams backend subagents and uses their results wi
     assert.fail("overview did not reach expected state");
   };
   const waiting = await watch(s => s.usage.totalTokens === 240 && s.workers[0]?.status === "waiting");
-  assert.equal(waiting.workers[0].text, "", "waiting is visible before the worker writes public text");
+  assert.equal(waiting.workers[0].text, "→ write forbidden.txt · failed\n→ read retry.txt",
+    "waiting shows the worker's tool calls before it writes public text, and marks the refused one");
   beginText.resolve();
   const streaming = await watch(s => s.workers.some(w => w.status === "responding"), waiting.cursor);
-  assert.equal(streaming.workers[0].text, "Read-only inspection: ");
+  assert.equal(streaming.workers[0].text, "→ write forbidden.txt · failed\n→ read retry.txt\nRead-only inspection: ");
   assert.equal(streaming.usage.totalTokens, 240, "only the child's two completed model calls count");
   assert.ok(streaming.usage.costUsd > 0);
   const initial = await f.connect();
-  const partial = await until(initial, q, snap => snap.events.some(e => e.type === "text" && e.text === "Read-only inspection: "));
+  const partial = await until(initial, q, snap => snap.events.some(e => e.type === "text" && e.text.endsWith("Read-only inspection: ")));
   const workerId = partial.events[0].workerId;
   assert.deepEqual(partial.events[0], { type: "started", workerId, cwd: f.cwd, read_only: true });
   assert.equal(partial.events.some(e => e.type === "finished"), false);
@@ -183,7 +184,9 @@ test("an ordinary CLI prompt streams backend subagents and uses their results wi
   assert.deepEqual(done.events.map(e => e.type), ["started", "text", "finished", "started", "text", "finished"]);
   assert.deepEqual(done.events.filter(e => e.type === "finished").map(e => e.status), ["ok", "ok"]);
   assert.deepEqual(done.events[3], { type: "started", workerId: done.events[3].workerId, cwd: f.target, read_only: false });
-  assert.equal(done.events[4].text, "Updated the selected worktree.", "raw read/write tool outputs are not in the stream");
+  assert.equal(done.events[4].text, "→ read retry.txt\n→ write retry.txt\nUpdated the selected worktree.",
+    "the stream names each tool call; raw read/write tool outputs are not in it");
+  assert.doesNotMatch(done.events[4].text, /existing uncommitted work|updated by write tool/);
   const rounds = [0, 1, "first merge 0", "first merge 1", "first merge 2", "second merge"];
   assert.deepEqual(parentCalls, rounds);
   assert.equal(await readFile(join(f.target, "retry.txt"), "utf8"), "updated by write tool\n");
@@ -384,7 +387,8 @@ test("the sixth call can't start a worker, and aborting stops running and queued
   const prior = ok(await overview.send("ext.subagents.overview", { threadId: f.thread.id }));
   assert.equal(prior.usage.totalTokens, 23 * 120);
   const q = await f.submit("stop", stopPrompt);
-  const running = await until(peer, q, s => s.events.filter(e => e.type === "started").length === 2 && s.events.some(e => e.type === "text"));
+  const running = await until(peer, q, s => s.events.filter(e => e.type === "started").length === 2 &&
+    s.events.some(e => e.type === "text" && e.text.endsWith("Waiting for the parent to stop me.")));
   const worker = await f.backend.harness.getTask(Number(running.events.find(e => e.type === "text").workerId), BACKGROUND_CONTEXT);
   assert.equal(worker.state.status, "sleeping");
   assert.equal(worker.state.until, undefined, "the worker waits for settlement without a deadline");
@@ -393,10 +397,10 @@ test("the sixth call can't start a worker, and aborting stops running and queued
   const stopped = await until(peer, q, s => s.settled, running.cursor);
   assert.deepEqual(stopped.events.filter(e => e.type === "finished").map(e => e.status), ["cancelled", "cancelled"]);
   assert.equal(writeStarts, 1, "the queued worker never reached the model");
-  assert.equal(stopped.events.find(e => e.type === "text")?.text, "Waiting for the parent to stop me.");
+  assert.equal(stopped.events.find(e => e.type === "text")?.text, "→ read retry.txt\nWaiting for the parent to stop me.");
   const view = ok(await overview.send("ext.subagents.overview", { threadId: f.thread.id, after: prior.cursor }));
   assert.deepEqual(view.workers.map(w => [w.status, w.text, w.usage.totalTokens]), [
-    ["cancelled", "Waiting for the parent to stop me.", 120], ["cancelled", "", 0],
+    ["cancelled", "→ read retry.txt\nWaiting for the parent to stop me.", 120], ["cancelled", "", 0],
   ]);
   assert.equal(view.usage.totalTokens, (19 + 4 + 1) * 120, "earlier turns and stopped work both count");
   const stoppedInput = ok(await peer.send("submission.get", { threadId: q.threadId, submissionId: q.submissionId }));
@@ -433,7 +437,7 @@ test("an interrupted writable subagent is not replayed across a backend restart"
     return "Waiting for the update.";
   });
   const q = await f.submit("restart-write", prompt), first = await f.connect();
-  const running = await until(first, q, s => s.events.some(e => e.type === "text"));
+  const running = await until(first, q, s => s.events.some(e => e.type === "text" && e.text.endsWith("I wrote the file; preparing the summary.")));
   await f.merging();
   assert.equal(await readFile(join(f.target, "retry.txt"), "utf8"), "written before restart\n");
   await f.restart();

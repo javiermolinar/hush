@@ -20,8 +20,11 @@ Events are grouped by worker in start order:
 
 - `{type:"started", workerId, cwd, read_only}` identifies an admitted worker and the resolved directory.
 - `{type:"text", workerId, text, truncated?}` carries the current public log, if nonempty. It is free text, not a
-  model-authored schema. Only assistant text is projected, not raw tool output, call arguments, or private
-  reasoning. The retained tail is bounded to 16 KiB and a bounded window of child entries.
+  model-authored schema: the worker's assistant text and, in call order, one activity line per tool call,
+  `→ <tool> <target>` with ` · failed` when the call failed. The target is one bounded line: a path, a shell command
+  or a Git subcommand and its arguments. Tool output, file contents, edit text and private reasoning are never
+  projected, and the parent's merged copy has the assistant text only. The retained tail is bounded to 16 KiB and a
+  bounded window of child entries.
 - `{type:"finished", workerId, status, detail?}` confirms a terminal worker; `status` is `ok`, `failed`,
   `cancelled`, or `timed_out` for results saved by older builds. Transport EOF without a terminal event isn't
   evidence of completion.

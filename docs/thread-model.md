@@ -36,8 +36,9 @@ for the wire contract.
   and answer excerpts, no tools, instructions or image bytes. A claimed
   attempt is not replayed after restart.
 - Delegates are not threads the user can attach to or fork. The observer
-  exposes a bounded public log and separate usage, not the child's private
-  reasoning, tool arguments or raw tool output. To continue from findings,
+  exposes a bounded public log and separate usage: the child's assistant text
+  and one line per tool call naming the tool and its target, a path, command
+  or Git subcommand, never its private reasoning or tool output. To continue from findings,
   use an ownerless thread, not the worker's conversation. Ordinary client
   disconnection does not cancel work; stopping the parent stops its workers.
   Interrupted workers are not replayed after a backend restart. See

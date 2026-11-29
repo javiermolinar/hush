@@ -112,6 +112,28 @@ function entryText(entry: EntryRecord, finalPartial: boolean) {
     finalPartial && message.stopReason === "aborted") ? publicText(message) : "";
 }
 
+const activityChars = 160;
+const field = (value: unknown) => typeof value === "string" ? value : "";
+
+// One line per tool call for the log viewer: the tool and a one-line target
+// (a path, a command or a Git subcommand), and whether it failed. Never the
+// tool's output, file contents or edit text.
+function activityLine(call: { name: string; arguments?: unknown }, failed: boolean) {
+  const args = call.arguments && typeof call.arguments === "object" ? call.arguments as Record<string, unknown> : {};
+  const target = call.name === "bash" ? field(args.command)
+    : call.name === delegateGitName ? [field(args.command), ...(Array.isArray(args.args) ? args.args.map(field) : [])].join(" ")
+    : field(args.path);
+  const label = publicText({ content: [{ type: "text", text: `${call.name} ${target}` }] }).replace(/\s+/g, " ").trim();
+  const chars = [...label];
+  return `→ ${chars.length > activityChars ? chars.slice(0, activityChars - 1).join("") + "…" : label}${failed ? " · failed" : ""}`;
+}
+
+function activityLines(entry: EntryRecord, failed: ReadonlySet<string>) {
+  const message = AssistantEntry.is(entry) ? entry.model?.[0] : undefined;
+  if (message?.role !== "assistant") return [];
+  return message.content.flatMap(block => block.type === "toolCall" ? [activityLine(block, failed.has(block.id))] : []);
+}
+
 async function childSubmission(tx: Tx, parent: ConversationId, row: Worker) {
   if (!row.child || !row.submission) return;
   const child = await tx.conversation(row.child);
@@ -120,13 +142,21 @@ async function childSubmission(tx: Tx, parent: ConversationId, row: Worker) {
   if (record?.conversationId === child.id && record.type === "input" && record.requestId === childKey(row.task)) return record;
 }
 
-async function readLog(tx: Tx, parent: ConversationId, row: Worker, live: boolean) {
+// The worker's public log: its assistant text and, for observers, one
+// activity line per tool call. The merge gives the parent the text only.
+async function readLog(tx: Tx, parent: ConversationId, row: Worker, live: boolean, activity = false) {
   const input = await childSubmission(tx, parent, row);
   if (!input?.entry || !row.child) return { text: "", truncated: false };
   const page = await tx.scanEntries({ conversationId: row.child, minEntryId: input.entry,
     ...(input.status === "done" && { maxEntryId: input.answer }), order: "descending" }, 64);
-  const lines = page.items.toReversed().filter(entry => entry.conversationId === row.child)
-    .map(entry => entryText(entry, input.status === "unanswered" && entry.id === page.items[0]?.id));
+  const entries = page.items.toReversed().filter(entry => entry.conversationId === row.child);
+  const failed = new Set<string>();
+  if (activity) for (const entry of entries) {
+    const message = entry.model?.[0];
+    if (message?.role === "toolResult" && message.isError) failed.add(message.toolCallId);
+  }
+  const lines = entries.flatMap(entry => [entryText(entry, input.status === "unanswered" && entry.id === page.items[0]?.id),
+    ...activity ? activityLines(entry, failed) : []]);
   if (live && input.status === "placed") lines.push(publicText((await tx.doc(LiveDoc, row.child)).generation?.message));
   const bytes = Buffer.from(lines.filter(Boolean).join("\n"));
   let offset = Math.max(0, bytes.length - logBytes);
@@ -602,7 +632,7 @@ export class Subagents implements SubagentsHost {
               : tools.some(t => t.name === "read" || t.name === delegateGitName) ? "reading" : tools.length ? "working"
               : publicText(live?.generation?.message) ? "responding" : "waiting");
             const title = pin.prompt.split("\n", 1)[0]!.replace(/\s+/g, " ").trim().slice(0, 128).toWellFormed() || "Subagent";
-            const log = await readLog(tx, owner, row, !terminal);
+            const log = await readLog(tx, owner, row, !terminal, true);
             workers.push({ id: String(task.id), title, cwd: delegateCwd(pin), readOnly: pin.read_only,
               model: `${pin.model.provider}/${pin.model.modelId}`, thinking: String(pin.thinking), status,
               ...log, ...(result?.detail && { detail: result.detail }) });
@@ -666,7 +696,7 @@ export class Subagents implements SubagentsHost {
             const workerId = String(row.task);
             events.push({ type: "started", workerId, cwd: delegateCwd(pin), read_only: pin.read_only });
             const terminal = task.state.status === "terminal";
-            const { text, truncated } = await readLog(tx, owner, row, !terminal);
+            const { text, truncated } = await readLog(tx, owner, row, !terminal, true);
             if (text) events.push({ type: "text", workerId, text, ...(truncated && { truncated: true }) });
             if (terminal) {
               const result = (task.state.outcome.result as Finish | undefined) ?? { status: "failed", detail: "The subagent did not settle normally." };

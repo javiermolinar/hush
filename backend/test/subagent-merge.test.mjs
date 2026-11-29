@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
-import { createRegistry, defineDocFamily, Harness, LiveDoc, MemoryStorage } from "@earendil-works/pi-durable";
+import { createRegistry, defineDocFamily, defineTool, Harness, LiveDoc, MemoryStorage } from "@earendil-works/pi-durable";
 import { modelToolOffer } from "../../dist/backend/src/model-tools.js";
 import { LocalEnvironment } from "../../dist/backend/src/resources.js";
 import { Subagents } from "../../dist/backend/src/subagents.js";
@@ -29,7 +29,7 @@ const hold = (gate, options) => new Promise(resolve => {
 // A real Harness, tool policy and subagent extension over a scripted faux
 // model. `answer` sees each request's messages; workers and the parent share
 // the model, so it routes by the last message.
-async function fixture(t, answer, { maxTurns } = {}) {
+async function fixture(t, answer, { maxTurns, coding = { name: "fixture-subagent-tools" } } = {}) {
   const dir = await realpath(await mkdtemp("/tmp/hush-subagent-merge-"));
   const repo = join(dir, "repo"), agentDir = join(dir, ".hush");
   await mkdir(repo, { recursive: true });
@@ -40,7 +40,6 @@ async function fixture(t, answer, { maxTurns } = {}) {
   let h;
   const policy = new ToolPolicy(() => h, trust, value => value ?? repo, [agentDir]);
   const promptExtension = { name: "fixture-subagent-prompt", hooks: [modelToolOffer(() => h, policy)] };
-  const coding = { name: "fixture-subagent-tools" };
   const service = new Subagents(() => h, trust, policy, promptExtension, coding);
   const faux = fauxProvider(), models = createModels();
   models.setProvider(faux.provider);
@@ -64,7 +63,7 @@ async function fixture(t, answer, { maxTurns } = {}) {
   };
   const submit = text => parent.submit({ type: "input", content: text }, ctx);
   const answerOf = async settled => textOf((await h.commit(tx => tx.entry(settled.answer), ctx))?.model?.[0]);
-  return { h, ctx, parent, entries, workers, waiting, submit, answerOf };
+  return { h, ctx, parent, service, entries, workers, waiting, submit, answerOf };
 }
 
 // The subagent results are the user message just before the merge input.
@@ -328,4 +327,28 @@ test("ledger rows from the previous build neither block a writer nor merge", { t
   assert.equal(await f.answerOf(await (await f.submit("Write it.")).wait(f.ctx)), "Done.");
   assert.match(results, /\n\nSubagent \d+ · ok · .+\nWrote the note\.$/);
   assert.doesNotMatch(results, /999999/, "the legacy row is not merged");
+});
+
+test("the log viewer shows each worker tool call, never its output, and the merge stays text-only", { timeout: 20_000 }, async t => {
+  const read = defineTool({ name: "read", description: "Read a file.", callers: ["model"], replay: "safe",
+    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"], additionalProperties: false },
+    async execute({ path }) { return { output: [{ type: "text", text: `private contents of ${path}` }] }; } });
+  let results;
+  const f = await fixture(t, async ({ messages }) => {
+    const last = messages.findLast(m => m.role !== "system"), text = textOf(last);
+    if (text === "Check it.") return fauxAssistantMessage(call("Check retry.py.", "c"), { stopReason: "toolUse" });
+    if (merged(messages) !== undefined) { results = merged(messages); return fauxAssistantMessage("Done."); }
+    if (text === "Check retry.py.") return fauxAssistantMessage([fauxToolCall("read", { path: "retry.py" }, { id: "r" }),
+      fauxToolCall("bash", { command: "cat retry.py\n  | head" }, { id: "b" })], { stopReason: "toolUse" });
+    if (messages.some(m => m.role === "user" && textOf(m) === "Check retry.py.")) return fauxAssistantMessage("retry.py looks fine.");
+    return fauxAssistantMessage("Waiting for the check.");
+  }, { coding: { name: "fixture-subagent-tools", tools: [read] } });
+  assert.equal(await f.answerOf(await (await f.submit("Check it.")).wait(f.ctx)), "Done.");
+  const view = await f.service.overview({ threadId: String(f.parent.id) }, t.signal);
+  assert.equal(view.workers.length, 1);
+  assert.equal(view.workers[0].text, "→ read retry.py\n→ bash cat retry.py | head · failed\nretry.py looks fine.",
+    "one bounded line per call, a failure marked, the answer after them");
+  assert.doesNotMatch(view.workers[0].text, /private contents/, "no tool output reaches the log");
+  assert.match(results, /· ok · .+\nretry\.py looks fine\.$/);
+  assert.doesNotMatch(results, /→/, "the parent's merged copy carries the worker's text only");
 });
