@@ -537,7 +537,11 @@ func RunSupervised(ctx context.Context, args []string, stderr io.Writer) int {
 	defer cleanup()
 	cmd := exec.CommandContext(ctx, node, entry, "--profile", "hush", "--supervisor", token)
 	cmd.Dir, cmd.Stderr = s.home, stderr
-	cmd.Env = []string{"HOME=" + s.home, "PATH=/usr/bin:/bin", keyring.HelperEnv + "=" + helper}
+	path := "/usr/bin:/bin"
+	if runtime.GOOS == "darwin" {
+		path += ":/opt/homebrew/bin:/usr/local/bin"
+	}
+	cmd.Env = []string{"HOME=" + s.home, "PATH=" + path, keyring.HelperEnv + "=" + helper}
 	if exe, err := os.Executable(); err == nil {
 		cmd.Env = append(cmd.Env, filelist.HelperEnv+"="+exe)
 	}
