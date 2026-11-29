@@ -20,6 +20,9 @@ const planReviewEntry = "hush.plan.review"
 const planPreviewEntry = "hush.plan.preview"
 const workerNoticeEntry = "hush.worker.notice"
 
+// A schedule park notice is display-only: it is not the thread's answer.
+const scheduleNoticeEntry = "hush.schedule-notice"
+
 func activityRegistration() x.Registration {
 	return x.Registration{ID: activityID, APIVersion: x.APIVersion, Actions: []x.Action{{
 		ID: expandRowID, Title: "Expand activity row", Binding: x.Binding{Leader: "a"},
@@ -48,6 +51,10 @@ func (m *Model) activityEntry(ctx x.RenderContext, t *threadState, r *record) (x
 	if e.Record.Kind == planReviewEntry && len(e.Record.Messages) == 1 && len(e.Record.Messages[0].Blocks) == 1 {
 		heading, body, _ := strings.Cut(e.Record.Messages[0].Blocks[0].Text, "\n")
 		return x.Content{{Text: heading, Tone: x.Accent}, {Text: body}}, nil
+	}
+	if e.Record.Kind == scheduleNoticeEntry && len(e.Record.Messages) == 1 && len(e.Record.Messages[0].Blocks) == 1 {
+		heading, body, _ := strings.Cut(e.Record.Messages[0].Blocks[0].Text, "\n")
+		return x.Content{{Text: heading, Tone: x.Warning}, {Text: body}}, nil
 	}
 	if e.Record.Kind == "pi.compaction" {
 		out = append(out, x.Block{Text: "─  context compacted", Tone: x.Muted})

@@ -63,8 +63,9 @@ whose recent activity moved them ahead of the fence.
   by ID still work. It never modifies or removes a checkout or a branch.
 
 Rows add `status`, `archived`, and `checkout`. Status comes from Durable’s live
-activity and committed transcript: foreground run (`running`), waiting for work
-or a tool wake (`parked`), future background wake (`scheduled`), retained completed
+activity and committed transcript: foreground run (`running`), waiting for work,
+a tool wake or a decision on a parked [scheduled occurrence](scheduling.md)
+(`parked`), future background wake (`scheduled`), retained completed
 answer (`done`), or no observed work or terminal answer (`idle`). Undismissed
 failures and aborts report `failed` and `stopped`. This is not a receipt or a promise
 that the conversation will accept input. These states are recomputed after restart;

@@ -24,7 +24,7 @@ do not count. `allowLate` defaults to false.
 
 A result holds `id`, `threadId`, `targetThreadId`, `dueMs`, `zone`, `allowLate`,
 `state`, optionally `prerequisite`, `eligibleMs`, `reason`, `submissionId` and
-`reportEntryId`. The list retains the latest 128 rows per requesting thread.
+`reportEntryId`, `noticeEntryId`. The list retains the latest 128 rows per requesting thread.
 Only terminal rows can roll out; the underlying occurrence and receipts remain.
 
 States: `pending`, `needs_attention`, `admitted`, `done`, `failed`, `cancelled`.
@@ -38,6 +38,15 @@ workspace trust or prerequisite checks.
 Reschedule changes only time and zone. Neither operation replays admitted work.
 Once admitted, cancel returns the existing receipt and does not withdraw/stop it.
 The admission and receipt are one Durable commit. IDs remain fixed across restart.
+
+A park is not terminal. Every park appends one display-only
+`hush.schedule-notice` entry to the requesting thread in the park commit,
+saying what stopped the occurrence and what the user can do next. A manual run
+that parks again writes a new notice; a restart does not repeat one. The notice
+is recorded as `noticeEntryId` on the occurrence. While any of its occurrences
+needs attention, the requesting thread's directory status is `parked`, the way
+a failed run leaves a recoverable status. Running, rescheduling or cancelling
+the occurrence clears that attention. No entry starts a model turn.
 
 A terminal occurrence appends one display-only `hush.schedule-report` entry to
 the requesting thread in the same commit as its report receipt. It is projected

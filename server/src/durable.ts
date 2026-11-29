@@ -14,7 +14,7 @@ import { projectImageBytes, type ImageRef, type ImagesHost, type ImageSubmission
 // Display-only entries written by the removed review delegation.
 const workerNoticeKind = "hush.worker.notice", reviewParentKind = "hush.review.request";
 import { planChatKind, planRunKind, planTaskKind, planResultKind, planReviewKind, planPreviewKind, planPreviewSavedKind } from "./plan.js";
-import { scheduleReportKind } from "./scheduling.js";
+import { scheduleNoticeKind, scheduleReportKind } from "./scheduling.js";
 import { checkpointKind, effectKind } from "./checkpoints.js";
 import type { CatalogCreation } from "./model-catalog.js";
 import { cleanJSON, durableID, encode, entryShape, object, stateEnvelopeShape, WireError,
@@ -83,7 +83,7 @@ function projectMessage(message: Message) {
 const projectEntry = (entry: EntryRecord) => ({
   id: id(entry.id), threadId: id(entry.conversationId),
   kind: entry.kind === environmentInputKind || entry.kind === reviewParentKind ? "pi.user" : entry.kind,
-  messages: (entry.kind === scheduleReportKind || entry.kind === checkpointKind || entry.kind === effectKind ||
+  messages: (entry.kind === scheduleReportKind || entry.kind === scheduleNoticeKind || entry.kind === checkpointKind || entry.kind === effectKind ||
     entry.kind === planRunKind || entry.kind === planTaskKind || entry.kind === planChatKind || entry.kind === planResultKind || entry.kind === planReviewKind ||
     entry.kind === planPreviewKind || entry.kind === planPreviewSavedKind || entry.kind === workerNoticeKind || entry.kind === threadStartNoticeKind) &&
     object(entry.data) && typeof entry.data.text === "string" && typeof entry.data.timestampMs === "number" ? [{ role: "assistant", timestampMs: entry.data.timestampMs,

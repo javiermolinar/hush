@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import { AgentDoc, defineDoc, defineDocFamily, defineExtension, defineSignal, defineTask, SubmissionSettled,
   type ConversationId, type Harness, type SubmissionId, type TaskId, type Tx } from "@earendil-works/pi-durable";
-import { defaultLateMs, scheduleLimit, scheduleReportKind, type ScheduleItem, type SchedulePrerequisite, type ScheduleRequest,
-  type SchedulesHost } from "../../server/src/scheduling.js";
+import { defaultLateMs, scheduleLimit, scheduleNoticeKind, scheduleParkNotice, scheduleReportKind, type ScheduleItem,
+  type ScheduleParkReason, type SchedulePrerequisite, type ScheduleRequest, type SchedulesHost } from "../../server/src/scheduling.js";
 import { WireError } from "../../server/src/wire.js";
 import { ThreadPresentationDoc } from "./thread-presentation.js";
 
@@ -50,6 +50,15 @@ async function prerequisite(tx: Tx, ref: SchedulePrerequisite | undefined):
   return { state: "done", at: task.endedAt };
 }
 
+async function attention(tx: Tx, thread: ConversationId, occurrence: string, on: boolean) {
+  const doc = await tx.doc(ThreadPresentationDoc, thread);
+  const ids = new Set(doc.needsAttention ?? []);
+  if (on) ids.add(occurrence); else ids.delete(occurrence);
+  const next = [...ids];
+  if (next.length) doc.needsAttention = next;
+  else delete doc.needsAttention;
+}
+
 async function report(tx: Tx, row: ScheduleItem, now: number, state: "done" | "failed" | "cancelled",
     detail: string, reason?: string) {
   const who = `Scheduled occurrence ${row.id} · thread #${row.targetThreadId}` +
@@ -60,6 +69,22 @@ async function report(tx: Tx, row: ScheduleItem, now: number, state: "done" | "f
   row.state = state;
   if (reason) row.reason = reason;
   else delete row.reason;
+  // The occurrence is terminal, so it can no longer need a decision.
+  await attention(tx, id(row.threadId), row.id, false);
+}
+
+// Park is not terminal: write one notice per park, and mark the requesting
+// thread so its status needs attention until the occurrence is run,
+// rescheduled or cancelled. The recorded notice entry makes a restart a no-op.
+async function notice(tx: Tx, record: Occurrence, row: ScheduleItem, now: number, reason: ScheduleParkReason,
+    lateMs: number) {
+  const text = scheduleParkNotice(row, reason, lateMs);
+  const entry = await tx.appendEntry(id(row.threadId), { kind: scheduleNoticeKind,
+    data: { text, reason, timestampMs: now } });
+  row.noticeEntryId = String(entry.id);
+  row.state = "needs_attention";
+  row.reason = reason;
+  await attention(tx, id(row.threadId), row.id, true);
 }
 
 export class Scheduling implements SchedulesHost {
@@ -118,9 +143,8 @@ export class Scheduling implements SchedulesHost {
           // A short timer checks a late prerequisite without allocating a
           // signal key per poll. Changes are already committed on the same line.
           if (dep.state === "waiting") return { status: "sleeping", checkpoint: phase, until: now + 500 };
-          const park = (reason: string) => {
-            row.state = "needs_attention";
-            row.reason = reason;
+          const park = async (reason: ScheduleParkReason) => {
+            await notice(tx, record, row, now, reason, this.lateMs);
             return sleep(record);
           };
           const at = "at" in dep ? dep.at : undefined;
@@ -232,6 +256,8 @@ export class Scheduling implements SchedulesHost {
           delete row.eligibleMs;
           delete record.force;
         } else record.force = true;
+        await attention(tx, owner, row.id, false);
+        delete row.noticeEntryId;
         row.state = "pending";
         delete row.reason;
       }

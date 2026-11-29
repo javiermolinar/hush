@@ -101,12 +101,14 @@ type ScheduleItem struct {
 	EligibleMs     int64                 `json:"eligibleMs,omitempty"`
 	SubmissionID   ID                    `json:"submissionId,omitempty"`
 	ReportEntryID  ID                    `json:"reportEntryId,omitempty"`
+	// NoticeEntryID is the latest park notice in the requesting thread.
+	NoticeEntryID ID `json:"noticeEntryId,omitempty"`
 }
 
 func (r ScheduleItem) valid() bool {
 	if !scheduleID.MatchString(r.ID) || !r.ThreadID.Valid() || !r.TargetThreadID.Valid() || !r.ScheduleTime.valid() ||
 		!r.Prerequisite.valid() || (r.SubmissionID != "" && !r.SubmissionID.Valid()) ||
-		(r.ReportEntryID != "" && !r.ReportEntryID.Valid()) || r.EligibleMs < 0 ||
+		(r.ReportEntryID != "" && !r.ReportEntryID.Valid()) || (r.NoticeEntryID != "" && !r.NoticeEntryID.Valid()) || r.EligibleMs < 0 ||
 		r.EligibleMs != 0 && r.EligibleMs < r.DueMs {
 		return false
 	}
@@ -114,7 +116,7 @@ func (r ScheduleItem) valid() bool {
 	case "pending":
 		return r.SubmissionID == "" && r.ReportEntryID == "" && r.Reason == ""
 	case "needs_attention":
-		return r.SubmissionID == "" && r.ReportEntryID == "" &&
+		return r.SubmissionID == "" && r.ReportEntryID == "" && r.NoticeEntryID.Valid() &&
 			(r.Reason == "late" || r.Reason == "settlement_time_unknown" || r.Reason == "target_missing" ||
 				r.Reason == "target_archived" || r.Reason == "target_untrusted")
 	case "admitted":

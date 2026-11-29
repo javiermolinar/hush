@@ -9,9 +9,28 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { dial } from "../../server/test/client.mjs";
 import { WorkspaceTrust } from "../../dist/backend/src/workspace-trust.js";
+import { scheduleParkNotice } from "../../dist/server/src/scheduling.js";
 
 const bundle = fileURLToPath(new URL("../../dist/hush-backend.mjs", import.meta.url));
 const ok = frame => { assert.equal(frame.ok, true, JSON.stringify(frame)); return frame.result; };
+
+test("every park reason explains what happened and what to do next", () => {
+  const row = { id: "0b6c3b62-8e5a-4b9f-9f2e-2f0f3b9d6a11", threadId: "1", targetThreadId: "2" };
+  const advice = {
+    late: /overdue.*Run the occurrence again/,
+    target_missing: /target thread is unavailable.*ownerless target.*run the occurrence again/,
+    target_archived: /archived.*Unarchive.*run the occurrence again/,
+    target_untrusted: /not trusted.*Grant trust.*run the occurrence again/,
+    settlement_time_unknown: /settlement time is unknown.*Run the occurrence again/,
+  };
+  for (const [reason, pattern] of Object.entries(advice)) {
+    const text = scheduleParkNotice(row, reason, 1100);
+    assert.match(text, new RegExp(row.id));
+    assert.match(text, /was not admitted/);
+    assert.match(text, pattern);
+    assert.ok(Buffer.byteLength(text) <= 8192);
+  }
+});
 
 test("durable occurrence: deadlines, exact prerequisite, user decisions, and atomic receipts/reports", { timeout: 35_000 }, async () => {
   const home = await mkdtemp("/tmp/hush-schedule-test-");
@@ -72,6 +91,8 @@ test("durable occurrence: deadlines, exact prerequisite, user decisions, and ato
   const history = async threadId => (await call("history", { threadId, limit: 100, range: { kind: "before", beforeEntryId: null } })).entries;
   const content = entry => entry.messages.flatMap(m => m.blocks.map(b => b.text ?? "")).join("\n");
   const reports = async item => (await history(threadId)).filter(e => e.kind === "hush.schedule-report" && content(e).includes(item.id));
+  const notices = async item => (await history(threadId)).filter(e => e.kind === "hush.schedule-notice" && content(e).includes(item.id));
+  const threadStatus = async id => (await call("ext.threadDirectory.list", { limit: 100 })).threads.find(t => t.id === id)?.status;
   const verify = async (item, text) => {
     const matching = (await history(targetThreadId)).filter(e => e.kind === "pi.user" && content(e) === text);
     assert.equal(matching.length, 1, text);
@@ -123,18 +144,31 @@ test("durable occurrence: deadlines, exact prerequisite, user decisions, and ato
     const archived = await add("archived target", Date.now());
     assert.equal((await status(archived, "needs_attention")).reason, "target_archived");
     assert.equal((await status(archived, "needs_attention")).targetThreadId, targetThreadId);
+    assert.equal(await threadStatus(threadId), "parked", "a parked occurrence makes its thread need attention");
+    const [firstNotice] = await notices(archived);
+    assert.match(content(firstNotice), /was not admitted/);
+    assert.match(content(firstNotice), /archived/);
+    assert.match(content(firstNotice), /Unarchive/);
+    assert.equal((await row(archived.id)).noticeEntryId, firstNotice.id);
     await change("run", archived.id);
     assert.equal((await status(archived, "needs_attention")).reason, "target_archived");
+    assert.equal((await notices(archived)).length, 2, "running a parked occurrence that parks again writes a new notice");
     await change("cancel", archived.id);
+    assert.equal((await notices(archived)).length, 2);
+    assert.equal((await reports(archived)).length, 1);
+    assert.notEqual(await threadStatus(threadId), "parked", "resolving the occurrence clears the thread's attention");
     await call("ext.threadDirectory.archive", { threadId: targetThreadId, archived: false });
 
     const late = await add("run after explicit decision", Date.now() - 10_000);
     assert.equal((await status(late, "needs_attention")).reason, "late");
+    assert.match(content((await notices(late))[0]), /Run the occurrence again/);
     await stop(); await boot();
     assert.equal((await row(late.id)).state, "needs_attention");
+    assert.equal((await notices(late)).length, 1, "a restart does not repeat the park notice");
     await change("run", late.id);
     await status(late, "done");
     await verify(late, "run after explicit decision");
+    assert.equal((await notices(late)).length, 1, "a park followed by completion keeps one notice and one terminal report");
     const move = await add("rescheduling uses the new instant", Date.now() - 10_000);
     await status(move, "needs_attention");
     const revised = await change("reschedule", move.id, { dueMs: Date.now() + 300, zone: "UTC" });
@@ -148,13 +182,19 @@ test("durable occurrence: deadlines, exact prerequisite, user decisions, and ato
     await work("revoke");
     assert.equal((await status(untrusted, "needs_attention")).reason, "target_untrusted");
     assert.equal((await row(untrusted.id)).submissionId, undefined);
+    assert.match(content((await notices(untrusted))[0]), /Grant trust/);
+    assert.equal(await threadStatus(threadId), "parked");
     await change("run", untrusted.id);
     assert.equal((await status(untrusted, "needs_attention")).reason, "target_untrusted");
+    assert.equal((await notices(untrusted)).length, 2);
+    await stop("SIGKILL"); await boot();
+    assert.equal((await notices(untrusted)).length, 2, "no repeated notice for an untouched park");
     await work("grant");
     assert.equal((await row(untrusted.id)).state, "needs_attention", "grant is not a schedule-run instruction");
     await change("run", untrusted.id);
     await status(untrusted, "done");
     await verify(untrusted, "requires a fresh workspace grant");
+    assert.equal((await notices(untrusted)).length, 2);
 
     const busy = await submit(targetThreadId, "!sleep 4000", "unrelated-target-input");
     // Kill at a committed sleep, not while an unsafe tool is still entering

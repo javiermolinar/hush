@@ -249,7 +249,8 @@ func (t *threadState) merge(values []sdk.Entry) []*record {
 		t.entries[e.ID] = r
 		added = append(added, r)
 		ids = append(ids, e.ID)
-		if e.Kind != planPreviewEntry && e.Kind != workerNoticeEntry && !checkpointMarker(e.Kind) && lessID(t.lastAnswerID, e.ID) {
+		if e.Kind != planPreviewEntry && e.Kind != workerNoticeEntry && e.Kind != scheduleNoticeEntry &&
+			!checkpointMarker(e.Kind) && lessID(t.lastAnswerID, e.ID) {
 			var parts []string
 			for _, msg := range r.entry.Record.Messages {
 				if msg.Role != "assistant" {

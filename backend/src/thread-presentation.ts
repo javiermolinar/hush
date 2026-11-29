@@ -7,6 +7,8 @@ type ThreadPresentation = {
   title?: string; autoTitle?: string; topicTitle?: string; generatedTitle?: string; titleAttempted?: boolean;
   // `ready` marks a managed checkout that Git created and Hush verified.
   dismissedFailure?: number; archived?: boolean; checkout?: ManagedCheckout & { ready?: true };
+  // Occurrences that parked and still need a decision from this thread.
+  needsAttention?: string[];
 };
 export const ThreadPresentationDoc = defineDoc<ThreadPresentation>({
   kind: "hush.thread-presentation", version: 1, scope: "conversation", history: "latest", fork: "initial",

@@ -318,6 +318,9 @@ export class ThreadDirectory implements ThreadDirectoryHost {
     const failure = live?.runFailure;
     const status = live?.run || live?.compactions?.length ? "running"
       : live?.compactionFailure ? "failed"
+      // A parked occurrence needs a decision from this thread, even though no
+      // run is active. `needsAttention` is cleared when the occurrence resolves.
+      : presentation?.needsAttention?.length ? "parked"
       : failure?.taskId !== undefined && failure.taskId === presentation?.dismissedFailure ? "idle"
       : failure?.reason === "aborted" ? "stopped" : failure && actionableFailure(failure.reason) ? "failed" : outcome ?? "idle";
     const cwd = wireCwd(agent?.cwd);
