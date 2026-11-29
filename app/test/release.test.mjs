@@ -432,7 +432,7 @@ test('packaged Hush clean install, OAuth, model selection, and resume' + (tuiWal
   await good(['--print', '--thread', id, 'release-first-durable'], /^Loopback Codex reply\n$/);
   assert.equal(seen[1].model, 'gpt-6-sol');
   // Coding tools, then Hush's model tools, in the order the backend declares them.
-  const codingTools = ['read', 'bash', 'edit', 'write'], hushTools = ['plan_read', 'plan_save', 'thread_start', 'subagent'];
+  const codingTools = ['read', 'bash', 'edit', 'write'], hushTools = ['plan_read', 'plan_save', 'thread_start', 'thread_read', 'subagent'];
   const directTools = [...codingTools, ...hushTools];
   assert.deepEqual(requestTools(seen[1]).map(tool => tool.name), directTools);
   await good(['auth', 'logout'], /no Hush-managed credential/);

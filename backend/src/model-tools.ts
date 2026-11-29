@@ -10,6 +10,7 @@ import { planAuthorHint, readPlanTool, reportPlanTool, savePlanTool } from "./pl
 import { inPlanRun } from "./plan.js";
 import { canOfferSubagent, subagentHint } from "./subagents.js";
 import { canOfferThreadStart, threadMoveHint, threadStartName } from "./thread-start.js";
+import { canOfferThreadRead, threadReadName } from "./thread-read.js";
 import { allowsTool, type ToolPolicy } from "./tool-policy.js";
 
 // This filters the provider request only. Execution rechecks task, grant,
@@ -32,12 +33,14 @@ export function modelToolOffer(harness: () => Harness, policy: Pick<ToolPolicy, 
         paneOnly,
         planReport: !paneOnly && offered.has(reportPlanTool) && await inPlanRun(tx, owner),
         threadStart: !paneOnly && offered.has(threadStartName) && await canOfferThreadStart(tx, owner, generation),
+        threadRead: !paneOnly && offered.has(threadReadName) && await canOfferThreadRead(tx, owner, generation),
         subagent: !paneOnly && offered.has(subagentToolName) && await canOfferSubagent(tx, owner, generation),
         binding: hasPanes && profile.workspace !== null ? await routing?.forGeneration(tx, owner, generation) : undefined,
       };
     }, ctx) : undefined;
     if (!turn?.planReport) offered.delete(reportPlanTool);
     if (!turn?.threadStart) offered.delete(threadStartName);
+    if (!turn?.threadRead) offered.delete(threadReadName);
     if (!turn?.subagent) offered.delete(subagentToolName);
 
     const current = turn?.binding;

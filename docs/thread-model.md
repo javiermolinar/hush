@@ -77,6 +77,14 @@ triggering input, across fork ancestry. It never includes that input. If
 there is no predecessor, it starts with an empty transcript and the receipt
 omits `history`.
 
+A model can read another thread's public chat with `thread_read`, not its own.
+It pages committed user and assistant text, shows a tool call by name only and
+never reasoning, tool arguments or tool output. Only an ownerless, unarchived
+thread whose current directory the caller's workspace grant covers is
+readable, and every refusal looks not-found. The page is rechecked against the
+grant and the directory's identity before release, so a replaced checkout or a
+revoked grant yields nothing. See [agent tools](agent-tools.md#thread-and-plan-tools).
+
 The source transcript records allocation and admission separately. If the new
 thread is used before admission or the selected branch is no longer checked
 out, Hush does not submit the first prompt. Inspect the reported thread before

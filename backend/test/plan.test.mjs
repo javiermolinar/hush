@@ -77,7 +77,7 @@ test("ordinary turns save, list and revise plans by ID, revision-checked", { tim
   const provider = await planProvider(t, config.agentDir, async ({ text, tools, prompt, results }) => {
     assert.match(prompt, /don't ask for special wording/);
     assert.match(prompt, /Saving a plan does not authorize implementation/);
-    assert.deepEqual(tools.toSorted(), ["bash", "edit", "plan_read", "plan_save", "read", "subagent", "thread_start", "write"],
+    assert.deepEqual(tools.toSorted(), ["bash", "edit", "plan_read", "plan_save", "read", "subagent", "thread_read", "thread_start", "write"],
       "plan_report is offered only in a plan run");
     const last = results.at(-1)?.content;
     if (text === createRequest) {

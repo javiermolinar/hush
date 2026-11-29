@@ -14,12 +14,13 @@ See [Thread model](thread-model.md) for ownership and [TUI](tui.md) for controls
 | `plan_read`, `plan_save`, `plan_report` | Backend plan tools. Only a plan run is offered `plan_report`. |
 | `subagent` | Backend tool for a task-owned worker whose public result returns to this turn. |
 | `thread_start` | Backend tool for a separate ownerless thread. Can admit work without any open view. |
+| `thread_read` | Backend tool that pages another thread's public chat in a workspace this thread's grant covers. |
 | `codemode` | Opt-in backend JavaScript worker. It can call `inspect_file`, which is not a direct model tool. |
 | `pane_open`, `pane_list`, `pane_focus`, `pane_read`, `thread_open` | Backend calls dispatched to the submitting TUI on an eligible live route. |
 
 This is the current writable persistent profile, not a promise that every tool
 is offered on every turn. Legacy format-1 stores lack the plan, subagent,
-thread-start and routed pane tools. `--faux` is a scripted fixture runtime
+thread-start, thread-read and routed pane tools. `--faux` is a scripted fixture runtime
 with test tools instead of real subagents. An invalid model configuration
 leaves an existing store read-only until repaired. Persistent headless and
 attached clients can use backend tools with grants on the **backend host**;
@@ -41,6 +42,13 @@ headless has no pane route. Invocation-private `--no-session` runs are tool-free
 - `plan_report({steps})` records `{stepId, status, detail}` for selected
   steps of the active run. The status is `done` or `blocked`; supply the reason
   for a block. It cannot report an unselected step or block a done step.
+- `thread_read({threadId, before?, limit?})` pages another thread's committed
+  user and assistant text, oldest first, with entry IDs for paging: 20 entries
+  by default, at most 50 and 32 KiB. It shows a tool call by name only and
+  excludes reasoning, tool arguments and tool output. It reaches ownerless,
+  unarchived threads whose current workspace this thread's grant covers, never
+  this thread itself, and every refusal looks not-found. It reads only and
+  starts nothing; `before` is the oldest entry ID from the previous page.
 
 ### Delegates
 

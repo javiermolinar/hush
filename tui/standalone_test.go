@@ -329,7 +329,7 @@ func TestStandaloneTUIPrompt(t *testing.T) {
 			}
 		}
 		slices.Sort(declared)
-		if !slices.Equal(declared, []string{"bash", "edit", "plan_read", "plan_save", "read", "subagent", "thread_start", "write"}) {
+		if !slices.Equal(declared, []string{"bash", "edit", "plan_read", "plan_save", "read", "subagent", "thread_read", "thread_start", "write"}) {
 			t.Fatalf("unexpected tool declarations: %v", declared)
 		}
 	}

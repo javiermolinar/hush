@@ -13,6 +13,15 @@ tool calls, tool results and maintenance records do not count as chat.
 A fork can show its inherited chat. A thread without chat sorts after dated
 threads and has no `lastMessageMs`.
 
+The backend's `thread_read` model tool can read another thread's committed
+public chat: user and assistant text with entry IDs for paging, a tool call by
+name only, and no reasoning, tool arguments or tool output. It is not a
+directory operation and has no socket method. It reaches ownerless,
+unarchived threads only when the caller's workspace grant covers the target's
+current directory, never the caller itself, and every refusal looks not-found.
+It rechecks ownership, archive state, grant and directory identity before
+releasing a page, and it starts and changes nothing.
+
 `title` is the explicit Hush name when set, then the opt-in generated title, then an automatic title based on the first exchange.
 The reference backend saves these in its presentation document, using the
 invocation name for an expanded skill. Empty threads have no derived title.

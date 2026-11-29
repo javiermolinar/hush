@@ -58,6 +58,7 @@ import { checkSupervisor, claimSupervisor } from "./supervisor.js";
 import { StoreValidationError, verifyLegacyStore } from "./store-snapshot.js";
 import { checkSocket } from "./store-socket.js";
 import { LocalEnvironment, StandaloneResources, type Warn } from "./resources.js";
+import { threadRead } from "./thread-read.js";
 
 const codingOrder = ["read", "bash", "edit", "write"];
 const workspaceWriters = new Set(["write", "edit", "bash", "pane_open"]);
@@ -236,6 +237,7 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
       if (policy && trust && !modelIssue) {
         base.push(threadStart({ harness: () => h!, policy, trust, defaults: (cwd, ctx) => defaults(cwd, ctx), requireModel: () => requireModel,
           models: () => runtime, validate: (ref, level) => validateSelection(ref, level), worktrees: () => worktrees, routing: paneRouting }));
+        base.push(threadRead({ harness: () => h!, policy, trust }));
       }
     }
     // Read-only subagents get Git through their own extension; parents never offer it.

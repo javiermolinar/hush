@@ -189,7 +189,7 @@ func (b *toolBurst) add(r *record, i int, msg sdk.Message, call callInfo) {
 	switch msg.Name {
 	case "bash":
 		b.commands++
-	case "read", "hush_plan_read_file":
+	case "read", "thread_read", "hush_plan_read_file":
 		b.reads++
 	case "hush_plan_replace_text", "hush_plan_stage_file":
 		if !failed {
@@ -511,6 +511,15 @@ func toolActionLabel(tool x.Tool) string {
 		return "Propose replacement"
 	case "hush_plan_stage_file":
 		return "Propose file contents"
+	}
+	if tool.Name == "thread_read" {
+		var args struct {
+			ThreadID string `json:"threadId"`
+		}
+		if json.Unmarshal([]byte(tool.ArgumentsJSON), &args) == nil && args.ThreadID != "" {
+			return "Read thread #" + args.ThreadID
+		}
+		return "Read thread"
 	}
 	var args struct{ Command, Path string }
 	if json.Unmarshal([]byte(tool.ArgumentsJSON), &args) == nil {
