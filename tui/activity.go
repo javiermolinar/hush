@@ -200,7 +200,7 @@ func (m *Model) applyActivity(t *threadState, s sdk.State, now time.Time, newRow
 	old := t.activity
 	v := activityState{thinkAt: old.thinkAt, thought: old.thought, tools: make(map[string]time.Time)}
 	if s.Run != nil {
-		v.task = s.Run.TaskID
+		v.task, v.answered = s.Run.TaskID, t.answeredLast()
 	}
 	if len(s.Compactions) > 0 {
 		v.compacting = true
@@ -293,6 +293,7 @@ type activityState struct {
 	thinkAt                          time.Time
 	thought                          time.Duration
 	compacting, thinking, responding bool
+	answered                         bool
 	failure, compactionFailure       sdk.Failure
 	tools                            map[string]time.Time
 	intent                           string
@@ -315,6 +316,24 @@ func progressIntent(text string) string {
 
 func isReasoning(b sdk.Block) bool {
 	return b.Type == "thinking" && b.Text != "" || b.Type == "omitted" && b.Kind == "redactedThinking"
+}
+
+// answeredLast reports whether the latest model entry is a final answer.
+// Durable appends a final answer in the commit that ends its run, unless hook
+// tasks decide whether it stands: in Hush, the subagent merge. A run still
+// present after its answer therefore waits for them, and input sent then
+// queues behind them instead of steering. Entries without model messages,
+// such as notices, don't change the model's turn.
+func (t *threadState) answeredLast() bool {
+	for i := len(t.ids) - 1; i >= 0; i-- {
+		r := t.entries[t.ids[i]]
+		if r == nil || len(r.entry.Record.Messages) == 0 {
+			continue
+		}
+		last := r.entry.Record.Messages[len(r.entry.Record.Messages)-1]
+		return last.Role == "assistant" && (last.StopReason == "stop" || last.StopReason == "length")
+	}
+	return false
 }
 
 func (t *threadState) waitingForModel() bool {
@@ -348,6 +367,9 @@ const (
 	liveWaiting
 	liveResponding
 	liveWorking
+	// liveAnswered is a run that answered and waits for hook tasks: in
+	// Hush, the merge of its subagents. A message sent now queues.
+	liveAnswered
 	liveFailed
 )
 
@@ -373,6 +395,8 @@ func (t *threadState) liveStatus() (livePhase, *x.Tool, int) {
 		return liveStarting, nil, 0
 	case a.responding:
 		return liveResponding, nil, 0
+	case a.answered:
+		return liveAnswered, nil, 0
 	case t.waitingForModel():
 		return liveWaiting, nil, 0
 	case t.visibleFailure().TaskID != "" && !t.activeRun:
@@ -519,10 +543,10 @@ func (m *Model) liveActivity(t *threadState, width int, phase livePhase, tool *x
 		label, since, icon = "Writing answer", time.Time{}, spinner[0]
 	case liveWorking:
 		label, since, icon = "Working", time.Time{}, spinner[0]
-		// A run with no request or tool in flight while its subagents run is
-		// waiting to merge them.
+	case liveAnswered:
+		label, icon = "Finishing", "◐"
 		if f := m.subagents; f.ready && f.owner == m.active && m.threads[m.active] == t && f.running > 0 {
-			label, icon = "Waiting for "+nounCount(f.running, "subagent"), "◐"
+			label = "Waiting for " + nounCount(f.running, "subagent")
 		}
 	}
 	suffix := ""

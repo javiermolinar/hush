@@ -70,19 +70,27 @@ func (m *Model) queueRows(t *threadState, w, limit int) []displayRow {
 		start++ // Reserve one row for the hidden entries, without scanning them.
 		rows = append(rows, displayRow{text: m.quiet(fmt.Sprintf("… %d earlier pending", start))})
 	}
+	// Once the run has answered, a steer and a follow-up alike wait for it
+	// to end and start the next run, so neither is labeled a steer.
+	mode := func(item sdk.QueueItem) string {
+		if t.activity.answered {
+			return "input"
+		}
+		return queueMode(item.Mode)
+	}
 	for i := start; i < total; i++ {
 		var item sdk.QueueItem
 		var lead string
 		switch {
 		case i < seen:
 			item = t.queue[i]
-			lead = queueMode(item.Mode) + " queued"
+			lead = mode(item) + " queued"
 		case i < seen+admitted:
 			item = t.admittedInputs[i-seen]
-			lead = queueMode(item.Mode) + " admitted"
+			lead = mode(item) + " admitted"
 		default:
 			item = t.sendingInput
-			lead = "sending " + queueMode(item.Mode)
+			lead = "sending " + mode(item)
 		}
 		if limit == 1 && start > 0 {
 			lead += fmt.Sprintf(" (+%d)", start)

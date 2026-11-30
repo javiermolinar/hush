@@ -299,6 +299,8 @@ func (t *threadState) planLiveLabel() string {
 		return "Starting"
 	case liveWorking:
 		return "Working"
+	case liveAnswered:
+		return "Waiting for subagents"
 	default:
 		return "Waiting for model"
 	}

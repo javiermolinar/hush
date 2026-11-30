@@ -114,7 +114,7 @@ test("subagent returns at once, the parent keeps working, and the merge continue
   assert.deepEqual((await f.workers()).map(w => w.state.status), ["terminal", "terminal"]);
 });
 
-test("a message sent during the merge wait follows the results instead of the merge", { timeout: 20_000 }, async t => {
+for (const whenBusy of [undefined, "steer"]) test(`a message sent during the merge wait${whenBusy ? " as a steer" : ""} follows the results instead of the merge`, { timeout: 20_000 }, async t => {
   const release = Promise.withResolvers();
   t.after(() => release.resolve());
   let seen;
@@ -132,7 +132,9 @@ test("a message sent during the merge wait follows the results instead of the me
   });
   const first = await f.submit("Review it.");
   await f.waiting();
-  const second = await f.submit("Also check B.");
+  assert.ok((await f.h.snapshot(LiveDoc, f.parent.id, f.ctx))?.run?.yield,
+    "the run has answered and waits in its yield phase");
+  const second = await f.parent.submit({ type: "input", content: "Also check B.", ...whenBusy && { whenBusy } }, f.ctx);
   assert.equal((await f.h.commit(tx => tx.submission(second.id), f.ctx)).status, "queued", "the message waits for the workers");
   release.resolve();
   assert.equal(await f.answerOf(await first.wait(f.ctx)), "Started a reviewer.", "the answer before the merge stands");

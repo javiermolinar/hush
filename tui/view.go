@@ -435,6 +435,11 @@ func (m *Model) promptRows(t *threadState, pane paneLayout, slash []registeredAc
 	}
 	if threadBusy(t) && len(slash) == 0 {
 		label = "steer › "
+		// Durable queues a steer sent after the run answered, so the prompt
+		// says what Enter does.
+		if t.activity.answered {
+			label = "queue › "
+		}
 	}
 	if pane.narrow {
 		label = "› "
@@ -481,7 +486,9 @@ func (m *Model) promptRule(t *threadState, w int, paused string, hints []string)
 	stateFloor := 0
 	switch phase {
 	case liveIdle:
-	case liveToolRunning, liveToolPending, liveToolParked:
+	case liveToolRunning, liveToolPending, liveToolParked, liveAnswered:
+		// Room for a tool label or "Waiting for N subagents" and its
+		// elapsed time before badges and the model name.
 		stateFloor = min(32, w-ruleSpace)
 	case liveFailed:
 		stateFloor = min(w-ruleSpace, max(28, 2*w/3))
@@ -617,7 +624,11 @@ func (m *Model) ruleHints(t *threadState, slashes, files bool, fileChoices int) 
 	if threadBusy(t) {
 		hints := []string{m.keyHint("esc", "stop")}
 		if m.editor.value() != "" || len(t.attachments) != 0 {
-			hints = append(hints, m.keyHint("enter", "steer"), m.keyHint("alt+enter", "follow-up"))
+			if t.activity.answered {
+				hints = append(hints, m.keyHint("enter", "queue"))
+			} else {
+				hints = append(hints, m.keyHint("enter", "steer"), m.keyHint("alt+enter", "follow-up"))
+			}
 		}
 		return hints
 	}
