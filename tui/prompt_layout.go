@@ -5,16 +5,15 @@ import (
 
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
-	"github.com/charmbracelet/x/ansi"
 )
 
 type promptLine struct {
 	start int // byte offset in the draft
 	width int
-	count int // row budget used by rows(), zero if not measured
-	rows  []string
-	depth int // maximum rows requested when wrapping this line
-	x     int // caret cell at the end of the line
+	count int      // total wrapped rows, including a caret-only row; zero if not measured
+	rows  []string // wrapped rows, bottom to top
+	depth int      // maximum rows requested when wrapping this line
+	x     int      // caret cell at the end of the line
 	ascii promptASCIIWrap
 }
 
@@ -66,35 +65,34 @@ func (a *promptASCIIWrap) advance(text string, width int) bool {
 	return true
 }
 
-func (a *promptASCIIWrap) tail(text string, width, depth int, rows []string) ([]string, int) {
+func (a *promptASCIIWrap) tail(text string, width, depth int, rows []string) ([]string, int, int) {
 	end := len(text)
-	last := a.starts[len(a.starts)-1]
-	if end-last >= width {
+	x, count := end-a.starts[len(a.starts)-1], len(a.starts)
+	if x >= width {
 		// The unfinished word can move to a new row as it grows. At
 		// exactly the width, the caret occupies a row of its own.
 		cut := end
-		if end-last > width {
+		if x > width {
 			cut = a.word
 		}
-		rows = append(rows, text[cut:end])
-		end = cut
-	}
-	x := len(text) - last
-	if len(rows) != 0 {
-		x = len(rows[0])
+		if depth > 0 {
+			rows = append(rows, text[cut:end])
+		}
+		x, end = end-cut, cut
+		count++
 	}
 	for i := len(a.starts) - 1; i >= 0 && len(rows) < depth; i-- {
 		start := a.starts[i]
 		rows = append(rows, text[start:end])
 		end = start
 	}
-	return rows, x
+	return rows, x, count
 }
 
 type promptLayoutKey struct {
-	width, height, limit int
-	line, column         int
-	focused, selected    bool
+	width, height     int
+	line, column      int
+	focused, selected bool
 }
 
 type promptLayout struct {
@@ -104,9 +102,9 @@ type promptLayout struct {
 	wrap   *textarea.Model // Bubbles-compatible layout for one Unicode line
 }
 
-func (p *promptEditor) layout(limit int) ([]string, *tea.Cursor) {
+func (p *promptEditor) layout() ([]string, *tea.Cursor) {
 	key := promptLayoutKey{
-		width: p.area.Width(), height: p.area.Height(), limit: limit,
+		width: p.area.Width(), height: p.area.Height(),
 		line: p.area.Line(), column: p.area.Column(), focused: p.area.Focused(), selected: p.area.HasSelection(),
 	}
 	memo := p.memo
@@ -115,7 +113,7 @@ func (p *promptEditor) layout(limit int) ([]string, *tea.Cursor) {
 		if p.tailDirty && p.atEnd() && !key.selected && !p.area.VirtualCursor() && p.area.Placeholder == "" {
 			memo.rows, memo.cursor = p.layoutTail(key)
 		} else {
-			memo.rows, memo.cursor = p.rows(key.width, limit), p.area.Cursor()
+			memo.rows, memo.cursor = p.textareaLayout(key.height)
 		}
 	}
 	return memo.rows, memo.cursor
@@ -123,15 +121,15 @@ func (p *promptEditor) layout(limit int) ([]string, *tea.Cursor) {
 
 func (p *promptEditor) wrapLine(row, width, depth int) *promptLine {
 	line := p.lines[row].atWidth(width)
-	if line.depth >= depth {
+	if line.count != 0 && line.depth >= depth {
 		return line
 	}
 	text := p.lineText(row)
+	line.rows = line.rows[:0]
 	if line.ascii.advance(text, width) {
-		line.rows, line.x = line.ascii.tail(text, width, depth, line.rows[:0])
+		line.rows, line.x, line.count = line.ascii.tail(text, width, depth, line.rows)
 	} else {
-		// Delegate grapheme boundaries and widths to the same textarea
-		// used for cursor movement, but only for this visible logical line.
+		// Use the textarea's grapheme layout for this logical line.
 		if p.memo.wrap == nil {
 			wrap := newPromptArea()
 			wrap.SetVirtualCursor(false)
@@ -142,18 +140,19 @@ func (p *promptEditor) wrapLine(row, width, depth int) *promptLine {
 		if wrap.Width() != width {
 			wrap.SetWidth(width)
 		}
-		if wrap.Height() != depth {
-			wrap.SetHeight(depth)
-		}
 		wrap.SetValue(text)
 		info := wrap.LineInfo()
-		*wrap, _ = wrap.Update(nil)
-		rows := strings.SplitN(wrap.View(), "\n", min(depth, info.Height)+1)
-		line.rows = line.rows[:0]
-		for i := min(depth, info.Height) - 1; i >= 0; i-- {
-			line.rows = append(line.rows, rows[i])
+		line.count, line.x = info.Height, info.CharOffset
+		if n := min(depth, info.Height); n > 0 {
+			if wrap.Height() != n {
+				wrap.SetHeight(n)
+			}
+			*wrap, _ = wrap.Update(nil)
+			rows := strings.SplitN(wrap.View(), "\n", n+1)
+			for i := n - 1; i >= 0; i-- {
+				line.rows = append(line.rows, rows[i])
+			}
 		}
-		line.x = info.CharOffset
 	}
 	line.depth = depth
 	return line
@@ -176,59 +175,34 @@ func (p *promptEditor) layoutTail(key promptLayoutKey) ([]string, *tea.Cursor) {
 			rows[height-used] = fit(text, width)
 		}
 	}
-	copy(rows, rows[height-used:])
-	want := p.rowBudget(width, min(key.limit, height))
-	for i := used; i < want; i++ {
-		rows[i] = strings.Repeat(" ", width)
-	}
 	var caret *tea.Cursor
 	if key.focused {
 		caret = tea.NewCursor(x, used-1)
 		style := p.area.Styles().Cursor
 		caret.Color, caret.Shape, caret.Blink = style.Color, style.Shape, style.Blink
 	}
-	return rows[:want], caret
+	return rows[height-used:], caret
 }
 
-func (p *promptEditor) rowBudget(width, limit int) int {
-	// Match the existing visual budget, which excludes a trailing caret-only
-	// row when the text fills the width exactly. Usually only the first few
-	// logical lines are needed, and they don't change during tail typing.
-	width, limit = max(1, width), max(1, limit)
-	n := 0
-	for i := range p.lines {
-		line := p.lines[i].atWidth(width)
-		if line.count == 0 {
-			text := p.lineText(i)
-			if !line.ascii.unicode && line.ascii.scanned == len(text) {
-				// For ASCII, later bytes cannot undo an x/ansi wrap
-				// already emitted in a prefix. Stop as soon as we can
-				// prove the entire viewport is occupied.
-				if end := width * (limit - n + 1); end < len(text) &&
-					strings.Count(ansi.Wrap(text[:end], width, ""), "\n") >= limit-n-1 {
-					return limit
-				}
-			}
-			line.count = 1 + strings.Count(ansi.Wrap(text, width, ""), "\n")
-		}
-		n += line.count
-		if n >= limit {
-			return limit
-		}
+func (p *promptEditor) textareaLayout(maxRows int) ([]string, *tea.Cursor) {
+	view := p.area.View()
+	caret := p.area.Cursor()
+	width := p.area.Width()
+	maxRows = min(maxRows, p.area.Height())
+	// The textarea pads the end of the viewport. Count visible input rows,
+	// including a caret-only row, using the textarea's wrap geometry.
+	start, n := 0, -p.area.ScrollYOffset()
+	if caret != nil {
+		// Use the last wrapped row of the caret's logical line as a starting
+		// point, so normal edits don't have to remeasure preceding lines.
+		info := p.area.LineInfo()
+		start = p.area.Line() + 1
+		n = caret.Position.Y + info.Height - info.RowOffset
 	}
-	return max(1, n)
-}
-
-func (p *promptEditor) rows(width, maxRows int) []string {
-	width = max(1, width)
-	n := 0
-	for s := range strings.SplitSeq(p.text, "\n") {
-		n += 1 + strings.Count(ansi.Wrap(s, width, ""), "\n")
-		if n >= maxRows {
-			break
-		}
+	for i := start; n < maxRows && i < len(p.lines); i++ {
+		n += p.wrapLine(i, width, 0).count
 	}
 	n = max(1, min(maxRows, n))
-	rows := strings.SplitN(p.area.View(), "\n", n+1)
-	return rows[:min(n, len(rows))]
+	rows := strings.SplitN(view, "\n", n+1)
+	return rows[:min(n, len(rows))], caret
 }

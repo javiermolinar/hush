@@ -445,12 +445,11 @@ func (m *Model) promptRows(t *threadState, pane paneLayout, slash []registeredAc
 		label = "› "
 	}
 	prefix := stringWidth(label)
-	output, editorCursor := m.editor.layout(pane.editorRows)
+	output, editorCursor := m.editor.layout()
 	var cursor *tea.Cursor
-	if m.focusedDialog() == nil && editorCursor != nil {
+	if m.focusedDialog() == nil && editorCursor != nil && editorCursor.Position.Y >= 0 && editorCursor.Position.Y < len(output) {
 		c := *editorCursor
 		c.Position.X = prefix + min(c.Position.X, w-prefix-1)
-		c.Position.Y = min(max(0, c.Position.Y), len(output)-1)
 		cursor = &c
 	}
 	rows := make([]displayRow, 0, len(output))

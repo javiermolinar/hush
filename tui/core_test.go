@@ -99,6 +99,7 @@ func assertFrame(t testing.TB, m *Model) string {
 
 func TestFrameGeometry(t *testing.T) {
 	t.Run("compact", testCompactFrameGeometry)
+	t.Run("wrapped-prompt", testWrappedPromptFrameGeometry)
 	t.Run("folded-paste", testFoldedPasteFrameGeometry)
 	t.Run("workspace-trust", testWorkspaceTrustFrameGeometry)
 	t.Run("file-picker", testFilePickerFrameGeometry)
@@ -157,9 +158,9 @@ func TestPromptLayoutCacheTracksEdits(t *testing.T) {
 	m, _ := demo(t, Options{Fills: FillOff, ReducedMotion: true})
 	check := func() tea.View {
 		t.Helper()
-		editor, limit := &m.editor, max(1, m.height/4)
-		rows, caret := editor.layout(limit)
-		if want := editor.rows(editor.area.Width(), limit); !slices.Equal(rows, want) {
+		editor := &m.editor
+		rows, caret := editor.layout()
+		if want := textareaReferenceRows(editor); !slices.Equal(rows, want) {
 			t.Fatalf("memoized editor rows %q differ from the textarea view %q", rows, want)
 		}
 		wantCaret := editor.area.Cursor()
@@ -200,6 +201,21 @@ func TestPromptLayoutCacheTracksEdits(t *testing.T) {
 	check()
 }
 
+// Mark the textarea's filler rows so the reference view does not depend on
+// Hush's own wrap accounting, and keep real rows that happen to be blank.
+func textareaReferenceRows(p *promptEditor) []string {
+	filler := p.area.EndOfBufferCharacter
+	p.area.EndOfBufferCharacter = '~'
+	rows := strings.Split(p.area.View(), "\n")
+	p.area.EndOfBufferCharacter = filler
+	for i, row := range rows {
+		if strings.HasPrefix(row, "~") {
+			return rows[:i]
+		}
+	}
+	return rows
+}
+
 func TestPlainTypingMatchesTextarea(t *testing.T) {
 	fast, reference := newPrompt(), newPrompt()
 	for _, p := range []*promptEditor{&fast, &reference} {
@@ -213,15 +229,14 @@ func TestPlainTypingMatchesTextarea(t *testing.T) {
 		fast.update(k, true)
 		reference.area, _ = reference.area.Update(k)
 		reference.text = reference.area.Value()
-		rows, caret := fast.layout(3)
-		want := reference.rows(9, 3)
+		rows, caret := fast.layout()
+		want := textareaReferenceRows(&reference)
 		wantCaret := reference.area.Cursor()
 		if fast.text != reference.text || !slices.Equal(rows, want) || caret == nil || wantCaret == nil || caret.Position != wantCaret.Position {
 			t.Fatalf("key %q: text %q vs %q, rows %q vs %q, caret %v vs %v", k.String(), fast.text, reference.text, rows, want, caret, wantCaret)
 		}
 	}
-	// Cross two wrap boundaries and then exceed the viewport; Bubbles must
-	// take over before a printable key would move the caret out of view.
+	// Cross two wrap boundaries, then scroll while appending at the tail.
 	for _, ch := range "ABCDEFGHIJKLMNOPQRSTUVWXYZab" {
 		check(tea.KeyPressMsg{Code: ch, Text: string(ch)})
 	}
@@ -253,8 +268,8 @@ func TestPromptTailTypingReusesEarlierWraps(t *testing.T) {
 		fast.update(k, true)
 		reference.area, _ = reference.area.Update(k)
 		reference.text = reference.area.Value()
-		rows, caret := fast.layout(height)
-		want, wantCaret := reference.rows(width, height), reference.area.Cursor()
+		rows, caret := fast.layout()
+		want, wantCaret := textareaReferenceRows(&reference), reference.area.Cursor()
 		if fast.value() != reference.value() || !slices.Equal(rows, want) || caret == nil || wantCaret == nil || caret.Position != wantCaret.Position {
 			t.Fatalf("typing %q: got %q at %v, want %q at %v", text, rows, caret, want, wantCaret)
 		}
@@ -295,8 +310,8 @@ func TestPromptTailFramesMatchTextarea(t *testing.T) {
 					fast.update(k, true)
 					reference.area, _ = reference.area.Update(k)
 					reference.text = reference.area.Value()
-					got, caret := fast.layout(height)
-					want, wantCaret := reference.rows(width, height), reference.area.Cursor()
+					got, caret := fast.layout()
+					want, wantCaret := textareaReferenceRows(&reference), reference.area.Cursor()
 					if fast.value() != reference.value() || !slices.Equal(got, want) || caret == nil || wantCaret == nil || caret.Position != wantCaret.Position {
 						t.Fatalf("%dx%d, text %q: rows %q vs %q, caret %v vs %v", width, height, fast.text, got, want, caret, wantCaret)
 					}
@@ -322,8 +337,8 @@ func TestPromptWideWrapAndSelectionMatchTextarea(t *testing.T) {
 		fast.update(k, true)
 		reference.area, _ = reference.area.Update(k)
 		reference.text = reference.area.Value()
-		got, caret := fast.layout(height)
-		want, wantCaret := reference.rows(width, height), reference.area.Cursor()
+		got, caret := fast.layout()
+		want, wantCaret := textareaReferenceRows(&reference), reference.area.Cursor()
 		if fast.value() != reference.value() || !slices.Equal(got, want) || caret == nil || wantCaret == nil || caret.Position != wantCaret.Position {
 			t.Fatalf("key %q: value %q vs %q; rows %q vs %q; caret %v vs %v", k.String(), fast.value(), reference.value(), got, want, caret, wantCaret)
 		}

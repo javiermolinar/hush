@@ -689,7 +689,8 @@ func (m *Model) dialogRows(d *dialog, w, n int) menuFrame {
 		c.keys = chromeLine(m.menuKeys(w, keys...))
 		return m.menuShell(w, n, c, func(h int) menuFrame {
 			var out menuFrame
-			for _, text := range d.input.rows(max(1, w-2), h) {
+			rows, _ := d.input.textareaLayout(h)
+			for _, text := range rows {
 				out.add(text, -1)
 			}
 			return out
