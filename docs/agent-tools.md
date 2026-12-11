@@ -26,6 +26,12 @@ leaves an existing store read-only until repaired. Persistent headless and
 attached clients can use backend tools with grants on the **backend host**;
 headless has no pane route. Invocation-private `--no-session` runs are tool-free.
 
+Each tool's description states its job and names the tool it could be
+mistaken for: a `subagent` result returns to the turn, a `thread_start` result
+does not. Pane descriptions follow the live route. Prompt sections keep only
+rules that span tools, such as not using `cd` or the backend shell in place of
+`thread_start` or a pane.
+
 ### Thread and plan tools
 
 - `thread_start({prompt, worktree?, history?, model?})` needs an ordinary placed

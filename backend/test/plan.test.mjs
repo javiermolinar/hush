@@ -80,9 +80,10 @@ test("ordinary turns save, list and revise plans by ID, revision-checked", { tim
   const revise = "Add a docs step to the preferences plan", stale = "Rename the preferences plan", ordinary = "Write plan.txt";
   const elsewhere = "Read the preferences plan from here", closed = "Add a step to the closed plan";
   let planId;
-  const provider = await planProvider(t, config.agentDir, async ({ text, tools, prompt, results }) => {
-    assert.match(prompt, /don't ask for special wording/);
+  const provider = await planProvider(t, config.agentDir, async ({ text, tools, descriptions, prompt, results }) => {
+    assert.match(descriptions.plan_save, /don't ask for special wording, and never write a Markdown plan file instead/);
     assert.match(prompt, /Saving a plan does not authorize implementation/);
+    assert.doesNotMatch(prompt, /plan_save|special wording/, "tool choice belongs in the declaration, not the plan section");
     assert.deepEqual(tools.toSorted(), ["bash", "edit", "plan_read", "plan_save", "read", "subagent", "thread_read", "thread_start", "write"],
       "plan_report is offered only in a plan run");
     const last = results.at(-1)?.content;

@@ -82,10 +82,12 @@ test("standalone pane tools serve plain prompts from the trusted effective workt
     switch (turn.text) {
       case "Open a new side pane":
         assert.deepEqual(paneTools(turn).sort(), ["pane_focus", "pane_list", "pane_open"]);
-        assert.match(turn.prompt, /Plain language is sufficient/);
-        assert.match(turn.prompt, /Placements: right, below; default to right/);
-        assert.match(turn.prompt, /use launch mode terminal/);
-        assert.doesNotMatch(turn.prompt, /pane_read|\/pane/);
+        assert.match(turn.descriptions.pane_open, /Plain language is sufficient/);
+        assert.match(turn.descriptions.pane_open, /default to right/);
+        assert.match(turn.descriptions.pane_open, /Launch mode terminal opens an idle shell/);
+        assert.match(turn.descriptions.pane_open, /Use thread_start to start work with a prompt\.$/);
+        assert.match(turn.prompt, /Never substitute the backend shell/);
+        assert.doesNotMatch(turn.prompt, /pane_open|pane_read|\/pane/);
         return [call("pane_open", { placement: "right", launch: { mode: "terminal" } })];
       case "headless input":
         assert.deepEqual(paneTools(turn), []);
@@ -322,6 +324,10 @@ test("chat starts an independent durable thread, then opens just its view", { ti
       assert.ok(turn.tools.includes("thread_start"));
       assert.ok(turn.tools.includes("thread_open"));
       assert.match(turn.prompt, /first call thread_start, then pass the returned threadId/);
+      // Each agent and view tool names the neighbour it could be mistaken for.
+      assert.match(turn.descriptions.thread_start, /does not return to this turn; for a delegated subtask whose result you need, use subagent/);
+      assert.match(turn.descriptions.subagent, /separate conversation, use thread_start instead/);
+      assert.match(turn.descriptions.pane_open, /Use thread_start to start work with a prompt and thread_open to show an existing thread\.$/);
       return [call("thread_start", { prompt: first }), call("thread_start", { prompt: "duplicate must not start" })];
     }
     const receipt = JSON.parse(turn.results[0].content);
@@ -537,7 +543,7 @@ test("headless prompt reopens by ID in a plain TUI tab and an attach-only child"
     if (!turn.results.length) {
       assert.deepEqual(paneTools(turn), []);
       assert.ok(turn.tools.includes("thread_open"));
-      assert.match(turn.prompt, /a side split is unavailable/);
+      assert.match(turn.descriptions.thread_open, /On this client a side split is unavailable\.$/);
       return [call("thread_open", { threadId: target, where: "tab" })];
     }
     assert.deepEqual(JSON.parse(turn.results[0].content), { outcome: "confirmed", threadId: target, where: "tab" });

@@ -86,7 +86,8 @@ export function workspaceCodemode(assets: WasmAssets | undefined) {
   if (!tool) throw new Error("Durable did not register Codemode");
   const boundedCodemode: ToolRegistration = {
     ...tool,
-    description: "Raw async JavaScript body, no fences. Batch reads with Promise.all and return excerpts. " +
+    description: "Read several workspace files in one script and return only the excerpts you need; for one file, use read. " +
+      "Raw async JavaScript body, no fences; batch reads with Promise.all. " +
       `Only tools.inspect_file({ path }) is callable (max ${maxCalls} calls). Lower limits with a first line ` +
       `// @options: {\"max_output_tokens\": ${maxOutputTokens}, \"timeout_ms\": ${maxTimeMs}}.`,
     outputLimits: { maxBytes: 16 * 1024, maxLines: 500 },

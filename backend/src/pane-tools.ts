@@ -24,7 +24,8 @@ export function paneTools(routing: PaneRouting, policy: ToolPolicy) {
   const common = { callers: ["model"], replay: "unsafe", executionMode: "sequential", outputLimits: { maxBytes: 40 * 1024, maxLines: 200 } } as const;
   return defineExtension({ name: "hush-pane-control", tools: [
     defineTool({ ...common, name: "thread_open", parameters: schema.thread_open!,
-      description: "When asked, open an existing ownerless thread by exact ID in this Hush TUI (tab) or beside it (split). Never submit a prompt, start a run, or retry an unknown outcome.",
+      description: "When asked, open an existing ownerless thread by exact ID in this Hush TUI (tab) or beside it (split). Never submit a prompt, start a run, or retry an unknown outcome. " +
+        "If the requested placement is unavailable, give the user the thread ID instead of using another placement.",
       async execute({ threadId, where }, api, ctx) {
         if (!durableID(threadId) || where !== "tab" && where !== "split")
           return reply({ outcome: "rejected", reason: "Invalid thread ID or placement." });
@@ -49,7 +50,9 @@ export function paneTools(routing: PaneRouting, policy: ToolPolicy) {
         }));
       } }),
     defineTool({ ...common, name: "pane_open", parameters: schema.pane_open!,
-      description: "Open a pane when the latest user message asks for one. Use a supported placement beside the submitting terminal. Use only launch modes in the schema. Confirmed means the pane was created, not that its content is ready or a command succeeded. Do not retry an unknown outcome.",
+      description: "Open a pane beside the submitting terminal when the latest user message asks for one. Plain language is sufficient; do not ask for a slash command. " +
+        "One open per input; default to right if no placement is given. Run a command in a pane only when the user asks: use argv for literal arguments and shell only for requested shell syntax, " +
+        "and never put a prompt in a pane command. Confirmed means the pane was created, not that its content is ready or a command succeeded. Do not retry an unknown outcome.",
       execute: ({ placement, launch }, api, ctx) => execute("pane_open", api, ctx, cwd => ({ op: "open", placement, launch, ...cwd })) }),
     defineTool({ ...common, name: "pane_list", parameters: schema.pane_list!,
       description: "List opaque terminal handles in the submitting terminal's session or workspace. A listed handle does not grant read access.",

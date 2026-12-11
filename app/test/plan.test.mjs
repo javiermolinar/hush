@@ -32,7 +32,7 @@ async function fixture(t, answer, { repository = false } = {}) {
   let planId;
   const provider = await planProvider(t, agentDir, async turn => {
     if (turn.text === createRequest) {
-      assert.match(turn.prompt, /don't ask for special wording/);
+      assert.match(turn.descriptions.plan_save, /don't ask for special wording/);
       if (!turn.results.length) return [call("plan_save", draftArgs())];
       planId = savedPlanId(turn.results[0].content);
       return "Saved the plan.";

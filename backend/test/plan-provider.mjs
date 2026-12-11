@@ -34,6 +34,7 @@ export async function planProvider(t, agentDir, answer, { alternate = false, usa
       const results = body.messages.slice(user + 1).filter(msg => msg.role === "tool");
       const turn = { model: body.model, text: body.messages[user]?.content, results, messages: body.messages,
         tools: (body.tools ?? []).map(tool => tool.function.name),
+        descriptions: Object.fromEntries((body.tools ?? []).map(tool => [tool.function.name, tool.function.description])),
         prompt: body.messages.filter(msg => msg.role === "system" || msg.role === "developer").map(msg => msg.content).join("\n") };
       requests.push(turn);
       const response = await answer(turn);

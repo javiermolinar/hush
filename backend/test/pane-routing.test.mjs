@@ -116,8 +116,9 @@ test("pane tools follow the placed input across clients, queueing and mixed stee
   await wait.arrived.promise;
   assert.deepEqual(f.seen(draft.text).places, ["right", "below", "left", "tab"]);
   assert.ok(f.seen(draft.text).declared.includes("pane_read"));
-  assert.match(f.seen(draft.text).prompt, /Plain language is sufficient/);
-  assert.match(f.seen(draft.text).prompt, /Placements: right, below, left, tab/);
+  assert.match(f.seen(draft.text).prompt, /Never substitute the backend shell/);
+  // The live route appends its launch limits to the registered declaration.
+  assert.match(f.seen(draft.text).prompt, /Faux pane_open This client opens command panes only/);
   const second = await f.submit(b, f.input("queued from b", "followUp"));
   await f.queued(b, second);
   assert.equal((await b.send(method("submit"), { route: a.route, input: f.input("spoofed from b") })).error.code, "invalid_request");

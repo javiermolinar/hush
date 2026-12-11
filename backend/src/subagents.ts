@@ -26,15 +26,11 @@ const maxStarts = 5, maxPrompt = 8192, logBytes = 16 * 1024, resultsBytes = 48 *
 const childKey = (task: TaskId) => `subagent:${task}`;
 const settledKey = "settled";
 export const subagentHint = "Use subagent without waiting for the user to ask when delegating a focused task or getting an independent second opinion would improve the answer. " +
-  "For example, a review might benefit from separate passes on security and design, or from a second look at one risky change. Choose the scope and number of workers based on the task. " +
-  "Give it a self-contained prompt. Workers are read-only by default, with file reads and, when the repository root is trusted, read-only Git (status, diff, show, log); " +
-  "model selects another installed model by name or provider/modelId, and that provider then receives the worker prompt and all of its tool output, including file, shell and Git content; " +
-  "set read_only: false for work that needs edits or shell tools. Set pwd to start in a subdirectory of the checkout, and thinking to change the reasoning effort. " +
-  "subagent returns at once: for independent tasks, issue the calls together in one response and keep working while they run. " +
-  "When you end your turn, Hush waits for your subagents and continues this turn with their results; merge them then, or start more. " +
+  "For example, a review might benefit from separate passes on security and design, or from a second look at one risky change. " +
+  "Choose the scope and number of workers based on the task, and give each a self-contained prompt. " +
+  "For independent tasks, issue the calls together in one response and keep working while they run; when their results arrive, merge them or start more. " +
   "Writable subagents in one checkout run one at a time, and your own edit, write and bash there are refused until they finish. " +
-  "You can start at most five per user turn; handle quick checks yourself. " +
-  "In a plan run, delegate a step that has a delegate specification by passing only its step ID.";
+  "You can start at most five per user turn; handle quick checks yourself.";
 
 type Input = { prompt: string; read_only?: boolean; worktree?: string; pwd?: string; thinking?: PlanThinking; model?: string };
 type Args = Partial<Input> & { step?: string };
@@ -238,7 +234,9 @@ export class Subagents implements SubagentsHost {
     const service = this;
     const tool = defineTool({ name: subagentToolName, description: "Start one task in a fresh backend subagent and return its ID at once. " +
       "When you end your turn, Hush waits for your subagents and continues this turn with their public logs. " +
-      "read_only defaults to true. worktree is the branch of an existing trusted checkout in the same repo; pwd is a directory inside the checkout; " +
+      "For work the user will continue in a separate conversation, use thread_start instead. " +
+      "read_only defaults to true: the worker gets file reads and, when the repository root is trusted, read-only Git (status, diff, show, log); " +
+      "set read_only: false for edits or shell tools. worktree is the branch of an existing trusted checkout in the same repo; pwd is a directory inside the checkout; " +
       "thinking overrides this thread's thinking level. model selects another installed model by name or provider/modelId; that provider then receives the worker prompt and all of its tool output, including file, shell and Git content. " +
       "In a plan run, pass only step to run a selected step's delegate specification.",
       callers: ["model"], replay: "unsafe", executionMode: "parallel", outputLimits: { maxBytes: 2 * 1024, maxLines: 32 },

@@ -8,13 +8,11 @@ const failed = (text: string) => ({ ...result(text), isError: true });
 export const readPlanTool = "plan_read", savePlanTool = "plan_save", reportPlanTool = "plan_report";
 export const isPlanTool = (name: string) => name === readPlanTool || name === savePlanTool || name === reportPlanTool;
 const workspaceUnavailable = "The workspace is not authorized for plans.";
-export const planAuthorHint = `When the user asks for a plan, save it with ${savePlanTool}; don't ask for special wording. To revise a plan, read it with ` +
-  `${readPlanTool} (without planId it lists this workspace's plans) and pass its planId and revision as baseRevision. Write each step's prompt ` +
-  "as a self-contained outcome with how to check it. Give a step a delegate specification when a subagent should do it, for example " +
+export const planAuthorHint = "Write each step's prompt as a self-contained outcome with how to check it. Give a step a delegate specification when a subagent should do it, for example " +
   "{ read_only: true } for a review, and set delegate.model (a name or provider/modelId) when it should use another installed model " +
   "whose provider then receives the prompt and tool output. Done steps stay done; to redo work, add a step with a new ID. Saving a plan does not authorize " +
   "implementation: after saving, tell the user to open /plan, and don't start the work unless asked. If the save conflicts, report that " +
-  "the plan changed rather than overwriting it. Do not write a Markdown file as a substitute for saving to /plan.";
+  "the plan changed rather than overwriting it.";
 
 const stepID = { type: "string", pattern: "^[A-Za-z0-9_-]+$", maxLength: 64 } as const;
 const text = (maxLength: number) => ({ type: "string", minLength: 1, maxLength, pattern: "\\S" } as const);
@@ -75,8 +73,9 @@ export function planAuthor(directory: (cwd?: string) => string) {
     },
   });
   const save = defineTool({
-    name: savePlanTool, description: "Save a structured plan to /plan when the user asks for one. Omit planId and use baseRevision 0 " +
-      "for a new plan; pass planId and its current revision to revise one. Cannot start implementation.",
+    name: savePlanTool, description: "Save a structured plan to /plan when the user asks for a plan; don't ask for special wording, " +
+      `and never write a Markdown plan file instead. Omit planId and use baseRevision 0 for a new plan; to revise one, read it with ${readPlanTool} ` +
+      "and pass its planId and current revision. Cannot start implementation.",
     parameters: saveParameters, callers: ["model"], replay: "unsafe",
     async execute(args, api, ctx) {
       if (!api.env) return failed(workspaceUnavailable);
