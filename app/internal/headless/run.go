@@ -132,6 +132,9 @@ func Run(ctx context.Context, args []string, in, out, stderr *os.File,
 	if o.command == checkpointCommand {
 		sdkOpts.Capabilities = map[string][]uint64{"checkpoints": {sdk.CheckpointsVersion}}
 	}
+	if o.command == metricsCommand {
+		sdkOpts.Capabilities = map[string][]uint64{"metrics": {sdk.MetricsVersion}}
+	}
 	var client *sdk.Client
 	if o.ephemeral {
 		node, entry, cleanup, err := backendstart.LocalInvocation(ctx, o.bundle)
@@ -184,6 +187,8 @@ func Run(ctx context.Context, args []string, in, out, stderr *os.File,
 		return report(o.schedule.run(ctx, client, o.json, out))
 	case checkpointCommand:
 		return report(o.checkpoint.run(ctx, client, o.json, out))
+	case metricsCommand:
+		return report(o.metrics.run(ctx, client, o.json, out))
 	case listThreads, newThread, forkThread, archiveThread, unarchiveThread:
 		return report(threadCommand(ctx, client, o, out))
 	default:

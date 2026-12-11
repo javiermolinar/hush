@@ -1,9 +1,7 @@
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setImmediate as yieldTurn, setTimeout as delay } from "node:timers/promises";
-import { promisify } from "node:util";
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
 import { AgentDoc, LiveDoc, type ConversationId, type ConversationRecord, type Cursor, type EntryId, type EntryRecord, type Harness } from "@earendil-works/pi-durable";
@@ -15,13 +13,13 @@ import { threadWorkspaceSearchVersion, type ManagedThreadRow, type ThreadArchive
 import { WireError } from "../../server/src/wire.js";
 import { actionableFailure, displayTitle, markCheckoutReady, threadActivity, ThreadPresentationDoc, threadLabel, topicTitle } from "./thread-presentation.js";
 import type { GenerateThreadTitle } from "./thread-title-model.js";
+import { workspaceId, workspaceIdentity, workspaceName } from "./workspace-identity.js";
 import { existingDirectory, type ManagedCheckout, type ThreadWorktrees } from "./worktrees.js";
 
 const historyBatch = 16;
 const inventoryBatch = 32;
 const topicExcerpt = 768;
 const providerExcerpt = 72;
-const git = promisify(execFile);
 
 // Only committed, visible chat text counts; tool results, thinking and
 // administrative records must not move a conversation up the list.
@@ -52,12 +50,6 @@ function chatText(message: Message, max = providerExcerpt) {
 
 function searchText(text: string) {
   return text.toWellFormed().normalize("NFC").toLowerCase().replace(/[\p{Cc}\s]+/gu, " ").trim();
-}
-
-function workspaceName(key: string) {
-  const path = key.slice(4);
-  const name = key.startsWith("git:") ? basename(path) === ".git" ? basename(dirname(path)) : basename(path, ".git") : basename(path);
-  return threadLabel(name || path, 96) || "Workspace";
 }
 
 function firstPrompt(entry: EntryRecord) {
@@ -342,11 +334,11 @@ export class ThreadDirectory implements ThreadDirectoryHost {
     if (update.changes) this.#advance();
     if (remote && exchange?.user && exchange.answer) {
       this.#titlesGenerating++;
-      void this.#track(this.#generate(id, exchange)).catch(() => {}).finally(() => { this.#titlesGenerating--; });
+      void this.#track(this.#generate(id, exchange, cwd || this.cwd)).catch(() => {}).finally(() => { this.#titlesGenerating--; });
     }
   }
 
-  async #generate(id: ConversationId, { user, answer }: { user: string; answer: string }) {
+  async #generate(id: ConversationId, { user, answer }: { user: string; answer: string }, cwd: string) {
     const claimed = await this.h.commit(async tx => {
       const doc = await tx.doc(ThreadPresentationDoc, id);
       if (doc.title || doc.archived || doc.titleAttempted) return false;
@@ -354,7 +346,12 @@ export class ThreadDirectory implements ThreadDirectoryHost {
       return true;
     }, this.#ctx);
     if (!claimed) return;
-    const title = await this.generateTitle!(threadLabel(user, providerExcerpt), threadLabel(answer, providerExcerpt), this.#life.signal);
+    const title = await this.generateTitle!(
+      threadLabel(user, providerExcerpt),
+      threadLabel(answer, providerExcerpt),
+      this.#life.signal,
+      { conversationId: id, cwd },
+    );
     if (!title) return;
     await this.h.commit(async tx => {
       const doc = await tx.doc(ThreadPresentationDoc, id);
@@ -509,7 +506,7 @@ export class ThreadDirectory implements ThreadDirectoryHost {
       ...(workspace !== undefined && { workspaceMatches: selected.map<WorkspaceMatch>(row =>
         !row.workspace ? "unknown" : row.workspace === workspace ? "inside" : "outside") }),
       ...(workspaceVersion === threadWorkspaceSearchVersion && { workspaces: selected.map(({ workspace: key }) => key ?
-        { id: createHash("sha256").update(key).digest("hex"), name: workspaceName(key) } : null) }),
+        { id: workspaceId(key), name: workspaceName(key) } : null) }),
       nextCursor: !indexing && tail && rows.length > query.limit ? this.#cursors.encode(scope, { last: tail.last, id: tail.id }) : null,
     };
   }
@@ -519,31 +516,6 @@ export class ThreadDirectory implements ThreadDirectoryHost {
     this.#life.abort();
     await Promise.allSettled([this.#task, this.#graph, ...this.#mutating]);
     this.#db.close();
-  }
-}
-
-// Resolve launch and indexed directories identically on the backend host.
-// Git's common directory groups subdirectories and linked worktrees. A plain
-// folder has exact canonical-directory scope. No checkout is read or changed.
-async function workspaceIdentity(path: string, signal: AbortSignal): Promise<string> {
-  signal.throwIfAborted();
-  const cwd = await existingDirectory(path);
-  try {
-    const { stdout } = await git("git", ["--no-optional-locks", "rev-parse", "--path-format=absolute", "--git-common-dir"], {
-      cwd, signal, timeout: 2_000, maxBuffer: 32 * 1024,
-      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? "", LC_ALL: "C",
-        GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1" },
-    });
-    const common = stdout.replace(/\r?\n$/, "");
-    if (!isAbsolute(common) || /[\0\r\n]/.test(common)) throw new WireError("invalid_request");
-    const canonical = await existingDirectory(common);
-    signal.throwIfAborted();
-    return "git:" + canonical;
-  } catch (error) {
-    signal.throwIfAborted();
-    const failure = error as NodeJS.ErrnoException & { stderr?: string };
-    if (failure.code === "ENOENT" || failure.stderr?.includes("not a git repository")) return "dir:" + cwd;
-    throw new WireError("internal");
   }
 }
 

@@ -409,7 +409,7 @@ export type PlanWorktrees = {
   checkout: ThreadWorktrees;
   defaults: NonNullable<NativeHost["defaults"]>;
   validateSelection: NonNullable<NativeHost["validateSelection"]>;
-  name(ref: NonNullable<AgentState["model"]>, title: string, steps: readonly string[], signal: AbortSignal): Promise<string | undefined>;
+  name(ref: NonNullable<AgentState["model"]>, title: string, steps: readonly string[], signal: AbortSignal, cwd?: string): Promise<string | undefined>;
 };
 
 export class Plans implements PlanHost {
@@ -678,7 +678,7 @@ export class Plans implements PlanHost {
         await options.checkout.create(source.cwd, signal, {
           grant: grant.grant,
           name: async signal => {
-            try { if (model) label = await options.name(model, source.title, source.steps, signal); }
+            try { if (model) label = await options.name(model, source.title, source.steps, signal, source.cwd); }
             catch { signal.throwIfAborted(); } // An unavailable provider or unusable name must not block the run.
             return { preferred: label, fallback: source.title };
           },

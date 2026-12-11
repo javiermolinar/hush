@@ -385,6 +385,13 @@ func (s *session) receive(f map[string]any) error {
 		if err := optionalEnvelope(f, version, SettingsVersion); err != nil {
 			return err
 		}
+	} else if ok && strings.HasPrefix(method, metricsPrefix) {
+		s.mu.Lock()
+		version := s.hello.Capabilities[metricsCapability]
+		s.mu.Unlock()
+		if err := optionalEnvelope(f, version, MetricsVersion); err != nil {
+			return err
+		}
 	} else if ok && method == runtimeStopMethod {
 		s.mu.Lock()
 		version := s.hello.Capabilities[runtimeCapability]

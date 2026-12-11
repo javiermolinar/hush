@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/javiermolinar/hush/app/internal/authproviders"
@@ -45,6 +46,10 @@ const usage = `Usage:
   hush rewind preview --thread ID (--checkpoint ID | --at-entry ID) --restore files|transcript [--json]
   hush rewind confirm OPERATION --thread ID --restore files|transcript [--json]
   hush rewind status OPERATION --thread ID [--json]
+  hush metrics summary [--since WINDOW] [--workspace PATH|ID] [--call-kind KIND] [--turns all|first|followup|switched] [--json]
+  hush metrics breakdown [--by model|workspace|tier|call-kind|source] [--since WINDOW] [--workspace PATH|ID] [--call-kind KIND] [--turns all|first|followup|switched] [--json]
+  hush metrics series [--bucket hour|day] [--by none|model|workspace] [--since WINDOW] [--workspace PATH|ID] [--call-kind KIND] [--turns all|first|followup|switched] [--json]
+  hush metrics outliers [--limit N] [--since WINDOW] [--workspace PATH|ID] [--call-kind KIND] [--turns all|first|followup|switched] [--json]
   hush --mode protocol [--socket PATH]
 
 With terminal stdin and stdout, plain hush opens the TUI. Use --print (or -p)
@@ -76,6 +81,7 @@ const (
 	localStore
 	scheduleCommand
 	checkpointCommand
+	metricsCommand
 	localService
 )
 
@@ -106,6 +112,7 @@ type options struct {
 	serviceAction           string
 	schedule                scheduleOptions
 	checkpoint              checkpointOptions
+	metrics                 metricsOptions
 	directory               sdk.ThreadDirectoryOptions
 	create                  sdk.ThreadCreation
 	atEntry                 sdk.ID
@@ -157,6 +164,7 @@ func parse(args []string) (options, error) {
 	f.BoolVar(&o.ephemeral, "no-session", false, "")
 	o.schedule.flags(f)
 	o.checkpoint.flags(f)
+	o.metrics.flags(f)
 	if err := f.Parse(args); err != nil {
 		return o, err
 	}
@@ -290,6 +298,20 @@ func parse(args []string) (options, error) {
 	}
 	if o.schedule.haveFlags(f) {
 		return o, errors.New("--target, --at, --after, --text and --allow-late are for schedule")
+	}
+	if len(rest) != 0 && rest[0] == "metrics" && f.ArgsLenAtDash() != 0 {
+		o.command = metricsCommand
+		if o.ephemeral {
+			return o, errors.New("--no-session disables disk metrics; use a persistent backend")
+		}
+		if o.bundle != "" && o.socket != "" {
+			return o, errors.New("--backend selects a local bundle; it cannot be combined with --socket")
+		}
+		err := o.metrics.parse(f, rest[1:], o.directory.Limit, time.Now())
+		return o, err
+	}
+	if o.metrics.haveFlags(f) {
+		return o, errors.New("--since, --workspace, --by, --call-kind, --turns and --bucket are for metrics")
 	}
 	switch mode {
 	case "":

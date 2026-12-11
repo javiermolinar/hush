@@ -14,6 +14,14 @@ import { storeIdentityVersion, validStoreIdentity, type StoreIdentity } from "./
 import { parsePlanActivity, parsePlanClosure, parsePlanGet, parsePlanHistory, parsePlanList, parsePlanRun, parsePlanWorktree, planVersion,
   type PlanHost } from "./plan.js";
 import { parseSubagentOverview, parseSubagentQuery, subagentOverviewVersion, subagentsVersion, type SubagentsHost } from "./subagents.js";
+import { metricsVersion, parseMetricsBreakdown, parseMetricsOutliers, parseMetricsSeries, parseMetricsSummary, type MetricsHost } from "./metrics.js";
+export type {
+  MetricsBreakdownBy, MetricsBreakdownQuery, MetricsBreakdownResult, MetricsBreakdownRow,
+  MetricsCallKindFilter, MetricsFilterQuery, MetricsHost, MetricsOutlierRow, MetricsOutliersQuery,
+  MetricsOutliersResult, MetricsRunSource, MetricsSeriesBucket, MetricsSeriesGroupBy, MetricsSeriesPoint,
+  MetricsSeriesQuery, MetricsSeriesResult, MetricsSummaryQuery, MetricsSummaryResult, MetricsTokens,
+  MetricsTurnScope,
+} from "./metrics.js";
 import { runtimeVersion, type RuntimeHost } from "./runtime.js";
 import { checkSettings, parseSettingsChange, settingsVersion, type SettingsHost } from "./settings.js";
 import { parseSchedule, schedulesVersion, type SchedulesHost } from "./scheduling.js";
@@ -57,6 +65,7 @@ export type HostCapabilities = Readonly<{
   loadedContext?: LoadedContextHost;
   workspaceFiles?: WorkspaceFilesHost;
   workspaceSkills?: WorkspaceSkillsHost;
+  metrics?: MetricsHost;
 }>;
 
 export interface ServerOptions {
@@ -194,6 +203,7 @@ class Peer {
   #workspaceFiles?: { host: WorkspaceFilesHost; version: number };
   #workspaceScopeWatch = false;
   #workspaceSkills?: { host: WorkspaceSkillsHost; version: WorkspaceSkillsVersion };
+  #metrics?: MetricsHost;
   readonly #pendingMetadata = new Set<string>();
   #modelCatalog?: { host: ModelCatalogHost; version: ModelCatalogVersion };
   #storeIdentity?: StoreIdentity;
@@ -591,6 +601,17 @@ class Peer {
           } else throw new WireError("unknown_method");
           return;
         }
+        if (parts[1] === "metrics" && this.#metrics) {
+          const host = this.#metrics, signal = this.#abort.signal, p = req.params, method = parts[2];
+          const call = method === "summary" ? (q => () => host.summary(q, signal))(parseMetricsSummary(p))
+            : method === "breakdown" ? (q => () => host.breakdown(q, signal))(parseMetricsBreakdown(p))
+            : method === "series" ? (q => () => host.series(q, signal))(parseMetricsSeries(p))
+            : method === "outliers" ? (q => () => host.outliers(q, signal))(parseMetricsOutliers(p))
+            : undefined;
+          if (!call) throw new WireError("unknown_method");
+          this.#metadata(req, `metrics.${method}`, call);
+          return;
+        }
         throw new WireError("unsupported_capability", parts[1]);
       }
       if (!validRequest(req)) throw new WireError("invalid_request");
@@ -727,6 +748,10 @@ class Peer {
         if (typeof this.capabilities?.images?.fit === "function" && req.params.capabilities?.images?.includes(imagesVersion)) {
           capabilities.images = imagesVersion;
           this.#images = this.capabilities.images;
+        }
+        if (this.capabilities?.metrics && req.params.capabilities?.metrics?.includes(metricsVersion)) {
+          capabilities.metrics = metricsVersion;
+          this.#metrics = this.capabilities.metrics;
         }
         this.#version = 1;
         this.#reply(req, { version: 1, epoch: this.epoch, capabilities });

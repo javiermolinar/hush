@@ -1,7 +1,9 @@
-// Hush menu bar app: shows the user service's state and threads that need
-// attention, and opens threads in a terminal. It reads state through the
-// bundled CLI (`hush service status --json`, `hush thread list --json`) when
-// the menu opens and sends nothing while closed.
+// Hush menu bar app: shows the user service's state, 7-day metrics summary,
+// and threads that need attention, opens threads in a terminal, and opens an
+// on-demand SwiftUI metrics window. It reads state through the bundled CLI
+// (`hush service status --json`, `hush thread list --json`,
+// `hush metrics ... --json`) when the menu or metrics window opens and sends
+// nothing while closed.
 import AppKit
 import ServiceManagement
 
@@ -40,6 +42,9 @@ final class HushMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
     private var status: ServiceStatus?
     private var active: [ThreadRow] = []
+    private var metricsSummary7d: MetricsSummary?
+    private var topWorkspaces7d: [MetricsBreakdownRow] = []
+    private var metricsWindow: MetricsWindowController?
     private var loading = false
 
     private var cli: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/hush") }
@@ -78,17 +83,50 @@ final class HushMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refresh() {
         guard !loading else { return }
         loading = true
+        let cliURL = self.cli
+        let hasSocketEnv = ProcessInfo.processInfo.environment["HUSH_SOCKET"]?.isEmpty == false
         DispatchQueue.global(qos: .userInitiated).async {
             let status = self.run(["service", "status", "--json"]).flatMap { try? JSONDecoder().decode(ServiceStatus.self, from: $0) }
+            let canQueryBackend = status?.state == "running" || hasSocketEnv
+            let group = DispatchGroup()
+            let lock = NSLock()
             var active: [ThreadRow] = []
-            if status?.state == "running", (status?.sessions?.running ?? 0) > 0,
-               let data = self.run(["thread", "list", "--limit", "50", "--json"]),
-               let page = try? JSONDecoder().decode(ThreadPage.self, from: data) {
-                active = page.threads.filter { $0.status == "running" }
+            var summary7d: MetricsSummary?
+            var workspaces7d: [MetricsBreakdownRow] = []
+
+            if status?.state == "running", (status?.sessions?.running ?? 0) > 0 {
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if let data = self.run(["thread", "list", "--limit", "50", "--json"]),
+                       let page = try? JSONDecoder().decode(ThreadPage.self, from: data) {
+                        let rows = page.threads.filter { $0.status == "running" }
+                        lock.lock(); active = rows; lock.unlock()
+                    }
+                    group.leave()
+                }
             }
+            if canQueryBackend {
+                let runner = MetricsCLIRunner(cliURL: cliURL)
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let res = runner.runJSON(["metrics", "summary", "--since", "7d", "--json"], as: MetricsSummary.self)
+                    lock.lock(); summary7d = res; lock.unlock()
+                    group.leave()
+                }
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let res = runner.runJSON(["metrics", "breakdown", "--by", "workspace", "--since", "7d", "--json"], as: MetricsBreakdown.self)
+                    lock.lock(); workspaces7d = res?.rows ?? []; lock.unlock()
+                    group.leave()
+                }
+            }
+            group.wait()
+
             DispatchQueue.main.async {
                 self.status = status
                 self.active = active
+                self.metricsSummary7d = summary7d
+                self.topWorkspaces7d = workspaces7d
                 self.loading = false
                 self.rebuild()
             }
@@ -116,6 +154,16 @@ final class HushMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let row = NSMenuItem(title: title, action: selector, keyEquivalent: key)
         row.target = self
         row.representedObject = represented
+        return row
+    }
+
+    private func detailRow(_ text: String) -> NSMenuItem {
+        let row = NSMenuItem()
+        row.attributedTitle = NSAttributedString(
+            string: text,
+            attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular), .foregroundColor: NSColor.secondaryLabelColor]
+        )
+        row.isEnabled = false
         return row
     }
 
@@ -150,8 +198,23 @@ final class HushMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(section("Running"))
             for t in active.prefix(8) { menu.addItem(action(t.title.isEmpty ? "Thread \(t.id)" : t.title, #selector(openThread(_:)), represented: t.id)) }
         }
+        if let m = metricsSummary7d {
+            menu.addItem(.separator())
+            menu.addItem(section("Last 7 days"))
+            let costCue = MetricsFormat.shortCostCue(costUsd: m.costUsd, billed: m.billedCostUsd, estimated: m.estimatedCostUsd)
+            menu.addItem(detailRow("\(costCue) · \(MetricsFormat.tokens(m.tokens.total)) tok · \(m.runs) runs"))
+            let failRate: Double? = m.executionSuccessRate.map { max(0, 1.0 - $0) }
+            menu.addItem(detailRow("Cache \(MetricsFormat.pct(m.cacheHitRate)) · Switch \(MetricsFormat.pct(m.switchedRate)) · Err \(MetricsFormat.pct(failRate))"))
+            if !topWorkspaces7d.isEmpty {
+                for ws in topWorkspaces7d.prefix(3) {
+                    let line = "\(ws.displayName)  \(MetricsFormat.usd(ws.costUsd)) · \(MetricsFormat.pct(ws.cacheHitRate)) cache"
+                    menu.addItem(action(line, #selector(openMetricsWorkspace(_:)), represented: ws.workspaceId))
+                }
+            }
+        }
         menu.addItem(.separator())
         menu.addItem(action("Open Hush", #selector(openHush), key: "o"))
+        menu.addItem(action("Metrics…", #selector(openMetrics), key: "m"))
         switch s?.state {
         case "running", "unavailable": menu.addItem(action("Restart Backend", #selector(restart)))
         case "paused": menu.addItem(action("Resume Backend", #selector(resume)))
@@ -274,6 +337,20 @@ final class HushMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func openHush() { openTerminal([]) }
+    @objc private func openMetrics() { openMetricsWindow(workspaceId: nil) }
+    @objc private func openMetricsWorkspace(_ sender: NSMenuItem) {
+        openMetricsWindow(workspaceId: sender.representedObject as? String)
+    }
+    private func openMetricsWindow(workspaceId: String?) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let controller = self.metricsWindow ?? MetricsWindowController(cliURL: self.cli) { [weak self] threadId in
+                self?.openTerminal(["--thread", threadId])
+            }
+            self.metricsWindow = controller
+            controller.show(workspaceId: workspaceId)
+        }
+    }
     @objc private func openThread(_ sender: NSMenuItem) {
         if let id = sender.representedObject as? String { openTerminal(["--thread", id]) }
     }
@@ -297,8 +374,13 @@ final class HushMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
-let app = NSApplication.shared
-let delegate = HushMenu()
-app.delegate = delegate
-app.setActivationPolicy(.accessory)
-app.run()
+@main
+enum HushMenuMain {
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = HushMenu()
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        app.run()
+    }
+}

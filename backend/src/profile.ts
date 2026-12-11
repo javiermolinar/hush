@@ -46,6 +46,7 @@ export async function prepareAuthFile(path: string, create: boolean) {
 }
 
 export const historyName = "history.sqlite";
+export const metricsName = "metrics.sqlite";
 export const bindingName = "history.identity"; // hard link, never opened by SQLite
 export const markerName = "store-profile";
 export const storeFormat = 2;
@@ -70,7 +71,9 @@ export async function checkStoreProfile(dir: string, expected: 1 | 2 | "either" 
   const marker = join(dir, markerName), history = join(dir, historyName);
   const manifest = await stat(marker);
   if (!manifest) {
-    if ((await readdir(dir)).some(name => !["owner.sqlite", "owner.sqlite-journal", "hush.sock", "hush.log"].includes(name))) throw incompatible();
+    const freshAllowed = new Set(["owner.sqlite", "owner.sqlite-journal", "hush.sock", "hush.log",
+      metricsName, ...sidecars.map(s => metricsName + s)]);
+    if ((await readdir(dir)).some(name => !freshAllowed.has(name))) throw incompatible();
     return;
   }
   try {

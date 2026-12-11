@@ -59,6 +59,9 @@ import { StoreValidationError, verifyLegacyStore } from "./store-snapshot.js";
 import { checkSocket } from "./store-socket.js";
 import { LocalEnvironment, StandaloneResources, type Warn } from "./resources.js";
 import { threadRead } from "./thread-read.js";
+import { openMetricsStore, type MetricsStore } from "./metrics-store.js";
+import { MetricsCollector } from "./metrics-telemetry.js";
+import { MetricsQueryService } from "./metrics-query.js";
 
 const codingOrder = ["read", "bash", "edit", "write"];
 const workspaceWriters = new Set(["write", "edit", "bash", "pane_open"]);
@@ -93,6 +96,7 @@ export interface RunningBackend {
   root: Conversation;
   server: ReturnType<typeof createCoreServer>;
   runtime: Models;
+  metrics?: MetricsCollector;
   readOnlyReason?: string;
   closed: Promise<void>;
   close(): Promise<void>;
@@ -123,6 +127,8 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
   let gitDiff: GitDiffService | undefined;
   let stopSubagentWatch: (() => void) | undefined;
   let stopGrantWatch: (() => void) | undefined;
+  let metricsStore: MetricsStore | undefined;
+  let metrics: MetricsCollector | undefined;
   let codemode: Awaited<ReturnType<typeof workspaceCodemode>> | undefined;
   let h: Harness | undefined, server: ReturnType<typeof createCoreServer> | undefined;
   let hushModels: Awaited<ReturnType<typeof loadModels>> | undefined;
@@ -146,6 +152,7 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
       () => threadDirectory?.close(),
       () => stopSubagentWatch?.(),
       () => h?.close(context),
+      () => metrics?.close(),
       () => codemode?.sandbox.close(),
       () => wasm?.close(),
       () => hushModels?.writes.settle(),
@@ -328,10 +335,24 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
       },
     };
     const worktrees = config.dataDir && trust ? new ThreadWorktrees(config.dataDir, trust) : undefined;
+    if (modernStore) {
+      try {
+        metricsStore = await openMetricsStore({
+          dataDir: config.dataDir,
+          ephemeral: config.ephemeral,
+          storeId: storeIdentity.storeId,
+        });
+        if (metricsStore) {
+          metrics = new MetricsCollector({ store: metricsStore, defaultCwd: config.cwd, onError: label => log(label) });
+        }
+      } catch {
+        log("metrics_open_failed");
+      }
+    }
     const plans = modernStore && !modelIssue && trust && authorizeWork && worktrees
       ? new Plans(() => h!, () => store, cwd => resources.directory(cwd), { authorize: authorizeWork, requireModel, agent: selection, trust },
         { checkout: worktrees, defaults, validateSelection,
-          name: (ref, title, steps, signal) => generatePlanWorktreeName(runtime, ref, title, steps, signal) }) : undefined;
+          name: (ref, title, steps, signal, cwd) => generatePlanWorktreeName(runtime, ref, title, steps, signal, metrics?.titleTelemetry({ cwd: cwd ?? config.cwd })) }) : undefined;
     if (plans) registry.install(plans.extension);
     const store = config.dataDir ? await openNodeSqliteStorage(join(config.dataDir, "history.sqlite")) : new MemoryStorage();
     const settings = { ...hushSettings, extensions: base,
@@ -339,6 +360,7 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
     };
     const harness = h = await Harness.open(store, {
       models: runtime, registry, settings, readOnly: !!modelIssue,
+      telemetry: metrics?.telemetry,
       env: async ({ cwd, conversationId, read }, ctx) => {
         const assigned = await policy?.assignedEnvironment(conversationId, cwd, read, ctx);
         if (assigned !== undefined) return assigned ? new LocalEnvironment(assigned.root, assigned.cwd) : undefined;
@@ -352,6 +374,7 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
       },
       onReport: () => warn("harness_report"),
     }, context);
+    metrics?.attach(harness, store);
     const root = modelIssue ? await h.conversation(ROOT_CONVERSATION_ID, context)
       : await h.root(context, { agent: await defaults(config.cwd, context) });
     if (!root) throw modelIssue; // A store without a root has no history to serve.
@@ -384,7 +407,8 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
         host.prepare!, host.requireModel, planAdmission, host.submitContinue);
     }
     if (worktrees) {
-      const title = !modelIssue && config.threadTitleModel ? threadTitleGenerator(runtime, config.threadTitleModel) : undefined;
+      const title = !modelIssue && config.threadTitleModel
+        ? threadTitleGenerator(runtime, config.threadTitleModel, meta => metrics?.titleTelemetry({ conversationId: meta?.conversationId, cwd: meta?.cwd ?? config.cwd })) : undefined;
       threadDirectory = new ThreadDirectory(harness, config.cwd, defaults, worktrees, title, readOnlyReason);
       images = new ImageFitter(runtime, wasm);
     }
@@ -398,9 +422,12 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
     const loadedContext = trust && config.dataDir ? new LoadedContext(harness, resources, trust) : undefined;
     const settingsHost = config.dataDir && useStoredDefaults
       ? new StandaloneSettingsHost(config.agentDir, runtime, localSettings, settings => { localSettings = settings; }) : undefined;
+    const metricsQuery = metricsStore && metrics
+      ? new MetricsQueryService({ store: metricsStore, defaultCwd: config.cwd, harness: () => h, flush: () => metrics!.flush() })
+      : undefined;
     server = createCoreServer(harness, { host, onConnections: check, readOnlyReason, capabilities: { intro, threadDirectory, images,
       schedules: modelIssue ? undefined : schedules, checkpoints: modelIssue ? undefined : checkpoints,
-      plan: plans, subagents,
+      plan: plans, subagents, metrics: metricsQuery,
       gitDiff, workspaceFiles, workspaceSkills, loadedContext, hushProfile: 1, nativeStop: modelIssue ? undefined : 1,
       workspaceWorkTrust: trust ? 1 : undefined, settings: settingsHost, clientEnvironment: 1, paneControl: paneRouting?.routes, modelCatalog, storeIdentity,
       runtime: { stop: () => { void close().catch(() => {}); } } } });
@@ -418,7 +445,7 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
     void harness.closed.then(() => { if (!closing) void close().catch(() => {}); });
     check();
     if (!config.supervisor) timer = setInterval(check, Math.min(250, Math.max(15, Math.ceil(config.idleMs / 4))));
-    return { harness, root, server, runtime, readOnlyReason, closed: stopped.promise, close };
+    return { harness, root, server, runtime, metrics, readOnlyReason, closed: stopped.promise, close };
   } catch (err) {
     await close().catch(() => {});
     throw err;

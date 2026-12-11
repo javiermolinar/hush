@@ -26,7 +26,10 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$here/Info.plist" "$app/Contents/Info.plist"
 cp "$here/icon/Hush.icns" "$here/icon/MenuTemplate.png" "$here/icon/MenuTemplate@2x.png" "$app/Contents/Resources/"
-swiftc -O -target "$(uname -m)-apple-macos13.0" -o "$app/Contents/MacOS/HushMenu" "$here/HushMenu.swift"
+swiftc -O -parse-as-library -target "$(uname -m)-apple-macos13.0" \
+  -framework AppKit -framework SwiftUI -framework Charts -framework ServiceManagement \
+  -o "$app/Contents/MacOS/HushMenu" \
+  "$here/HushMenu.swift" "$here/MetricsModels.swift" "$here/MetricsWindow.swift"
 cp "$hush" "$app/Contents/MacOS/hush"
 chmod 755 "$app/Contents/MacOS/HushMenu" "$app/Contents/MacOS/hush"
 codesign --force --deep --sign - "$app"

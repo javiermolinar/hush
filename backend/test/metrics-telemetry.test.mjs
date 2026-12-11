@@ -1,0 +1,660 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import { createModels, createProvider } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
+import { createRegistry, defineDocFamily, defineExtension, defineTool, Harness, MemoryStorage } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import {
+  computeCacheHitRate,
+  computeOutputTokPerSec,
+  deriveEscalation,
+  openMetricsStore,
+} from "../../dist/backend/src/metrics-store.js";
+import { isRateLimitMessage, MetricsCollector } from "../../dist/backend/src/metrics-telemetry.js";
+import { initializeStore, metricsName } from "../../dist/backend/src/profile.js";
+import { threadTitleGenerator } from "../../dist/backend/src/thread-title-model.js";
+import { workspaceIdentity } from "../../dist/backend/src/workspace-identity.js";
+import { startBackend } from "../../dist/hush-backend.mjs";
+
+const exec = promisify(execFile);
+
+// Scripted provider that emits realistic streaming events with controllable TTFT,
+// duration, itemized usage/cost (including cacheWrite1h, reasoning, billed), and errors.
+function scriptedProvider(providerName, modelSpecs, responder) {
+  const api = `scripted-${providerName}`;
+  let callIndex = 0;
+  const models = modelSpecs.map(spec => ({
+    id: spec.id,
+    name: spec.id,
+    api,
+    provider: providerName,
+    baseUrl: "http://127.0.0.1",
+    reasoning: true,
+    input: ["text", "image"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 128_000,
+    maxTokens: 16_384,
+  }));
+  const stream = (model, promptCtx, options) => {
+    const out = createAssistantMessageEventStream();
+    const index = callIndex++;
+    void (async () => {
+      try {
+        const plan = await responder({ index, model, promptCtx, options });
+        if (plan.ttftDelayMs) await delay(plan.ttftDelayMs, undefined, { signal: options?.signal });
+        const message = {
+          role: "assistant",
+          content: plan.content ?? [{ type: "text", text: plan.text ?? "ok" }],
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          usage: plan.usage ?? (plan.stopReason === "error" ? {
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 0,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          } : {
+            input: 200,
+            output: 100,
+            cacheRead: 800,
+            cacheWrite: 0,
+            cacheWrite1h: 0,
+            reasoning: 0,
+            totalTokens: 1100,
+            cost: { input: 0.002, output: 0.004, cacheRead: 0.0008, cacheWrite: 0, total: 0.0068, billed: false },
+          }),
+          stopReason: plan.stopReason ?? "stop",
+          ...(plan.errorMessage ? { errorMessage: plan.errorMessage } : {}),
+          timestamp: plan.timestamp ?? Date.now(),
+        };
+        if (message.stopReason === "error") {
+          out.push({ type: "error", reason: "error", error: message });
+          out.end(message);
+          return;
+        }
+        out.push({ type: "start", partial: { ...message, content: [] } });
+        if (plan.text !== undefined) {
+          out.push({ type: "text_start", contentIndex: 0, partial: message });
+          out.push({ type: "text_delta", contentIndex: 0, delta: plan.text, partial: message });
+          if (plan.decodeDelayMs) await delay(plan.decodeDelayMs, undefined, { signal: options?.signal });
+          out.push({ type: "text_end", contentIndex: 0, content: plan.text, partial: message });
+        } else if (plan.decodeDelayMs) {
+          await delay(plan.decodeDelayMs, undefined, { signal: options?.signal });
+        }
+        out.push({ type: "done", reason: message.stopReason, message });
+        out.end(message);
+      } catch (err) {
+        const aborted = options?.signal?.aborted === true;
+        const msg = {
+          role: "assistant",
+          content: [],
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          usage: {
+            input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          stopReason: aborted ? "aborted" : "error",
+          errorMessage: aborted ? "Aborted" : String(err),
+          timestamp: Date.now(),
+        };
+        out.push({ type: "error", reason: aborted ? "aborted" : "error", error: msg });
+        out.end(msg);
+      }
+    })();
+    return out;
+  };
+  return createProvider({
+    id: providerName,
+    auth: { apiKey: { name: "Scripted", resolve: async () => ({ auth: {} }) } },
+    models,
+    api: { stream, streamSimple: stream },
+  });
+}
+
+test("live telemetry captures TTFT, duration, itemized cache costs, compaction/title separation, 429 retries, and tool errors", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "hush-telemetry-live-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const wsDir = join(dir, "workspace");
+  await mkdir(wsDir, { recursive: true });
+
+  const store = await openMetricsStore({ path: ":memory:", storeId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+  assert.ok(store);
+  const errors = [];
+  const collector = new MetricsCollector({ store, defaultCwd: wsDir, onError: label => errors.push(label) });
+  t.after(() => collector.close());
+
+  const models = createModels();
+  let streamCalls = 0;
+  const provider = scriptedProvider("scripted", [{ id: "m-fast" }, { id: "m-pro" }], ({ promptCtx }) => {
+    const allText = [
+      promptCtx.systemPrompt ?? "",
+      ...(promptCtx.messages ?? []).map(m => typeof m.content === "string" ? m.content : JSON.stringify(m.content)),
+    ].join("\n");
+    if (allText.includes("plain-text title")) {
+      return {
+        ttftDelayMs: 5,
+        decodeDelayMs: 5,
+        text: "Metrics Title",
+        usage: {
+          input: 50, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 60,
+          cost: { input: 0.0001, output: 0.0001, cacheRead: 0, cacheWrite: 0, total: 0.0002 },
+        },
+      };
+    }
+    // Compaction request (Durable's compaction prompt includes "<conversation>")
+    if (allText.includes("<conversation>")) {
+      return {
+        ttftDelayMs: 8,
+        decodeDelayMs: 8,
+        text: "## Goal\nSummary of conversation.",
+        usage: {
+          input: 400, output: 80, cacheRead: 0, cacheWrite: 0, totalTokens: 480,
+          cost: { input: 0.001, output: 0.002, cacheRead: 0, cacheWrite: 0, total: 0.003 },
+        },
+      };
+    }
+    const call = streamCalls++;
+    // Turn 1, attempt 1: 429 rate-limit error (triggers retry)
+    if (call === 0) {
+      return {
+        ttftDelayMs: 5,
+        stopReason: "error",
+        errorMessage: "429 Too Many Requests: rate limit exceeded",
+      };
+    }
+    // Turn 1, attempt 2: issues 2 tool calls (one ok, one error)
+    if (call === 1) {
+      return {
+        ttftDelayMs: 12,
+        decodeDelayMs: 18,
+        stopReason: "toolUse",
+        content: [
+          { type: "toolCall", id: "tc-1", name: "probe", arguments: { fail: false } },
+          { type: "toolCall", id: "tc-2", name: "probe", arguments: { fail: true } },
+        ],
+        usage: {
+          input: 200,
+          output: 60,
+          cacheRead: 700,
+          cacheWrite: 100,
+          cacheWrite1h: 40,
+          reasoning: 25,
+          totalTokens: 1060,
+          cost: { input: 0.002, output: 0.003, cacheRead: 0.0007, cacheWrite: 0.0015, total: 0.0072, billed: true },
+        },
+      };
+    }
+    // Turn 1, round 2: final answer after tool results
+    return {
+      ttftDelayMs: 10,
+      decodeDelayMs: 25,
+      text: "Completed with one tool error.",
+      usage: {
+        input: 100,
+        output: 120,
+        cacheRead: 900,
+        cacheWrite: 0,
+        cacheWrite1h: 0,
+        reasoning: 35,
+        totalTokens: 1120,
+        cost: { input: 0.001, output: 0.006, cacheRead: 0.0009, cacheWrite: 0, total: 0.0079, billed: true },
+      },
+    };
+  });
+  models.setProvider(provider);
+
+  const probeTool = defineExtension({
+    name: "probe-ext",
+    tools: [defineTool({
+      name: "probe",
+      description: "Test tool",
+      parameters: { type: "object", properties: { fail: { type: "boolean" } }, required: ["fail"], additionalProperties: false },
+      async execute(args) {
+        if (args.fail) throw new Error("boom");
+        return { output: [{ type: "text", text: "ok" }] };
+      },
+    })],
+  });
+  const registry = createRegistry();
+  registry.install(probeTool);
+
+  const storage = new MemoryStorage();
+  const harness = await Harness.open(storage, {
+    models,
+    registry,
+    telemetry: collector.telemetry,
+    settings: {
+      compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 1000 },
+      retry: { enabled: true, maxRetries: 2, baseDelayMs: 10, maxAgentDelayMs: 50 },
+    },
+  }, context);
+  t.after(() => harness.close(context));
+  collector.attach(harness, storage, { runBackfill: false });
+
+  const conv = await harness.root(context, {
+    agent: {
+      cwd: wsDir,
+      model: { provider: "scripted", modelId: "m-fast" },
+      thinkingLevel: "medium",
+      extensions: [probeTool],
+    },
+  });
+  harness.resume();
+
+  const sub = await conv.submit({
+    type: "input",
+    requestId: "req-1",
+    content: [
+      { type: "text", text: "Run probe twice" },
+      { type: "image", data: "AAAA", mimeType: "image/png" },
+    ],
+  }, context);
+  const settled = await sub.wait(context);
+  assert.equal(settled.status, "done");
+
+  // Also trigger a title call via titleTelemetry (call_kind = "title").
+  const titleGen = threadTitleGenerator(models, { provider: "scripted", modelId: "m-fast" }, collector.titleTelemetry({ cwd: wsDir }));
+  const generatedTitle = await titleGen("Run probe twice", "Completed", AbortSignal.timeout(5_000));
+  assert.equal(generatedTitle, "Metrics Title");
+
+  // Also trigger a compaction call (call_kind = "compaction").
+  const compactTask = await conv.compact(undefined, context);
+  await harness.waitForTask(compactTask, context);
+  await collector.flush();
+
+  assert.deepEqual(errors, []);
+  const wsKey = await workspaceIdentity(wsDir, AbortSignal.timeout(5_000));
+
+  const runs = store.queryRuns();
+  assert.equal(runs.length, 1);
+  const run = runs[0];
+  assert.equal(run.settlement, "done");
+  assert.equal(run.runSource, "user");
+  assert.equal(run.workspaceKey, wsKey);
+  assert.equal(run.workspaceName, "workspace");
+  assert.equal(run.provider, "scripted");
+  assert.equal(run.modelId, "m-fast");
+  assert.equal(run.thinkingLevel, "medium");
+  assert.equal(run.turnIndex, 1);
+  assert.equal(run.promptChars, "Run probe twice".length);
+  assert.equal(run.hasImages, true);
+  assert.equal(run.turnRounds, 2);
+  assert.equal(run.toolCalls, 2);
+  assert.equal(run.toolErrors, 1);
+  assert.equal(run.retries, 1);
+  assert.equal(run.rateLimitRetries, 1);
+  assert.equal(run.compactions, 0); // compaction was triggered after turn 1 settled
+  assert.equal(run.inputTokens, 300);
+  assert.equal(run.outputTokens, 180);
+  assert.equal(run.cacheReadTokens, 1600);
+  assert.equal(run.cacheWriteTokens, 100);
+  assert.equal(run.cacheWrite1hTokens, 40);
+  assert.equal(run.reasoningTokens, 60);
+  assert.equal(run.totalTokens, 2180);
+  assert.ok(Math.abs(run.costInputUsd - 0.003) < 1e-12);
+  assert.ok(Math.abs(run.costOutputUsd - 0.009) < 1e-12);
+  assert.ok(Math.abs(run.costCacheReadUsd - 0.0016) < 1e-12);
+  assert.ok(Math.abs(run.costCacheWriteUsd - 0.0015) < 1e-12);
+  assert.ok(Math.abs(run.costUsd - 0.0151) < 1e-12);
+  assert.equal(run.costIsBilled, true);
+  assert.equal(computeCacheHitRate(run.inputTokens, run.cacheReadTokens, run.cacheWriteTokens), 1600 / 2000);
+
+  // Verify generation call_kind separation and live TTFT/duration capture.
+  const userGens = store.queryGenerations({ callKinds: ["generation"] });
+  assert.equal(userGens.length, 3); // 1 failed 429 retry + 2 committed assistant entries
+  const failedRetry = userGens.find(g => g.stopReason === "error");
+  assert.ok(failedRetry);
+  assert.equal(failedRetry.isRateLimitRetry, true);
+  assert.equal(failedRetry.attempt, 1);
+  assert.equal(failedRetry.runId, run.runId);
+
+  const succeededGens = userGens.filter(g => g.stopReason !== "error");
+  assert.equal(succeededGens.length, 2);
+  for (const g of succeededGens) {
+    assert.ok(g.entryId !== null);
+    assert.ok(g.ttftMs !== null && g.ttftMs >= 0);
+    assert.ok(g.durationMs !== null && g.durationMs > g.ttftMs);
+    assert.ok(computeOutputTokPerSec(g.outputTokens, g.durationMs, g.ttftMs) > 0);
+    assert.equal(g.costIsBilled, true);
+  }
+  assert.ok(succeededGens.some(g => g.attempt === 2 && g.cacheWrite1hTokens === 40 && g.reasoningTokens === 25));
+
+  const titleGens = store.queryGenerations({ callKinds: ["title"] });
+  assert.equal(titleGens.length, 1);
+  assert.equal(titleGens[0].workspaceKey, wsKey);
+  assert.equal(titleGens[0].inputTokens, 50);
+
+  const compactGens = store.queryGenerations({ callKinds: ["compaction"] });
+  assert.equal(compactGens.length, 1);
+  assert.equal(compactGens[0].workspaceKey, wsKey);
+  assert.equal(compactGens[0].inputTokens, 400);
+
+  assert.equal(isRateLimitMessage("HTTP 429 Too Many Requests"), true);
+  assert.equal(isRateLimitMessage("syntax error"), false);
+});
+
+test("next-turn model/thinking switches, abort, checkpoint rewind, and subagent workspace attribution", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "hush-telemetry-proxies-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const repo = join(dir, "repo");
+  const childDir = join(dir, "child-other");
+  await mkdir(repo, { recursive: true });
+  await mkdir(childDir, { recursive: true });
+
+  const gitEnv = {
+    ...process.env,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_AUTHOR_NAME: "Hush",
+    GIT_AUTHOR_EMAIL: "hush@example.com",
+    GIT_COMMITTER_NAME: "Hush",
+    GIT_COMMITTER_EMAIL: "hush@example.com",
+  };
+  await exec("git", ["init", "-q", repo], { env: gitEnv });
+  await writeFile(join(repo, "a.txt"), "hello\n");
+  await exec("git", ["-C", repo, "add", "a.txt"], { env: gitEnv });
+  await exec("git", ["-C", repo, "commit", "-q", "-m", "init"], { env: gitEnv });
+
+  const store = await openMetricsStore({ path: ":memory:", storeId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" });
+  assert.ok(store);
+  const collector = new MetricsCollector({ store, defaultCwd: repo });
+  t.after(() => collector.close());
+
+  const models = createModels();
+  let holdAbort = false;
+  models.setProvider(scriptedProvider("prov", [{ id: "small" }, { id: "large" }], async ({ options }) => {
+    if (holdAbort) {
+      await delay(5_000, undefined, { signal: options?.signal });
+    }
+    return { ttftDelayMs: 2, decodeDelayMs: 2, text: "done" };
+  }));
+
+  const RewindDoc = defineDocFamily({
+    kind: "hush.rewind",
+    version: 1,
+    family: true,
+    scope: "conversation",
+    history: "latest",
+    fork: "initial",
+    initial: () => ({}),
+    checkpointWhen: () => true,
+  });
+
+  const registry = createRegistry();
+  const storage = new MemoryStorage();
+  const harness = await Harness.open(storage, {
+    models,
+    registry,
+    telemetry: collector.telemetry,
+    settings: { compaction: { enabled: false }, retry: { enabled: false } },
+  }, context);
+  t.after(() => harness.close(context));
+  collector.attach(harness, storage, { runBackfill: false });
+
+  const conv = await harness.root(context, {
+    agent: { cwd: repo, model: { provider: "prov", modelId: "small" }, thinkingLevel: "low" },
+  });
+  harness.resume();
+
+  // Turn 1: prov/small, thinking=low
+  const s1 = await conv.submit({ type: "input", requestId: "t1", content: "turn one" }, context);
+  const r1 = await s1.wait(context);
+  assert.equal(r1.status, "done");
+
+  // Turn 2: upgrade thinking to high on same model
+  await conv.configure({ thinkingLevel: "high" }, context);
+  const s2 = await conv.submit({ type: "input", requestId: "t2", content: "turn two" }, context);
+  const r2 = await s2.wait(context);
+  assert.equal(r2.status, "done");
+
+  // Turn 3: switch model to prov/large, thinking=medium
+  await conv.configure({ model: { provider: "prov", modelId: "large" }, thinkingLevel: "medium" }, context);
+  const s3 = await conv.submit({ type: "input", requestId: "t3", content: "turn three" }, context);
+  const r3 = await s3.wait(context);
+  assert.equal(r3.status, "done");
+
+  // Turn 4: abort mid-flight
+  holdAbort = true;
+  const s4 = await conv.submit({ type: "input", requestId: "t4", content: "turn four" }, context);
+  await delay(30);
+  await conv.abort(context);
+  const r4 = await s4.wait(context);
+  assert.equal(r4.status, "unanswered");
+  holdAbort = false;
+
+  // Checkpoint rewind back to Turn 1's answer entry => marks Turns 2, 3, 4 rewound, keeps Turn 1 untouched.
+  await conv.commit(async tx => {
+    const doc = await tx.doc(RewindDoc, conv.id, "rw-1", null);
+    doc.result = { id: "rw-1", threadId: String(conv.id), atEntryId: String(r1.answer), mode: "transcript", state: "ready" };
+  }, context);
+
+  // Owned child conversation (subagent) with a different cwd still attributes to parent's repo workspace.
+  const childId = await conv.commit(async tx => {
+    const ownerTask = await tx.createTask({
+      definition: {
+        name: "fixture.owner",
+        version: 1,
+        initial: () => ({ phase: "done" }),
+        phases: { done: async (_task, runtime, ctx) => { await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), ctx); } },
+      },
+    }, {}, { ownership: { kind: "conversation" }, conversationId: conv.id });
+    const created = await tx.createConversation({
+      ownership: { kind: "task", conversationId: conv.id, taskId: ownerTask },
+    });
+    return created.id;
+  }, context);
+  const child = await harness.conversation(childId, context);
+  assert.ok(child);
+  await child.configure({ cwd: childDir, model: { provider: "prov", modelId: "small" }, thinkingLevel: "off" }, context);
+  const childSub = await child.submit({ type: "input", requestId: "c1", content: "subagent task" }, context);
+  assert.equal((await childSub.wait(context)).status, "done");
+
+  await collector.flush();
+
+  const repoKey = await workspaceIdentity(repo, AbortSignal.timeout(5_000));
+  const tierOrder = new Map([["prov/small", 0], ["prov/large", 1]]);
+
+  const run1 = store.getRun(`sub:${s1.id}`);
+  const run2 = store.getRun(`sub:${s2.id}`);
+  const run3 = store.getRun(`sub:${s3.id}`);
+  const run4 = store.getRun(`sub:${s4.id}`);
+  const childRun = store.getRun(`sub:${childSub.id}`);
+
+  assert.ok(run1 && run2 && run3 && run4 && childRun);
+  // Turn 1 -> Turn 2: thinking escalated on same model
+  assert.equal(run1.turnIndex, 1);
+  assert.equal(run1.switchedNextTurn, true);
+  assert.equal(run1.nextModelId, "small");
+  assert.equal(run1.nextThinkingLevel, "high");
+  assert.equal(deriveEscalation(run1), true);
+  assert.equal(run1.rewound, false);
+
+  // Turn 2 -> Turn 3: model upgraded small -> large
+  assert.equal(run2.turnIndex, 2);
+  assert.equal(run2.prevModelId, "small");
+  assert.equal(run2.prevThinkingLevel, "low");
+  assert.equal(run2.switchedNextTurn, true);
+  assert.equal(run2.nextModelId, "large");
+  assert.equal(deriveEscalation(run2), false);
+  assert.equal(deriveEscalation(run2, tierOrder), true);
+  assert.equal(run2.rewound, true);
+
+  assert.equal(run3.turnIndex, 3);
+  assert.equal(run3.prevModelId, "small");
+  assert.equal(run3.rewound, true);
+
+  // Turn 4: aborted
+  assert.equal(run4.aborted, true);
+  assert.equal(run4.settlement, "unanswered");
+  assert.equal(run4.failureReason, "aborted");
+  assert.equal(run4.rewound, true);
+
+  // Subagent inherits parent's repo workspace without double-counting into parent runs
+  assert.equal(childRun.isSubagent, true);
+  assert.equal(childRun.parentConversationId, conv.id);
+  assert.equal(childRun.runSource, "subagent");
+  assert.equal(childRun.workspaceKey, repoKey);
+  assert.equal(childRun.workspaceName, "repo");
+  assert.equal(childRun.cwd, childDir);
+  const subGens = store.queryGenerations({ callKinds: ["subagent"] });
+  assert.equal(subGens.length, 1);
+  assert.equal(subGens[0].workspaceKey, repoKey);
+});
+
+test("idempotent history.sqlite backfill and fault-tolerant writes when metrics.sqlite fails", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "hush-telemetry-backfill-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const runtime = join(dir, "runtime");
+  const wsDir = join(dir, "proj");
+  await mkdir(runtime, { mode: 0o700 });
+  await mkdir(wsDir, { recursive: true });
+  const identity = await initializeStore(runtime);
+
+  const models = createModels();
+  models.setProvider(scriptedProvider("bf", [{ id: "m1" }, { id: "m2" }], () => ({
+    text: "historical answer",
+    usage: {
+      input: 150,
+      output: 75,
+      cacheRead: 350,
+      cacheWrite: 50,
+      cacheWrite1h: 20,
+      reasoning: 15,
+      totalTokens: 625,
+      cost: { input: 0.001, output: 0.002, cacheRead: 0.0003, cacheWrite: 0.0005, total: 0.0038, billed: true },
+    },
+  })));
+
+  // Phase 1: create history in history.sqlite BEFORE MetricsCollector exists.
+  const historyPath = join(runtime, "history.sqlite");
+  let storage = await openNodeSqliteStorage(historyPath);
+  let harness = await Harness.open(storage, {
+    models,
+    registry: createRegistry(),
+    settings: { compaction: { enabled: false }, retry: { enabled: false } },
+  }, context);
+  const conv1 = await harness.root(context, {
+    agent: { cwd: wsDir, model: { provider: "bf", modelId: "m1" }, thinkingLevel: "low" },
+  });
+  harness.resume();
+  await (await conv1.submit({ type: "input", requestId: "h1", content: "first historical prompt" }, context)).wait(context);
+  await conv1.configure({ model: { provider: "bf", modelId: "m2" }, thinkingLevel: "high" }, context);
+  await (await conv1.submit({ type: "input", requestId: "h2", content: "second historical prompt" }, context)).wait(context);
+  await harness.close(context);
+
+  // Phase 2: reopen history.sqlite, attach MetricsCollector, run backfill twice (idempotent).
+  storage = await openNodeSqliteStorage(historyPath);
+  const metricsStore = await openMetricsStore({ dataDir: runtime, storeId: identity.storeId });
+  assert.ok(metricsStore);
+  const errors = [];
+  const collector = new MetricsCollector({ store: metricsStore, defaultCwd: wsDir, onError: label => errors.push(label) });
+  harness = await Harness.open(storage, {
+    models,
+    registry: createRegistry(),
+    telemetry: collector.telemetry,
+    settings: { compaction: { enabled: false }, retry: { enabled: false } },
+  }, context);
+  t.after(async () => {
+    await harness.close(context);
+    await collector.close();
+  });
+  collector.attach(harness, storage, { runBackfill: true });
+  await collector.flush();
+
+  assert.equal(errors.length, 0);
+  assert.equal(metricsStore.queryRuns().length, 2);
+  assert.equal(metricsStore.queryGenerations().length, 2);
+  const watermarkAfterFirst = metricsStore.getMeta().backfillWatermark;
+  assert.ok(watermarkAfterFirst > 0);
+
+  // Second backfill produces zero duplicates.
+  await collector.backfill();
+  assert.equal(metricsStore.queryRuns().length, 2);
+  assert.equal(metricsStore.queryGenerations().length, 2);
+
+  const runsAsc = metricsStore.queryRuns().reverse();
+  assert.equal(runsAsc[0].modelId, "m1");
+  assert.equal(runsAsc[0].switchedNextTurn, true);
+  assert.equal(runsAsc[0].nextModelId, "m2");
+  assert.equal(runsAsc[0].cacheWrite1hTokens, 20);
+  assert.equal(runsAsc[0].reasoningTokens, 15);
+  assert.equal(runsAsc[0].costIsBilled, true);
+  assert.equal(runsAsc[0].promptChars, "first historical prompt".length);
+  assert.equal(runsAsc[1].prevModelId, "m1");
+
+  // Phase 3: fault tolerance — force metricsStore failure (close DB underneath) and verify live run still succeeds.
+  metricsStore.close();
+  const root = await harness.root(context);
+  harness.resume();
+  const liveRes = await (await root.submit({ type: "input", requestId: "h3", content: "must survive metrics failure" }, context)).wait(context);
+  assert.equal(liveRes.status, "done");
+  await collector.flush();
+  assert.ok(errors.includes("metrics_write_failed"), "expected safe error report when metrics DB is closed");
+});
+
+test("startBackend wires MetricsCollector into Harness.open and writes metrics.sqlite in --data-dir", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "hush-telemetry-backend-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const agentDir = join(dir, "profile");
+  const dataDir = join(dir, "runtime");
+  const cwd = join(dir, "work");
+  await mkdir(agentDir, { mode: 0o700 });
+  await mkdir(dataDir, { mode: 0o700 });
+  await mkdir(cwd, { recursive: true });
+  await chmod(agentDir, 0o700);
+  await chmod(dataDir, 0o700);
+
+  const app = await startBackend({
+    agentDir,
+    dataDir,
+    socket: join(dataDir, "hush.sock"),
+    cwd,
+    faux: true,
+    ephemeral: false,
+    idleMs: 60_000,
+    scheduleLateMs: 900_000,
+    supervisor: false,
+  });
+  let closed = false;
+  t.after(async () => { if (!closed) await app.close(); });
+
+  const sub = await app.root.submit({ type: "input", requestId: "smoke-1", content: "hello metrics" }, context);
+  assert.equal((await sub.wait(context)).status, "done");
+  await app.metrics?.flush();
+  await app.close();
+  closed = true;
+
+  // Verify metrics.sqlite exists beside history.sqlite with the recorded run and generation.
+  const manifestStore = await openMetricsStore({
+    dataDir,
+    storeId: (await import("../../dist/backend/src/profile.js")).checkStoreProfile
+      ? (await (await import("../../dist/backend/src/profile.js")).checkStoreProfile(dataDir)).storeId
+      : "",
+  });
+  assert.ok(manifestStore);
+  try {
+    const runs = manifestStore.queryRuns();
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0].settlement, "done");
+    assert.equal(runs[0].promptChars, "hello metrics".length);
+    assert.equal(runs[0].workspaceName, "work");
+    const gens = manifestStore.queryGenerations();
+    assert.equal(gens.length, 1);
+    assert.ok(gens[0].ttftMs !== null && gens[0].ttftMs >= 0);
+    assert.ok(gens[0].durationMs !== null && gens[0].durationMs >= gens[0].ttftMs);
+    assert.ok(metricsName === "metrics.sqlite");
+  } finally {
+    manifestStore.close();
+  }
+});
