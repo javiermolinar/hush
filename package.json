@@ -12,6 +12,7 @@
     "backend"
   ],
   "scripts": {
+    "pi:upgrade": "node scripts/upgrade-pi.mjs",
     "build": "tsc",
     "protocol:check": "node --test protocol/v1/*.test.mjs",
     "server:check": "npm run build && node --test server/test/*.test.mjs",

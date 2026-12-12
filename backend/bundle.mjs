@@ -3,12 +3,13 @@ import standaloneValidators from "ajv/dist/standalone/index.js";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
-import { dirname } from "node:path";
+import { dirname, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configureValidators } from "../server/src/validators.ts";
 
 process.chdir(fileURLToPath(new URL("..", import.meta.url)));
 if (process.argv.length > 2) throw new Error("usage: node backend/bundle.mjs");
+const npmLockSha256 = createHash("sha256").update(readFileSync("package-lock.json")).digest("hex");
 const common = {
   bundle: true,
   platform: "node",
@@ -66,7 +67,8 @@ const photonGlue = { name: "pinned-photon-glue", setup(builder) {
   builder.onResolve({ filter: /^@silvia-odwyer\/photon\/photon_rs\.js$/ }, () => ({ path: glue }));
 } };
 const codemode = createRequire(import.meta.resolve("@earendil-works/pi-codemode"));
-const quickjs = readFileSync(codemode.resolve("quickjs-wasi/quickjs.wasm"));
+const quickjsSource = codemode.resolve("quickjs-wasi/quickjs.wasm");
+const quickjs = readFileSync(quickjsSource);
 const [imageWorker, codemodeWorker] = await Promise.all([
   worker("backend/src/image-worker.ts", {}, [...common.plugins, photonGlue]),
   worker(fileURLToPath(import.meta.resolve("@earendil-works/pi-codemode/worker"))),
@@ -92,4 +94,5 @@ const main = check(await build({ ...common, entryPoints: ["backend/src/entry.ts"
 writeFileSync(entry + ".wasm-pack", Buffer.concat([photon, quickjs]));
 writeFileSync(stem + "-inputs.json", JSON.stringify({
   main: main.metafile, image: imageWorker.meta, codemode: codemodeWorker.meta, wasm: wasmIndex,
+  npmLockSha256, quickjsWasmPath: relative(process.cwd(), quickjsSource),
 }));

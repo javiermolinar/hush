@@ -1,4 +1,4 @@
-// Minimal fixture adapter over Durable 1.6. No transport, process state, or Pi event production.
+// Minimal fixture adapter over the pinned Durable public API. No transport, process state, or Pi event production.
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { diffRevisions } from "@earendil-works/chord/delta";
 import { createModels, fauxProvider } from "@earendil-works/pi-ai";

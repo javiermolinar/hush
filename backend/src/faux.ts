@@ -85,7 +85,7 @@ export const fauxTools = defineExtension({ name: "hush-faux-tools", tools: [
       if (ms === 0) {
         api.output("fixture entered");
         await setTimeout(60_000, undefined, { signal: context.abortSignal });
-      } else if (api.wake === undefined) return { sleep: { until: api.now() + ms } };
+      } else if (api.wake === undefined) return { kind: "sleep", until: api.now() + ms };
       return { output: [{ type: "text", text: "fixture done" }] };
     },
   }),

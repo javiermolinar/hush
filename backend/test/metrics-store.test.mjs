@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmod, lstat, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -115,10 +115,16 @@ test("metrics.sqlite coexists with profile.ts and store-snapshot.ts without modi
   await assert.rejects(() => checkStoreProfile(runtime), { code: "store_profile" });
   await rm(join(runtime, "stray.txt"));
 
-  // Initialize a format-2 store + Durable tables, then open metrics.sqlite beside history.sqlite.
+  // The cutover snapshot accepts schema 2 only. The Durable tables are empty,
+  // so there are no indexed strings to convert to the predecessor encoding.
   const identity = await initializeStore(runtime);
-  const storage = await openNodeSqliteStorage(join(runtime, "history.sqlite"));
+  const history = join(runtime, "history.sqlite");
+  const storage = await openNodeSqliteStorage(history);
   await storage.close();
+  const db = new DatabaseSync(history);
+  try { db.exec("UPDATE durable_schema SET version=2"); }
+  finally { db.close(); }
+  const before = await readFile(history);
 
   const store = await openMetricsStore({ dataDir: runtime, storeId: identity.storeId });
   assert.ok(store);
@@ -141,6 +147,7 @@ test("metrics.sqlite coexists with profile.ts and store-snapshot.ts without modi
   const snapshotPath = join(out, "snapshot.sqlite");
   const digest = await makeSnapshot(runtime, out, snapshotPath);
   await verifySnapshot(snapshotPath, digest);
+  assert.deepEqual(await readFile(history), before);
 });
 
 test("computeCacheHitRate and computeOutputTokPerSec handle valid and edge denominators", () => {

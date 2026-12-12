@@ -1,4 +1,4 @@
-// Pin the public Durable 1.6 adapter here. No host settings, provider credentials or Pi CLI imports.
+// Adapter for the pinned Durable public API. No host settings, provider credentials or Pi CLI imports.
 import { withAbortSignal, BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/delta";
 import {
@@ -410,7 +410,7 @@ export class DurableAdapter {
           const { handoff } = request.params;
           await conv.commit(async tx => {
             await check(tx, conv.id, "reset");
-            return conv.submit(tx, { type: "write", entry: { kind: ResetEntry.kind, head: "self",
+            return conv.admit(tx, { type: "write", entry: { kind: ResetEntry.kind, head: "self",
               ...(handoff === undefined ? {} : { model: [{ role: "user" as const, content: handoff, timestamp: Date.now() }] }),
             } });
           }, ctx);
@@ -438,9 +438,9 @@ export class DurableAdapter {
           await this.host?.checkAdmission?.(tx, conv.id, "input");
           if (prepared?.verify) prepared.verify(await tx.doc(AgentDoc, conv.id));
           if (prepared?.agent) await configure(tx, conv.id, prepared.agent);
-          return conv.submit(tx, { ...draft, content: prepared?.text ?? text, entry: inputEntry(environment, pane) });
+          return conv.admit(tx, { ...draft, content: prepared?.text ?? text, entry: inputEntry(environment, pane) });
         }, ctx);
-        this.harness.resume(); // transactional admission does not resume the scheduler
+        this.harness.resume();
         return { result: { submissionId: id(submission) } };
       }
       case "continue": {
@@ -453,7 +453,7 @@ export class DurableAdapter {
           await this.host?.checkAdmission?.(tx, conv.id, "continue");
           if (prepared?.verify) prepared.verify(await tx.doc(AgentDoc, conv.id));
           if (prepared?.agent) await configure(tx, conv.id, prepared.agent);
-          return this.host?.submitContinue ? this.host.submitContinue(tx, conv) : conv.submit(tx, draft);
+          return this.host?.submitContinue ? this.host.submitContinue(tx, conv) : conv.admit(tx, draft);
         }, ctx);
         this.harness.resume();
         return { result: { submissionId: id(submission) } };
@@ -518,7 +518,7 @@ export class DurableAdapter {
       const model = prepared?.agent?.model === undefined ? current.model : prepared.agent.model;
       if (model?.provider !== start.model?.provider || model?.modelId !== start.model?.modelId) throw new WireError("busy");
       if (prepared?.agent) await configure(tx, conv.id, prepared.agent);
-      return conv.submit(tx, {
+      return conv.admit(tx, {
         type: "input", whenBusy, requestId, entry: inputEntry(environment, pane),
         content: [...(body ? [{ type: "text" as const, text: body }] : []), ...fitted.images, ...(fitted.notes ?? [])],
       });

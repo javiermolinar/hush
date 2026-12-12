@@ -11,10 +11,9 @@ import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite
 import { initializeStore } from '../../dist/backend/src/profile.js';
 import { makeSnapshot, verifyLegacyStore, verifySnapshot } from '../../dist/backend/src/store-snapshot.js';
 
-// Synthetic app validation fixture only: tests the persisted pi.tool:v4
-// representation with a sleeping substitute for read. This is not evidence
-// that the format-1 candidate exposed approvals or parked coding tools.
-async function parkedRead(t) {
+// A synthetic sleeping read, optionally encoded in the predecessor's SQLite
+// layout. This does not claim the pinned predecessor exposed parked tools.
+async function parkedRead(t, predecessor = false) {
   const dir = await mkdtemp('/tmp/hush-snapshot-');
   t.after(() => rm(dir, { recursive: true, force: true }));
   const runtime = join(dir, 'runtime'), out = join(dir, 'out');
@@ -34,25 +33,42 @@ async function parkedRead(t) {
     name: 'read', description: 'Synthetic parked read; performs no file access.',
     parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false },
     replay: 'unsafe',
-    async execute() { calls++; return { sleep: { until: wake } }; },
+    async execute() { calls++; return { kind: 'sleep', until: wake }; },
   })] });
   registry.install(coding);
   const h = await Harness.open(storage, { models, registry, now: () => fakeClock, settings: { compaction: { enabled: false } } }, context);
+  let receipt;
   try {
     const conv = await h.root(context, { agent: { cwd: dir, model: { provider: 'faux', modelId: 'faux-1' }, extensions: [coding] } });
     h.resume();
-    await conv.submit({ type: 'input', requestId: 'parked-read', content: 'park synthetic read' }, context);
+    const submission = await conv.submit({ type: 'input', requestId: 'parked-read', content: 'park synthetic read' }, context);
+    receipt = { conversationId: conv.id, id: submission.id };
     for (let i = 0; i < 200 && h.wake().at !== wake; i++) await delay(10);
     assert.equal(h.wake().at, wake, 'park transition was not observed');
   } finally { await h.close(context); }
   assert.equal(calls, 1);
-  return { source, runtime, out, snapshot: join(out, 'snapshot.sqlite'), wake };
+  if (predecessor) {
+    // The test uses no v5-only tool or live-document fields. Restore only
+    // the versions and indexed string encodings of the schema-2 fixture.
+    const db = new DatabaseSync(source);
+    try {
+      db.exec(`BEGIN;
+        UPDATE tasks SET record=json_set(record, '$.version', 4) WHERE kind='pi.tool';
+        UPDATE document_revisions SET version=3 WHERE document_id IN (SELECT id FROM documents WHERE kind='pi.live');
+        UPDATE tasks SET kind=json_quote(kind);
+        UPDATE submissions SET request_id=json_quote(request_id) WHERE request_id IS NOT NULL;
+        UPDATE documents SET kind=json_quote(kind), key_value=json_quote(key_value);
+        UPDATE durable_schema SET version=2;
+        COMMIT;`);
+    } finally { db.close(); }
+  }
+  return { source, runtime, out, snapshot: join(out, 'snapshot.sqlite'), wake, receipt };
 }
 
-const sleeping = db => db.prepare("SELECT record FROM tasks WHERE kind=json_quote('pi.tool') AND status='sleeping'").get();
+const sleeping = db => db.prepare("SELECT record FROM tasks WHERE json_extract(record, '$.kind')='pi.tool' AND status='sleeping'").get();
 
-test('store validation preserves a due parked tool without starting a Harness', async t => {
-  const f = await parkedRead(t);
+test('store validation preserves a due predecessor tool without starting a Harness', async t => {
+  const f = await parkedRead(t, true);
   const before = await readFile(f.source);
   assert.ok(f.wake < Date.now());
   const digest = await makeSnapshot(f.runtime, f.out, f.snapshot);
@@ -64,6 +80,19 @@ test('store validation preserves a due parked tool without starting a Harness', 
     assert.deepEqual(sleeping(dst), sleeping(src));
     assert.equal(JSON.parse(sleeping(dst).record).state.until, f.wake);
   } finally { dst.close(); src.close(); }
+});
+
+test('legacy compatibility accepts a schema-2 fixture before and after the SQLite migration', async t => {
+  const f = await parkedRead(t, true);
+  const installed = createRegistry().snapshot();
+  await verifyLegacyStore(f.runtime, f.out, installed);
+  const storage = await openNodeSqliteStorage(f.source);
+  try {
+    const receipt = await storage.submissionByRequest(f.receipt.conversationId, 'parked-read', context);
+    assert.equal(receipt?.id, f.receipt.id);
+  } finally { await storage.close(context); }
+  await verifyLegacyStore(f.runtime, f.out, installed);
+  await assert.rejects(makeSnapshot(f.runtime, f.out, f.snapshot), /unsupported or damaged Durable SQLite schema/i);
 });
 
 test('legacy compatibility checks persisted task versions in the WAL without changing history', async t => {
@@ -83,7 +112,7 @@ test('legacy compatibility checks persisted task versions in the WAL without cha
 });
 
 test('malformed wake or unrecognized task cannot produce a usable cutover snapshot', async t => {
-  const f = await parkedRead(t);
+  const f = await parkedRead(t, true);
   const edit = sql => {
     const db = new DatabaseSync(f.source);
     try { db.exec(sql); }

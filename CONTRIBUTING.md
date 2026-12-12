@@ -37,6 +37,46 @@ Treat new secret findings as real until verified. Rotate exposed credentials and
 history before sharing it. Don't add broad path or rule exclusions for fixtures or plan metadata. Use
 [private reporting](SECURITY.md) for suspected vulnerabilities.
 
+## Upgrade Pi dependencies
+
+Pick an exact published Pi release and review its changelog; see [Pi Durable references](backend/README.md#pi-durable-references).
+From the checkout root, replace `X.Y.Z` with that version (with or without the `v` prefix):
+
+```sh
+mise run upgrade X.Y.Z
+mise run upgrade:check
+```
+
+The command pins Chord and the libraries that track the Pi release together in `backend` and
+`server`, resolves the shared npm lockfile without running install scripts, and updates the pinned
+Durable source links. Independently versioned dependencies such as `pi-images` follow upstream's
+requirements. The pin update does not install dependencies into the checkout. Renovate already
+proposes grouped Pi updates; run the same command on a grouped update branch to align the pins and links.
+
+`upgrade:check` installs from the new lockfile, builds and bundles the backend, and runs the native
+protocol, server and backend tests. CI runs the same check before the Go and CLI tests. Review any
+protocol golden failures; do not refresh fixtures just to make a bump pass.
+
+Test reopening a disposable copy of a store written by the previous Hush build, including persisted
+work. Tests against new stores alone do not establish compatibility. Review changes to Durable's
+schema and task and document versions before shipping. The pinned predecessor in the
+[store cutover runbook](docs/store-cutover.md) is not a moving version reference; don't rewrite its
+compatibility claims to match the new pins. An activated cutover binds to the exact target bundle;
+compatibility with an ordinary store does not establish that a new bundle can open a cutover store.
+
+After a fresh setup and build, print a draft inventory on stdout:
+
+```sh
+mise exec -- node backend/footprint.mjs --npm-inventory
+```
+
+Compare the draft to `app/redistribution/embedded-npm-lock.tsv`. It lists npm byte contributors from
+`dist/hush-backend-inputs.json`, including the packed QuickJS WASM. Review the upstream notices,
+vendored material, and provenance of any changed WASM payloads; the draft does not cover those.
+Refresh the [redistribution inventory](app/redistribution/README.md) and only then update the
+reviewed npm lock SHA-256 in `app/test/release-notices.mjs`. Run `mise run release` to verify the
+installable binary at the minimum supported Node version.
+
 ## Visual changes
 
 Inspect light and dark captures in Catppuccin Latte and Mocha. `TestReleaseFrames` writes sample

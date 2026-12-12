@@ -61,7 +61,7 @@ export async function submitPaneAwareContinue(tx: Tx, conv: Conversation) {
     if (pane !== undefined && !await afterReset(tx, owner, pane)) entry = pane;
   }
   const record = entry === undefined ? undefined : await tx.doc(PaneContinue, owner);
-  const submission = await conv.submit(tx, { type: "continue" });
+  const submission = await conv.admit(tx, { type: "continue" });
   if (record && entry !== undefined) record.pin = { submission, entry };
   return submission;
 }

@@ -66,7 +66,7 @@ Each entry has a globally allocated ID and its originating `threadId`. A fork ca
 
 On reconnect, verify store continuity before taking the new state snapshot. Fill the gap from the last **contiguous** committed entry obtained in the old connection through `snapshot.state.window.lastEntryId` (which fixes the upper fence even if patches arrive). Page the whole range, merge with the visible state/history by `(viewed threadId, entry.id)`, and don't advance the contiguous anchor from a newer window until the gap is covered. Entries already seen outside the current window remain in history. Use backward paging from the oldest retained entry to load older scrollback. A stale embedded state is never grounds to drop durable entries. A history reply cannot repair a patch gap, and state convergence does not guarantee that a short-lived tool transition was seen.
 
-## Methods and sources (Durable 1.6)
+## Methods and sources
 
 | Method | Source or server computation |
 |---|---|
@@ -102,7 +102,7 @@ On reconnect, verify store continuity before taking the new state snapshot. Fill
 | `queue` | User inputs in `pi.inbox`, ID order. Text projection (join text blocks with LF); no passive writes or image bytes. |
 | `usage` | Totals over `pi.usage.models` and `.tools` buckets: reported input, output, cache read/write, total tokens and `cost.total` in USD. Zero means no reported spend in a category, not model pricing or context-window knowledge. |
 
-Use `busy`/`idle` for rejected Durable admission, `not_found` for absent scoped records, `invalid_cursor` for invalid page inputs after schema validation, `limit` for explicit bounds, and `internal` for unexpected failures. Error text is diagnostic, not a selector; don't expose credentials. Public API requirements are pinned to Durable 1.6.0 and Chord 1.6.0. Transport resource limits and host credential handling are server work; the fixtures model their visible failure behavior.
+Use `busy`/`idle` for rejected Durable admission, `not_found` for absent scoped records, `invalid_cursor` for invalid page inputs after schema validation, `limit` for explicit bounds, and `internal` for unexpected failures. Error text is diagnostic, not a selector; don't expose credentials. See the [server workspace](../../server/package.json) for the exact Durable and Chord pins. Transport resource limits and host credential handling are server work; the fixtures model their visible failure behavior.
 
 ## Deferred extensions
 

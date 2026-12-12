@@ -11,9 +11,12 @@ input was retained by the linker. See [WASM rebuilds](../wasm/README.md).
   The npm lock and esbuild byte-contributor maps cover the main bundle and
   both workers. Separate entries account for generated/vendored code, data,
   the embedded WASM pack and other WASM payloads with their runtime notices.
-  Node.js and build-only executables are not distributed.
+  Node.js and build-only executables are not distributed. Pi AI's generated
+  catalog draws on models.dev. The shipped data is pinned by the Pi AI npm
+  lock entry; the models.dev revision in `INDEX.tsv` identifies the license
+  text, not the exact catalog snapshot.
 - Pass through the exact copyright, permission, disclaimer and applicable
-  notice texts for identified MIT, BSD-2-Clause, BSD-3-Clause, Apache-2.0,
+  notice texts for identified MIT, 0BSD, BSD-2-Clause, BSD-3-Clause, Apache-2.0,
   ISC, BlueOak-1.0.0, Unicode-3.0, Unicode-DFS-2016, and Apache-2.0 with LLVM
   exception components. Include Go patent grants and the ncurses notice.
   Choose MIT where applicable for optional Rust dual licenses (including

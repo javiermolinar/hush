@@ -1,12 +1,12 @@
 package	version	declared terms	output	lock path	integrity
 @anthropic-ai/sdk	0.129.0	MIT	primary	node_modules/@anthropic-ai/sdk	sha512-MH7LB20kNpGLUpPTe2OG5XvL/KhX8HUO9XyBaFjgFk6TLS4Xjt0VPIuMKywe7POKKPslX+QxSlVok9e+8kG5Nw==
-@earendil-works/chord	1.6.0	MIT	primary	node_modules/@earendil-works/chord	sha512-8dQXEKUR6qQPc4zNEblmv6hEfr2JAAU+nUprt+mhtdfRRZzl1At5ZhnJqTqesElAdR7RpAyaRIAilyteNHzyWA==
-@earendil-works/pi-ai	1.6.0	MIT	primary	node_modules/@earendil-works/pi-ai	sha512-9hL+eygFDEiFp//cydeUfmFsKmEqpmvsNPb10Y1W8+m5K9O+sx1hMStfu6nukrBD5sl6mP4RykCYBBNEgsVLfw==
-@earendil-works/pi-codemode	1.6.0	MIT	codemode-worker,primary	node_modules/@earendil-works/pi-codemode	sha512-GAgAy7iJCVbeiuqq2dTIuNj3aXTMUeTF8Nu8LZs72e8ueGGDU5L3/D8VxzTHALIpQ1/q8u1tfmB3iYS2Nopchw==
-@earendil-works/pi-durable	1.6.0	MIT	image-worker,primary	node_modules/@earendil-works/pi-durable	sha512-nyPjInj/7ZjLEUCDMS7oNGRj1ynftOCVqXilWRBhIuT/xoRHrPy5yFNle/64hvs3F1rukMZ7Ar/4reA7auvUWQ==
-@earendil-works/pi-schema	1.6.0	MIT	primary	node_modules/@earendil-works/pi-schema	sha512-jD0VRCUcFzWQ5zN82pOuoHNN42/3pu4E5krtpiKknvPq4g2m+fuO38lj+xnZhuVpYcd2G0qlmr8lE6ZMzkad7Q==
-@earendil-works/pi-telemetry	1.6.0	MIT	primary	node_modules/@earendil-works/pi-telemetry	sha512-MNL0TvtpgoSfX7mBLSVgzxTW6yvT8VLEpHvbWnZsIp92FtqVvx+4q9DxWZdX8KvcQqBs0GseAgVnLdVFinjN9Q==
-@google/genai	2.32.0	Apache-2.0	primary	node_modules/@google/genai	sha512-60c79uXpR0a47bmGqDxbXEBuQUalNmwo5mx5kqb91jIW4FoqpsLSt86DeVhRhtH5+s/16Wqxt3sXzFQn2U1OHQ==
+@earendil-works/chord	1.10.0	MIT	primary	node_modules/@earendil-works/chord	sha512-RSRSoswPhKkkSTTjQ7l7P0HfG+SDwbvLxWUmvZDu27AAhO4uHt1aZWxgXNSdhPMtuK5zKTMscU/vi/MEw7nWfg==
+@earendil-works/pi-ai	1.10.0	MIT	primary	node_modules/@earendil-works/pi-ai	sha512-hLqgzg3X5kNHgNAHo38LX/er0U3nDpsoO/bWRpGu79LcHzXv95oN1kuGx3xJBBIOu4TdEWhbZ0os2Bz7DEon8g==
+@earendil-works/pi-codemode	1.10.0	MIT	codemode-worker,primary	node_modules/@earendil-works/pi-codemode	sha512-IRnv8LrzH/6W7Eb84MZpOMZiMazBX6BrOvOeOGOoFVF09Aan7nAvv4RuFJ68PB33Jpt+GeZsdWKLqdA0ymXXBA==
+@earendil-works/pi-durable	1.10.0	MIT	image-worker,primary	node_modules/@earendil-works/pi-durable	sha512-CrKWDomWRsxL+ees2uGbxNr31buKq+Pe1e4+dXMUwuH+MJfWloUQ+hB4Kb4ZmiclHG8UJYWBnwn25bV8mJA3bQ==
+@earendil-works/pi-schema	1.10.0	MIT	primary	node_modules/@earendil-works/pi-schema	sha512-G3moKAoiX9rrv6OXdT4JFyOuzJB7rqbqWE2iYFS+gu0brg+vttdL3iitEoTqztcmPBVMHwtmCSt0fDE1f7WCBQ==
+@earendil-works/pi-telemetry	1.10.0	MIT	primary	node_modules/@earendil-works/pi-telemetry	sha512-70R8gy/oSRns1e58w1JJQiQjOtWcUdd7+uw5JJmtwRXkPZRsQGsJsmrZVs2qzlzadUKv8eNS9H7E4odUTXIqHw==
+@google/genai	3.6.1	Apache-2.0	primary	node_modules/@google/genai	sha512-DQIkZkl+VoZc+RUSaJ41vRuywjQDpP0t/oUf5/ddQhNW6JsPjVULW2EgHmuJ1mrr6ACtrmUdPlqtNXF1yfKySg==
 @stablelib/base64	1.0.1	MIT	primary	node_modules/@stablelib/base64	sha512-1bnPQqSxSuc3Ii6MhBysoWCg58j97aUjuCSZrGSmDxNqtytIi0k8utUenAwTZN4V5mXXYGsVUI9zeBqy+jBOSQ==
 agent-base	7.1.4	MIT	primary	node_modules/gaxios/node_modules/agent-base	sha512-MnA+YT8fwfJPgBx3m60MNqakm30XOkyIoH1y6huTQvC0PwZG7ki8NacLBcrPbNoo8vEZy7Jpuk7+jMO+CUovTQ==
 ajv	8.18.0	MIT	primary	node_modules/ajv	sha512-PlXPeEWMXMZ7sPYOHqmDyCJzcfNrUr3fGNKtezX14ykXOEIvyK81d+qydx89KY5O71FKMPaQ2vBfBFI5NHR63A==

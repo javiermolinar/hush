@@ -133,6 +133,10 @@ test("Codemode only inspects bounded, regular workspace text files", { timeout: 
   `);
   assert.equal(restricted.isError, false, restricted.text);
   assert.match(restricted.text, /{"inspect":"function","denied":true,"models":"undefined","node":"undefined","network":"undefined","tools":\["inspect_file"\]}/);
+  const discovered = await script(wire, id, `return await api("inspect_file");`, "discovery");
+  assert.equal(discovered.isError, false, discovered.text);
+  assert.match(discovered.text, /inspect_file/);
+  assert.doesNotMatch(discovered.text, /\bbash\b|\bwrite\b/);
   const attempted = await script(wire, id, `return await tools.bash({command: 'printf unexpected'});`, "no-shell");
   assert.equal(attempted.isError, true);
   const paths = ["../outside/secret", join(outside, "secret"), "link-dir/secret", "link-file", "link-inside", "hard-link",
@@ -231,7 +235,7 @@ async function codemodeRecovery(t, trustChange) {
     assert.deepEqual(task.all("record.txt").map(row => row.status), ["terminal"]);
     assert.deepEqual(task.all("second.txt").map(row => row.status), ["running"]);
     const start = db.prepare(`select r.content from documents d join document_revisions r on r.document_id = d.id
-      where d.kind = json_quote('pi.codemode.run') and r.kind = 'base'`).get();
+      where d.kind = 'pi.codemode.run' and r.kind = 'base'`).get();
     const { deadline, startedAt } = JSON.parse(start.content).start;
     assert.equal(deadline - startedAt, 10_000, "a requested deadline cannot extend the host limit");
     await first.stop("SIGKILL");

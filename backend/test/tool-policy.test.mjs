@@ -48,7 +48,7 @@ test("tool execution intersects the stored profile with direct and nested calls 
   const driver = defineTool({ name: "codemode", description: "Fixture nested dispatcher.", parameters: args, replay: "safe",
     async execute({ path }, api, context) {
       invocations++;
-      if (!api.wake && path === "park") return { sleep: { signals: [release.key("wake")] } };
+      if (!api.wake && path === "park") return { kind: "sleep", signals: [release.key("wake")] };
       const run = (name, path, key) => api.executeTool(name, { path }, context, { key });
       const direct = await run("inspect_file", path, "read");
       const denied = await run("bash", path, "forbidden");

@@ -195,8 +195,9 @@ async function verifyPreparedArchive(paths: Paths, state: State) {
   return snapshot;
 }
 
-// Durable's schema is unchanged. Install a fresh, matched copy and binding
-// under the legacy refusal marker, leaving its directory and owner inode alone.
+// Install the archived schema-2 copy and its binding under the refusal
+// marker, leaving the directory and owner inode alone. Only a later managed
+// open with the target bundle can let Durable migrate the installed copy.
 async function installSnapshot(paths: Paths, state: State, format: 1 | 2) {
   const snapshot = await verifyPreparedArchive(paths, state);
   const stage = await mkdtemp(join(backupDir(paths, state), "install-"));
@@ -268,6 +269,7 @@ export async function runStoreCommand(argv: string[], entry: string) {
       (action === "prepare" ? argv.length !== 3 || flag !== "--from" || !from : argv.length !== 1 ||
         !["inspect", "activate", "rollback"].includes(action ?? ""))) throw fail("Use the local Hush profile: store inspect | prepare --from PINNED-HUSH | activate | rollback.");
   const paths = managedPaths(hushDirectory()), targetBundle = await sha256File(entry);
+  // durable, schema and sourceTasks describe the archived predecessor, not the target's SQLite schema after startup.
   const matrix = { platform, source: { build: baseline, artifactSha256: sourceDigests.get(platform) ?? null, format: 1, registry: sourceRegistry },
     target: { bundleSha256: targetBundle, format: storeFormat, registry: storeRegistry }, nodeForPrepare: minimumNode,
     durable: durableVersion, schema: durableSchema, sourceTasks: predecessorTasks };

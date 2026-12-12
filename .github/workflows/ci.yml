@@ -63,14 +63,16 @@ jobs:
             printf 'Run go generate ./sdk and commit the schema copies:\n%s\n' "$changes" >&2
             exit 1
           fi
-      - name: Install npm dependencies
-        run: mise run setup
-      - name: Build, vet and test the workspace
+      - name: Verify Pi build, protocol and backend integration
+        env:
+          HUSH_PERF_MODE: report
+        run: mise run upgrade:check
+      - name: Build, vet and test Go and the native CLI
         env:
           # Serialize Go test binaries and keep successful timing diagnostics visible.
           GOFLAGS: -mod=readonly -p=1 -v
           HUSH_PERF_MODE: report
-        run: mise run test
+        run: mise run test:workspace
       - name: Run short Go tests with the race detector
         run: mise run --skip-deps test:race
       - name: Verify the installable binary at minimum Node

@@ -220,7 +220,7 @@ export class IntroReports implements IntroHost {
       if (verify) verify(current);
       else if (!this.#modelAvailable(current)) throw new WireError("invalid_request");
       if (agent) await configure(tx, id, agent);
-      return this.submitContinue ? this.submitContinue(tx, conv) : conv.submit(tx, { type: "continue" });
+      return this.submitContinue ? this.submitContinue(tx, conv) : conv.admit(tx, { type: "continue" });
     }, ctx);
     if (submission === undefined) return {};
     this.harness.resume();

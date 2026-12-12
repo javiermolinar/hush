@@ -6,25 +6,53 @@ node = "22.23.5"
 description = "Install npm dependencies from the lockfile"
 run = "npm ci --ignore-scripts"
 
-[tasks.build]
-description = "Compile the workspace and build the development CLI/TUI at bin/hush"
+[tasks.upgrade]
+description = "Pin the Pi dependencies to an exact release (upgrade X.Y.Z)"
+run = "node scripts/upgrade-pi.mjs"
+
+[tasks."build:backend"]
+description = "Compile TypeScript and bundle the backend"
+run = ["npm run build", "npm run backend:bundle"]
+
+[tasks."build:go"]
+hide = true
 run = [
-  "npm run build",
-  "npm run backend:bundle",
   "go build ./sdk/... ./tui/... ./app/...",
   "go build -o bin/hush ./app/cmd/hush",
 ]
 
-[tasks.test]
-description = "Vet Go and run workspace tests, including local backend fixtures"
-depends = ["build"]
+[tasks.build]
+description = "Compile the workspace and build the development CLI/TUI at bin/hush"
+depends = ["build:backend"]
+run = [{ task = "build:go" }]
+
+[tasks."test:backend"]
+hide = true
+depends = ["build:backend"]
+run = [
+  "npm run protocol:check",
+  "node --test --test-concurrency=1 server/test/*.test.mjs backend/test/*.test.mjs",
+]
+
+[tasks."upgrade:check"]
+description = "Install from the lockfile and verify Pi build, protocol and backend integration"
+depends = ["setup"]
+run = [{ task = "test:backend" }]
+
+[tasks."test:workspace"]
+description = "Run Go, CLI and maintainer-script tests against an already-built backend"
+hide = true
+depends = ["build:go"]
 run = [
   "go vet ./sdk/... ./tui/... ./app/...",
   'HUSH_TEST_BACKEND="$PWD/dist/hush-backend.mjs" go test ./sdk/... ./tui/... ./app/...',
-  "npm run protocol:check",
-  # Test the already-built server, backend and CLI serially to avoid timing contention.
-  "node --test --test-concurrency=1 server/test/*.test.mjs backend/test/*.test.mjs app/test/*.test.mjs",
+  "node --test scripts/*.test.mjs",
+  "node --test --test-concurrency=1 app/test/*.test.mjs",
 ]
+
+[tasks.test]
+description = "Vet Go and run workspace tests, including local backend fixtures"
+run = [{ task = "test:backend" }, { task = "test:workspace" }]
 
 [tasks."test:race"]
 description = "Run the short Go suites with the race detector"

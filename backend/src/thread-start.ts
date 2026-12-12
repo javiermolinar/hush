@@ -256,7 +256,7 @@ export function threadStart({ harness, policy, trust, defaults, requireModel, mo
               await existingWorktree(trust, source.root, worktree, signal).catch(() => undefined) !== workspace.cwd) return "moved" as const;
           const pin = await tx.doc(StartedThread, child.id);
           // Literal text: this is not a client slash command or a routed input.
-          const submission = await child.submit(tx, { type: "input", whenBusy: "reject", requestId: threadStartRequest, content: prompt });
+          const submission = await child.admit(tx, { type: "input", whenBusy: "reject", requestId: threadStartRequest, content: prompt });
           pin.first = { submission, workspace };
           stored.submission = submission;
           await recordStart(tx, owner, input.id, { ...stored });

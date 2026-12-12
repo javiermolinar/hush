@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { chmod, copyFile, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
-import { createRegistry, type RegistrySnapshot } from "@earendil-works/pi-durable";
+import type { RegistrySnapshot } from "@earendil-works/pi-durable";
 import { object } from "../../server/src/wire.js";
 import { applicationID, historyName, privateFile, sidecars } from "./profile.js";
 import { sha256File, statStorePath, syncPath } from "./store-files.js";
@@ -12,6 +12,15 @@ import { sha256File, statStorePath, syncPath } from "./store-files.js";
 export const durableVersion = "1.6.0";
 export const durableSchema = 2;
 export const predecessorTasks = { "pi.compaction": 1, "pi.generation": 3, "pi.tool": 4 } as const;
+const predecessorPhases: Readonly<Record<keyof typeof predecessorTasks, readonly string[]>> = {
+  "pi.compaction": ["select", "summarize", "retry"],
+  "pi.generation": ["prepare", "request", "retry", "poll", "tools", "finish", "drain", "afterTools", "yield"],
+  "pi.tool": ["call", "parked", "execute"],
+};
+// Schema 3 stores the indexed kinds as plain text rather than JSON strings.
+const currentDurableSchema = 3;
+type Schema = typeof durableSchema | typeof currentDurableSchema;
+const indexedKind = (column: string, schema: Schema) => schema === durableSchema ? `json_extract(${column},'$')` : column;
 const documents: Readonly<Record<string, number>> = {
   "pi.agent": 1, "pi.inbox": 1, "pi.live": 3, "pi.provider": 1, "pi.tool.nested-call": 1, "pi.usage": 1,
   "hush.thread-presentation": 1,
@@ -27,13 +36,13 @@ const standaloneDocuments: Readonly<Record<string, number>> = {
 };
 const tables = ["conversations", "document_revisions", "documents", "durable_metadata", "durable_schema",
   "entries", "record_ids", "submissions", "tasks"];
-const registry = createRegistry().snapshot(); // Definitions only. Never open a Harness during validation.
 const positiveID = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
 
 export class StoreValidationError extends Error {}
 function reject(why: string): never { throw new StoreValidationError(why); }
 
-async function readDatabase(path: string, standaloneCopy: boolean, read: (db: DatabaseSync) => void) {
+async function readDatabase(path: string, standaloneCopy: boolean, read: (db: DatabaseSync, schema: Schema) => void,
+    allowCurrent = false) {
   if (!await privateFile(path)) reject("Missing snapshot database.");
   if (standaloneCopy) for (const suffix of sidecars) {
     if (await statStorePath(path + suffix)) reject("Unexpected snapshot sidecar.");
@@ -42,31 +51,34 @@ async function readDatabase(path: string, standaloneCopy: boolean, read: (db: Da
   try {
     db.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON");
     if (db.prepare("PRAGMA application_id").get()?.application_id !== applicationID) reject("Not a standalone Hush database.");
-    const schema = db.prepare("SELECT name, type FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all();
-    const actual = schema.filter(row => row.type === "table").map(row => row.name);
-    if (schema.some(row => row.type !== "table" && row.type !== "index") ||
+    const objects = db.prepare("SELECT name, type FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all();
+    const actual = objects.filter(row => row.type === "table").map(row => row.name);
+    const schema = db.prepare("SELECT version FROM durable_schema WHERE singleton=1").get()?.version;
+    if (objects.some(row => row.type !== "table" && row.type !== "index") ||
         JSON.stringify(actual) !== JSON.stringify(tables) ||
-        db.prepare("SELECT version FROM durable_schema WHERE singleton=1").get()?.version !== durableSchema ||
+        (schema !== durableSchema && !(allowCurrent && schema === currentDurableSchema)) ||
         db.prepare("PRAGMA integrity_check(1)").get()?.integrity_check !== "ok") reject("Unsupported or damaged Durable SQLite schema.");
 
-    read(db);
+    read(db, schema);
   } catch (error) {
     if (error instanceof StoreValidationError) throw error;
     reject("Cannot validate the Durable database shape.");
   } finally { db.close(); }
 }
 
-function checkDocuments(db: DatabaseSync, supported: Readonly<Record<string, number>>) {
-  for (const row of db.prepare(`SELECT DISTINCT json_extract(d.kind,'$') AS kind, r.version
+function checkDocuments(db: DatabaseSync, supported: Readonly<Record<string, number>>, schema: Schema) {
+  for (const row of db.prepare(`SELECT DISTINCT ${indexedKind("d.kind", schema)} AS kind, r.version
     FROM documents d LEFT JOIN document_revisions r ON r.document_id=d.id`).iterate()) {
+    // A migrated store can contain revisions of pi.live from both versions.
+    const currentLive = schema === currentDurableSchema && row.kind === "pi.live" && row.version === 4;
     if (typeof row.kind !== "string" || !Object.hasOwn(supported, row.kind) ||
-        supported[row.kind] !== row.version) reject("Unsupported document registry in the source store.");
+        (supported[row.kind] !== row.version && !currentLive)) reject("Unsupported document registry in the source store.");
   }
 }
 
 async function inspect(path: string, standaloneCopy: boolean) {
   await readDatabase(path, standaloneCopy, db => {
-    checkDocuments(db, documents);
+    checkDocuments(db, documents, durableSchema);
     // Even retained historical agent revisions must not select unsupported
     // executable extensions, and worktree artifacts are not part of this slice.
     for (const row of db.prepare(`SELECT json_extract(d.kind,'$') AS doc_kind, r.kind AS revision_kind, r.content
@@ -86,15 +98,13 @@ async function inspect(path: string, standaloneCopy: boolean) {
     const tasks = db.prepare("SELECT json_extract(kind,'$') AS kind,status,background,record FROM tasks");
     for (const row of tasks.iterate()) {
       const task: unknown = JSON.parse(String(row.record));
-      const kind = String(row.kind);
-      const definition = registry.task(kind)?.definition;
-      if (!Object.hasOwn(predecessorTasks, kind) || !definition ||
-          definition.version !== predecessorTasks[kind as keyof typeof predecessorTasks] || !object(task) ||
-          task.kind !== kind || task.version !== definition.version || !object(task.state) || task.state.status !== row.status ||
+      const kind = String(row.kind) as keyof typeof predecessorTasks;
+      if (!Object.hasOwn(predecessorTasks, kind) || !object(task) ||
+          task.kind !== kind || task.version !== predecessorTasks[kind] || !object(task.state) || task.state.status !== row.status ||
           task.background !== false || row.background !== 0) reject("Unsupported task definition in the source store.");
       const { status, checkpoint, signals, until, on, policy, wake } = task.state;
       if (status === "terminal" || status === "completing") continue;
-      if (!object(checkpoint) || typeof checkpoint.phase !== "string" || !Object.hasOwn(definition.phases, checkpoint.phase)) {
+      if (!object(checkpoint) || typeof checkpoint.phase !== "string" || !predecessorPhases[kind].includes(checkpoint.phase)) {
         reject("Unsupported task phase in the source store.");
       }
       if (kind === "pi.tool") {
@@ -134,21 +144,28 @@ async function withReadCopy<T>(runtime: string, dir: string, read: (clone: strin
 }
 
 export async function verifyLegacyStore(runtime: string, scratchParent: string, installed: RegistrySnapshot) {
-  await withReadCopy(runtime, scratchParent, clone => readDatabase(clone, false, db => {
-    checkDocuments(db, standaloneDocuments);
-    for (const row of db.prepare("SELECT json_extract(kind,'$') AS kind,status,background,record FROM tasks").iterate()) {
+  await withReadCopy(runtime, scratchParent, clone => readDatabase(clone, false, (db, schema) => {
+    checkDocuments(db, standaloneDocuments, schema);
+    for (const row of db.prepare(`SELECT ${indexedKind("kind", schema)} AS kind,status,background,record FROM tasks`).iterate()) {
       const definition = typeof row.kind === "string" ? installed.task(row.kind)?.definition : undefined;
       const task: unknown = JSON.parse(String(row.record));
-      if (!definition || !object(task) || task.kind !== row.kind || task.version !== definition.version ||
+      if (!definition || !object(task) || task.kind !== row.kind ||
           typeof task.background !== "boolean" || Number(task.background) !== row.background ||
           !object(task.state) || task.state.status !== row.status) reject("Unsupported task definition in the source store.");
+      // Durable 1.10 can resume version-4 tools; unmigrated rows may remain
+      // after a schema upgrade. Don't admit arbitrary historical task versions.
+      const migratingTool = row.kind === "pi.tool" && task.version === predecessorTasks["pi.tool"] &&
+        definition.version === 5 && typeof definition.migrate === "function";
+      if (!migratingTool && (task.version !== definition.version || row.kind === "pi.tool" && schema === durableSchema)) {
+        reject("Unsupported task definition in the source store.");
+      }
       const { status, checkpoint } = task.state;
       if (status !== "terminal" && status !== "completing" &&
           (!object(checkpoint) || typeof checkpoint.phase !== "string" || !Object.hasOwn(definition.phases, checkpoint.phase))) {
         reject("Unsupported task phase in the source store.");
       }
     }
-  }));
+  }, true));
 }
 
 export async function makeSnapshot(runtime: string, dir: string, snapshot: string) {

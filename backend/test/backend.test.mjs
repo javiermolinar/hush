@@ -180,11 +180,12 @@ test("native catalog search finds OpenRouter beyond the first 64 models with onl
   const list = async (params = {}) => ok(await connection.send("ext.modelCatalog.list", { threadId, ...params }));
   const base = await list();
   assert.equal(base.models.length, 64);
-  assert.ok(base.models.every(row => row.provider !== "openrouter"), "fixture must crowd OpenRouter out of the default page");
   assert.deepEqual(await list({ query: "  " }), base);
   const queried = await list({ query: "  OpEnRoUtEr " });
   assert.equal(queried.models.length, 64);
   assert.ok(queried.models.every(row => row.provider === "openrouter" && row.available && row.reason === null));
+  const listed = new Set(base.models.filter(row => row.provider === "openrouter").map(row => row.modelId));
+  assert.ok(queried.models.some(row => !listed.has(row.modelId)), "search must reach models omitted by the default page");
   assert.deepEqual(queried.current, base.current);
   assert.deepEqual(queried.default, base.default);
   assert.deepEqual((await list({ query: "no-fixture-model-matches-this" })).models, []);

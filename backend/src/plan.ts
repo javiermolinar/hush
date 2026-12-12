@@ -559,7 +559,7 @@ export class Plans implements PlanHost {
       worktree?: ExecutionWorkspace) {
     const owner = target.id, threadId = String(owner);
     await configure(tx, owner, this.runs.agent);
-    const submission = await target.submit(tx, { type: "input", whenBusy: worktree ? "reject" : "followUp",
+    const submission = await target.admit(tx, { type: "input", whenBusy: worktree ? "reject" : "followUp",
       content: runPrompt(planId, head, plan, stepIds, !!worktree), ...(worktree && { requestId: threadStartRequest }),
       entry: { kind: planChatKind, data: { planId, revision: plan.revision, timestampMs: Date.now(), text: runHeading(plan, stepIds.length) } } });
     // A new worktree thread's first turn runs in the checkout it was created with.

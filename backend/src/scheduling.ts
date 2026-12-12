@@ -170,7 +170,7 @@ export class Scheduling implements SchedulesHost {
           }
           if (await foregroundBusy?.(tx, targetId)) return { status: "sleeping", checkpoint: phase, until: now + 500 };
           if (!record.requestId || !record.text) throw new Error("Incomplete occurrence");
-          const submission = await target.submit(tx, { type: "input", whenBusy: "followUp",
+          const submission = await target.admit(tx, { type: "input", whenBusy: "followUp",
             requestId: record.requestId, content: record.text, notify: { taskId: runtime.taskId, key: settled } });
           row.submissionId = String(submission);
           row.state = "admitted";

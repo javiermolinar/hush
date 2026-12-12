@@ -1,13 +1,15 @@
 component	version	terms for this text	source	verbatim text (or identified excerpt)
 @anthropic-ai/sdk	0.129.0	MIT	node_modules/@anthropic-ai/sdk/LICENSE	texts/8bf96984ff8bcfae7e48cae76a529e8a25317ba9e02abf7fd3cc64fdf95657a6.txt
-@earendil-works/chord	1.6.0	MIT	https://raw.githubusercontent.com/earendil-works/pi/v1.6.0/LICENSE	texts/0457f5bcec3b3b211605dfb5d1a49042fd638f3686a410fe099c24a25af13c48.txt
-@earendil-works/pi-ai	1.6.0	MIT	https://raw.githubusercontent.com/earendil-works/pi/v1.6.0/LICENSE	texts/0457f5bcec3b3b211605dfb5d1a49042fd638f3686a410fe099c24a25af13c48.txt
-@earendil-works/pi-codemode	1.6.0	MIT	https://raw.githubusercontent.com/earendil-works/pi/v1.6.0/LICENSE	texts/0457f5bcec3b3b211605dfb5d1a49042fd638f3686a410fe099c24a25af13c48.txt
-@earendil-works/pi-durable	1.6.0	MIT	https://raw.githubusercontent.com/earendil-works/pi/v1.6.0/LICENSE	texts/0457f5bcec3b3b211605dfb5d1a49042fd638f3686a410fe099c24a25af13c48.txt
-@earendil-works/pi-schema	1.6.0	MIT	https://raw.githubusercontent.com/earendil-works/pi/v1.6.0/LICENSE	texts/0457f5bcec3b3b211605dfb5d1a49042fd638f3686a410fe099c24a25af13c48.txt
-@earendil-works/pi-schema upstream third-party material	1.6.0	MIT	node_modules/@earendil-works/pi-schema/THIRD_PARTY_NOTICES/typebox-LICENSE	texts/e8a7cc256941a26ba8234f04390165243a4d42f74fd6491934140605bf7eae2d.txt
-@earendil-works/pi-telemetry	1.6.0	MIT	https://raw.githubusercontent.com/earendil-works/pi/v1.6.0/LICENSE	texts/0457f5bcec3b3b211605dfb5d1a49042fd638f3686a410fe099c24a25af13c48.txt
-@google/genai	2.32.0	Apache-2.0	node_modules/@google/genai/LICENSE	texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt
+@earendil-works/chord	1.10.0	MIT	https://raw.githubusercontent.com/earendil-works/pi/v1.10.0/LICENSE	texts/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt
+@earendil-works/pi pre-transfer attribution	1.6.0 upstream	MIT	https://raw.githubusercontent.com/earendil-works/pi/v1.6.0/LICENSE	texts/0457f5bcec3b3b211605dfb5d1a49042fd638f3686a410fe099c24a25af13c48.txt
+@earendil-works/pi-ai	1.10.0	MIT	https://raw.githubusercontent.com/earendil-works/pi/v1.10.0/LICENSE	texts/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt
+@earendil-works/pi-codemode	1.10.0	MIT	https://raw.githubusercontent.com/earendil-works/pi/v1.10.0/LICENSE	texts/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt
+@earendil-works/pi-durable	1.10.0	MIT	https://raw.githubusercontent.com/earendil-works/pi/v1.10.0/LICENSE	texts/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt
+@earendil-works/pi-schema	1.10.0	MIT	https://raw.githubusercontent.com/earendil-works/pi/v1.10.0/LICENSE	texts/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt
+@earendil-works/pi-schema upstream third-party material	1.10.0	MIT	node_modules/@earendil-works/pi-schema/THIRD_PARTY_NOTICES/typebox-LICENSE	texts/e8a7cc256941a26ba8234f04390165243a4d42f74fd6491934140605bf7eae2d.txt
+@earendil-works/pi-telemetry	1.10.0	MIT	https://raw.githubusercontent.com/earendil-works/pi/v1.10.0/LICENSE	texts/4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7.txt
+@google/genai	3.6.1	Apache-2.0	node_modules/@google/genai/LICENSE	texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt
+@google/genai bundled TypeScript helpers	3.6.1	0BSD	node_modules/@google/genai/dist/node/index.mjs	texts/7d957c411129d6f980f14891d64886f65bed46aae51ad564a40847124e17420c.txt
 @stablelib/base64	1.0.1	MIT	node_modules/@stablelib/base64/LICENSE	texts/1605b77bebe018db1fc27bd22fbcdeed1335c617937a124299a8b042b42b0fb6.txt
 Emscripten emmalloc dual-license text (MIT selection)	3.1.51 reference	MIT	https://raw.githubusercontent.com/emscripten-core/emscripten/3.1.51/LICENSE	texts/620a78084fc7ca97c0b5dea9abf891f3ffcadfdbf305276f099c9c4e12fc1d86.txt
 Go stdlib vendor golang.org/x/crypto	1.27.4	BSD-3-Clause	src/vendor/golang.org/x/crypto/LICENSE	texts/911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad.txt
@@ -189,7 +191,7 @@ miniz_oxide	0.7.4	Zlib (alternative)	https://static.crates.io/crates/miniz_oxide
 miniz_oxide	0.8.0	Apache-2.0	Crates.io miniz_oxide-0.8.0/LICENSE-APACHE.md	texts/0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594.txt
 miniz_oxide	0.8.0	MIT	Crates.io miniz_oxide-0.8.0/LICENSE	texts/e190940e8ad3cdd4fca962a6508ed6865d589d314b1cb055f86000e124b88d8d.txt
 miniz_oxide	0.8.0	MIT	Crates.io miniz_oxide-0.8.0/LICENSE-MIT.md	texts/e190940e8ad3cdd4fca962a6508ed6865d589d314b1cb055f86000e124b88d8d.txt
-models.dev catalog data (via Pi AI)	Pi 1.6.0	MIT	https://raw.githubusercontent.com/anomalyco/models.dev/b1cd59dd94d68f5caaaad01ae8b74bdc8a5044ed/LICENSE	texts/dc2dc41c9fea2fd3c41c21c6f484844cab367800b88ff24781f980ad3a9d160a.txt
+models.dev catalog data (via Pi AI)	Pi 1.10.0	MIT	https://raw.githubusercontent.com/anomalyco/models.dev/8a9d20dad1648b1f433529d46389b699915b78aa/LICENSE	texts/dc2dc41c9fea2fd3c41c21c6f484844cab367800b88ff24781f980ad3a9d160a.txt
 ms	2.1.3	MIT	node_modules/ms/license.md	texts/1662fae9b5314d11cf51284e2dcd1f006a354f7343f08712a730fcff9a359801.txt
 nalgebra	0.30.1	BSD-3-Clause	Crates.io nalgebra-0.30.1/LICENSE	texts/86ae51c591e742d80ce56823d35e2e176b53e38a99bd8499c85dae31ef4fe1f7.txt
 ncurses terminfo-derived code/data (via xo/terminfo)	6.3	ncurses	https://raw.githubusercontent.com/mirror/ncurses/v6.3/COPYING	texts/87a4c4442337b8968ef956031c406b74f9cb7149b7ba87311bdaba534816201c.txt

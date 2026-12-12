@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { npmContributors, npmPackageName } from '../../backend/npm-inputs.mjs';
 
 const [install, os] = process.argv.slice(2);
 assert.ok(install && ['linux', 'darwin'].includes(os));
@@ -36,31 +37,34 @@ for (const row of rows) {
 assert.deepEqual(readdirSync(join(notices, 'texts')).sort(), [...texts].sort().map(h => `${h}.txt`));
 const indexed = new Set(rows.map(([name, version]) => `${name}@${version}`));
 const lock = read('package-lock.json');
-assert.equal(sha(lock), '746712bf2300b2b900201c5dfd3132517cca4489e48d9d42ddc7f0ecd3160f66', 'refresh attribution for a changed npm lock');
+const lockHash = sha(lock);
+assert.equal(lockHash, 'f3663155d63c5a355efed99d13fe3ef6504fc5c696c6b39c0c07a44c04197d8f', 'refresh attribution for a changed npm lock');
 const pkgs = JSON.parse(lock).packages;
 const piOnly = /(?:^|\/)node_modules\/(?:@earendil-works\/pi-(?:coding-agent|tui|mcp)|@modelcontextprotocol\/sdk)(?:\/|$)/;
 assert.ok(!Object.keys(pkgs).some(path => piOnly.test(path)), 'Pi CLI dependencies present in the lockfile');
-const audited = new Set();
-for (const [name, version, terms, , path, integrity] of table(read(join(root, 'embedded-npm-lock.tsv')))) {
-  assert.equal(pkgs[path]?.integrity, integrity, path);
-  assert.equal(pkgs[path].version, version, path);
-  assert.equal(pkgs[path].license, terms, path);
-  assert.ok(indexed.has(`${name}@${version}`), `missing license: ${name}@${version}`);
-  audited.add(path);
-}
 const input = JSON.parse(read('dist/hush-backend-inputs.json'));
-const contributing = new Set(['node_modules/quickjs-wasi']); // embedded explicitly
+assert.equal(input.npmLockSha256, lockHash, 'bundle metadata is out of sync with package-lock.json');
 for (const meta of [input.main, input.image, input.codemode]) {
   assert.ok(!Object.keys(meta.inputs).some(path => piOnly.test(path) || path.startsWith('backend/compat/')),
     'Pi compatibility inputs present in the bundle');
-  for (const output of Object.values(meta.outputs)) {
-    for (const [path, { bytesInOutput }] of Object.entries(output.inputs)) {
-      const m = /^(.*node_modules\/(?:@[^/]+\/)?[^/]+)\//.exec(path);
-      if (bytesInOutput && m) contributing.add(m[1]);
-    }
-  }
 }
-assert.deepEqual([...contributing].sort(), [...audited].sort(), 'npm byte contributors changed');
+const contributing = npmContributors(input);
+const audited = new Set();
+for (const row of table(read(join(root, 'embedded-npm-lock.tsv')))) {
+  assert.equal(row.length, 6, row.join('\t'));
+  const [name, version, terms, outputs, path, integrity] = row;
+  assert.ok(!audited.has(path), `duplicate inventory row: ${path}`);
+  assert.equal(name, npmPackageName(path), path);
+  assert.equal(pkgs[path]?.integrity, integrity, path);
+  assert.equal(pkgs[path].version, version, path);
+  assert.equal(pkgs[path].license, terms, path);
+  const contributor = contributing.get(path);
+  assert.ok(contributor, `not an npm byte contributor: ${path}`);
+  assert.equal([...contributor.outputs].sort().join(','), outputs, `npm output labels changed: ${path}`);
+  assert.ok(indexed.has(`${name}@${version}`), `missing license: ${name}@${version}`);
+  audited.add(path);
+}
+assert.deepEqual([...contributing.keys()].sort(), [...audited].sort(), 'npm byte contributors changed');
 
 const bundle = read('dist/hush-backend.mjs');
 const pack = read('dist/hush-backend.mjs.wasm-pack');
@@ -82,7 +86,9 @@ for (const name of ['photon', 'quickjs']) {
   assert.equal(offset, packEnd);
   assert.ok(length > 0 && Number.isSafeInteger(length) && offset + length <= pack.length);
   packEnd += length;
-  assert.equal(sha(pack.subarray(offset, packEnd)), sha256);
+  const payload = pack.subarray(offset, packEnd);
+  assert.equal(sha(payload), sha256);
+  if (name === 'quickjs') assert.equal(sha(read(input.quickjsWasmPath)), sha256, 'the resolved QuickJS source must match the packed asset');
   assert.ok(bundle.includes(sha256), 'backend identity must bind each WASM asset');
   assert.ok(!embeddedWasm.has(sha256), 'lazy WASM must not be inlined');
   embeddedWasm.add(sha256);

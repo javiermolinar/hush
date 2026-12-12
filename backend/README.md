@@ -43,11 +43,12 @@ for titles, managed worktrees, schedules and checkpoints.
 
 ## Pi Durable references
 
-Use the pinned [spec](https://github.com/earendil-works/pi/blob/v1.6.0/packages/durable/docs/spec.md)
-as the authority on Durable behavior. See the [README](https://github.com/earendil-works/pi/blob/v1.6.0/packages/durable/README.md)
-for concepts and APIs, and the [changelog](https://github.com/earendil-works/pi/blob/v1.6.0/packages/durable/CHANGELOG.md)
+Use the pinned [spec](https://github.com/earendil-works/pi/blob/v1.10.0/packages/durable/docs/spec.md)
+as the authority on Durable behavior. See the [README](https://github.com/earendil-works/pi/blob/v1.10.0/packages/durable/README.md)
+for concepts and APIs, and the [changelog](https://github.com/earendil-works/pi/blob/v1.10.0/packages/durable/CHANGELOG.md)
 for version changes. `node_modules/@earendil-works/pi-durable/` includes the matching README and changelog
-after dependency setup. Update the links when bumping the pin.
+after dependency setup. Follow the [Pi upgrade workflow](../CONTRIBUTING.md#upgrade-pi-dependencies)
+when changing the pin.
 
 ## Standalone store compatibility and restore
 
@@ -58,7 +59,10 @@ reserves the inode. **Never open the alias in SQLite.** The database header
 carries `application_id` `0x48555348` (`HUSH`), separate from Durable's schema.
 Hush checks this binding under the writer lock, before SQLite opens history or
 Hush removes a stale socket. It does not adopt a Pi database, a bare SQLite
-file, or an incomplete bootstrap. There is no automatic upgrade.
+file, or an incomplete bootstrap. Hush does not automatically change the store
+profile format. Pi Durable 1.10.0 migrates its own SQLite schema from 2 to 3 on
+open. Back up the quiesced runtime before the first start with the new backend;
+older backends cannot reopen the migrated database.
 
 To keep using an existing format-1 store with the current backend, add
 `"allowLegacyStore": true` to the private backend-host `~/.hush/settings.json`
@@ -70,10 +74,10 @@ incompatible store is still refused. The original format, store ID and generatio
 stay the same; this is not a cutover or a guarantee that older builds can handle
 work written by the current backend. Fresh stores still use format 2.
 
-The managed cutover implementation has this compatibility matrix. `hush store
-inspect` reports the exact target bundle SHA-256 and the on-disk phase; compare
-that SHA-256 with the current candidate's release evidence. This is an
-implementation matrix, not an independently verified release claim.
+The operator runbook describes the managed cutover between these pinned builds.
+`hush store inspect` reports the exact target bundle SHA-256 and the on-disk
+phase; compare that SHA-256 with the release evidence. An upgraded backend is
+not a substitute for that target and cannot open a store bound to its gate.
 
 | Source build | Target build | Runtime and scope |
 | --- | --- | --- |
@@ -125,7 +129,7 @@ still targets `openai-codex` for all three commands.
 | `radius` | Radius public gateway: browser or device code |
 | `xai` | xAI (Grok): device code |
 
-These are the built-in OAuth flows from Pi AI 1.6.0. Configure API keys and other
+These are the OAuth flows Hush exposes from the bundled Pi AI. Configure API keys and other
 credentials separately on the backend host. Standalone `models.json` supports
 `providers` with a built-in provider ID, or custom chat models using a Pi AI API
 and an HTTP(S) endpoint. A provider-level `api` applies only to entries in `models`;

@@ -337,7 +337,7 @@ export class Subagents implements SubagentsHost {
       if (!ledger) return;
       const pending = ledger.workers.slice(ledger.merged ?? 0).filter(row => row.owner !== undefined);
       if (!pending.length) return;
-      return { tasks: [hookTask(merge, { turn, workers: pending.map(row => row.task), upTo: ledger.workers.length })] };
+      return { kind: "tasks", tasks: [hookTask(merge, { turn, workers: pending.map(row => row.task), upTo: ledger.workers.length })] };
     } });
     return defineExtension({ name: "hush-subagents", tools: [tool], tasks: [this.#worker, this.#merge], hooks: [onYield] });
   }
@@ -365,7 +365,7 @@ export class Subagents implements SubagentsHost {
           // Clients show only lines Hush writes, so a worker's log cannot
           // pose as another result. The logs stay in the model's copy.
           const display = ["Subagent results", ...workers.map((id, i) => `Subagent ${id} · ${parts[i]!.status}`)].join("\n");
-          if (parent) await parent.submit(tx, { type: "write", entry: { kind: subagentResultsKind,
+          if (parent) await parent.admit(tx, { type: "write", entry: { kind: subagentResultsKind,
             data: { text: display, workers: workers.map(String), timestampMs: now },
             model: [{ role: "user", content: [{ type: "text", text }], timestamp: now }] } });
           ledger.merged = Math.max(ledger.merged ?? 0, upTo);
@@ -476,7 +476,7 @@ export class Subagents implements SubagentsHost {
           // Opening the child does not authorize submitting the prompt later.
           const failure = await this.#workspaceFailure(input, runtime.signal);
           if (failure) return failure;
-          const submission = await child.submit(tx, { type: "input", content: input.prompt, requestId: childKey(task.id),
+          const submission = await child.admit(tx, { type: "input", content: input.prompt, requestId: childKey(task.id),
             whenBusy: "reject", notify: { taskId: task.id, key: settledKey } });
           row.submission = submission;
           return { status: "sleeping", signals: [SubmissionSettled.key(settledKey)],

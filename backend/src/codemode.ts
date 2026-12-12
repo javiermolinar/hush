@@ -41,7 +41,7 @@ const inspectFile = defineTool({
   },
 });
 
-const discovery = new Set(["searchTools", "describeTool", "describeNamespace"]);
+const discovery = new Set(["api", "searchTools", "describeTool", "describeNamespace"]);
 class WorkspaceSandbox extends CodemodeSandbox {
   override start(code: string, options: CodemodeRunOptions) {
     const run = super.start(code, { ...options, onCall(call) {
