@@ -1,6 +1,6 @@
 import { chmod, lstat, open } from "node:fs/promises";
 import { join } from "node:path";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { metricsName, sidecars } from "./profile.js";
 import { workspaceId, workspaceIdentity, workspaceName } from "./workspace-identity.js";
 
@@ -360,6 +360,14 @@ export interface MetricsSummary {
   escalatedRate: number | null;
   abortedRate: number | null;
   rewoundRate: number | null;
+}
+
+export interface ConversationMetricsProgress {
+  conversationId: number;
+  maxSubmissionId: number;
+  maxTurnIndex: number;
+  hasUnsettledRun: boolean;
+  maxEntryId: number;
 }
 
 export interface OpenMetricsStoreOptions {
@@ -778,31 +786,37 @@ function buildGenerationWhere(filter: MetricsFilter | undefined): { sql: string;
   return { sql: clauses.length ? "WHERE " + clauses.join(" AND ") : "", params };
 }
 
+const MAX_DYNAMIC_STATEMENTS = 64;
+
 export class MetricsStore {
   readonly #db: DatabaseSync;
+  readonly #stmtGetMeta: StatementSync;
+  readonly #stmtSetBackfillWatermark: StatementSync;
+  readonly #stmtUpsertRun: StatementSync;
+  readonly #stmtUpsertGeneration: StatementSync;
+  readonly #stmtUpsertGenerationTiming: StatementSync;
+  readonly #stmtGetRun: StatementSync;
+  readonly #stmtGetGeneration: StatementSync;
+  readonly #stmtGetLatestRun: StatementSync;
+  readonly #stmtGetLatestRunBefore: StatementSync;
+  readonly #stmtMarkRunAborted: StatementSync;
+  readonly #stmtMarkRunRewound: StatementSync;
+  readonly #stmtMarkConvRunsRewound: StatementSync;
+  readonly #stmtGetRunModel: StatementSync;
+  readonly #stmtUpdateNextTurnSwitch: StatementSync;
+  readonly #stmtListWorkspaceKeys: StatementSync;
+  readonly #stmtConvRunProgress: StatementSync;
+  readonly #stmtConvGenProgress: StatementSync;
+  readonly #stmtConvLatestModelRun: StatementSync;
+  readonly #stmtUpdateRunSourceBySubmission: StatementSync;
+  readonly #dynamicStmts = new Map<string, StatementSync>();
   #closed = false;
 
   constructor(db: DatabaseSync, public readonly path: string, public readonly storeId: string) {
     this.#db = db;
-  }
-
-  getMeta(): MetricsMeta {
-    const row = this.#db.prepare("SELECT schema_version, store_id, backfill_watermark, updated_at FROM meta WHERE singleton = 1").get() as
-      { schema_version: number; store_id: string; backfill_watermark: number; updated_at: number };
-    return {
-      schemaVersion: row.schema_version,
-      storeId: row.store_id,
-      backfillWatermark: row.backfill_watermark,
-      updatedAt: row.updated_at,
-    };
-  }
-
-  setBackfillWatermark(watermark: number): void {
-    this.#db.prepare("UPDATE meta SET backfill_watermark = ?, updated_at = ? WHERE singleton = 1").run(watermark, Date.now());
-  }
-
-  upsertRun(run: RunRecordInput): void {
-    this.#db.prepare(`
+    this.#stmtGetMeta = db.prepare("SELECT schema_version, store_id, backfill_watermark, updated_at FROM meta WHERE singleton = 1");
+    this.#stmtSetBackfillWatermark = db.prepare("UPDATE meta SET backfill_watermark = ?, updated_at = ? WHERE singleton = 1");
+    this.#stmtUpsertRun = db.prepare(`
       INSERT INTO runs (
         run_id, conversation_id, parent_conversation_id, is_subagent, run_source, submission_id,
         workspace_key, workspace_name, cwd, started_at, ended_at, duration_ms,
@@ -873,7 +887,204 @@ export class MetricsStore {
         next_provider = COALESCE(excluded.next_provider, runs.next_provider),
         next_model_id = COALESCE(excluded.next_model_id, runs.next_model_id),
         next_thinking_level = COALESCE(excluded.next_thinking_level, runs.next_thinking_level)
-    `).run(
+    `);
+    this.#stmtUpsertGeneration = db.prepare(`
+      INSERT INTO generations (
+        generation_id, run_id, conversation_id, entry_id, workspace_key, call_kind,
+        provider, model_id, thinking_level, stop_reason, attempt, is_rate_limit_retry,
+        started_at, ttft_ms, duration_ms, context_tokens,
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, reasoning_tokens, total_tokens,
+        cost_input_usd, cost_output_usd, cost_cache_read_usd, cost_cache_write_usd, cost_usd, cost_is_billed
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?
+      )
+      ON CONFLICT(generation_id) DO UPDATE SET
+        run_id = COALESCE(excluded.run_id, generations.run_id),
+        entry_id = COALESCE(excluded.entry_id, generations.entry_id),
+        workspace_key = CASE WHEN excluded.workspace_key != '' THEN excluded.workspace_key ELSE generations.workspace_key END,
+        call_kind = excluded.call_kind,
+        provider = CASE WHEN excluded.provider != '' THEN excluded.provider ELSE generations.provider END,
+        model_id = CASE WHEN excluded.model_id != '' THEN excluded.model_id ELSE generations.model_id END,
+        thinking_level = excluded.thinking_level,
+        stop_reason = COALESCE(excluded.stop_reason, generations.stop_reason),
+        attempt = MAX(generations.attempt, excluded.attempt),
+        is_rate_limit_retry = MAX(generations.is_rate_limit_retry, excluded.is_rate_limit_retry),
+        started_at = MIN(generations.started_at, excluded.started_at),
+        ttft_ms = COALESCE(excluded.ttft_ms, generations.ttft_ms),
+        duration_ms = COALESCE(excluded.duration_ms, generations.duration_ms),
+        context_tokens = COALESCE(excluded.context_tokens, generations.context_tokens),
+        input_tokens = excluded.input_tokens,
+        output_tokens = excluded.output_tokens,
+        cache_read_tokens = excluded.cache_read_tokens,
+        cache_write_tokens = excluded.cache_write_tokens,
+        cache_write_1h_tokens = excluded.cache_write_1h_tokens,
+        reasoning_tokens = excluded.reasoning_tokens,
+        total_tokens = excluded.total_tokens,
+        cost_input_usd = excluded.cost_input_usd,
+        cost_output_usd = excluded.cost_output_usd,
+        cost_cache_read_usd = excluded.cost_cache_read_usd,
+        cost_cache_write_usd = excluded.cost_cache_write_usd,
+        cost_usd = excluded.cost_usd,
+        cost_is_billed = MAX(generations.cost_is_billed, excluded.cost_is_billed)
+    `);
+    this.#stmtUpsertGenerationTiming = db.prepare(`
+      INSERT INTO generations (
+        generation_id, run_id, conversation_id, entry_id, workspace_key, call_kind,
+        provider, model_id, thinking_level, stop_reason, attempt, is_rate_limit_retry,
+        started_at, ttft_ms, duration_ms, context_tokens,
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, reasoning_tokens, total_tokens,
+        cost_input_usd, cost_output_usd, cost_cache_read_usd, cost_cache_write_usd, cost_usd, cost_is_billed
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?
+      )
+      ON CONFLICT(generation_id) DO UPDATE SET
+        run_id = COALESCE(generations.run_id, excluded.run_id),
+        entry_id = COALESCE(generations.entry_id, excluded.entry_id),
+        workspace_key = CASE WHEN generations.workspace_key != '' THEN generations.workspace_key ELSE excluded.workspace_key END,
+        provider = CASE WHEN generations.provider != '' THEN generations.provider ELSE excluded.provider END,
+        model_id = CASE WHEN generations.model_id != '' THEN generations.model_id ELSE excluded.model_id END,
+        thinking_level = CASE WHEN generations.thinking_level != 'off' THEN generations.thinking_level ELSE excluded.thinking_level END,
+        stop_reason = COALESCE(generations.stop_reason, excluded.stop_reason),
+        attempt = MAX(generations.attempt, excluded.attempt),
+        is_rate_limit_retry = MAX(generations.is_rate_limit_retry, excluded.is_rate_limit_retry),
+        started_at = MIN(generations.started_at, excluded.started_at),
+        ttft_ms = COALESCE(excluded.ttft_ms, generations.ttft_ms),
+        duration_ms = COALESCE(excluded.duration_ms, generations.duration_ms)
+    `);
+    this.#stmtGetRun = db.prepare("SELECT * FROM runs WHERE run_id = ?");
+    this.#stmtGetGeneration = db.prepare("SELECT * FROM generations WHERE generation_id = ?");
+    this.#stmtGetLatestRun = db.prepare("SELECT * FROM runs WHERE conversation_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1");
+    this.#stmtGetLatestRunBefore = db.prepare("SELECT * FROM runs WHERE conversation_id = ? AND started_at < ? ORDER BY started_at DESC, rowid DESC LIMIT 1");
+    this.#stmtMarkRunAborted = db.prepare("UPDATE runs SET aborted = 1 WHERE run_id = ?");
+    this.#stmtMarkRunRewound = db.prepare("UPDATE runs SET rewound = 1 WHERE run_id = ?");
+    this.#stmtMarkConvRunsRewound = db.prepare("UPDATE runs SET rewound = 1 WHERE conversation_id = ? AND started_at >= ?");
+    this.#stmtGetRunModel = db.prepare("SELECT provider, model_id, thinking_level FROM runs WHERE run_id = ?");
+    this.#stmtUpdateNextTurnSwitch = db.prepare(`
+      UPDATE runs
+      SET switched_next_turn = ?, next_provider = ?, next_model_id = ?, next_thinking_level = ?
+      WHERE run_id = ?
+    `);
+    this.#stmtListWorkspaceKeys = db.prepare(`
+      SELECT workspace_key FROM runs WHERE workspace_key != ''
+      UNION
+      SELECT workspace_key FROM generations WHERE workspace_key != ''
+    `);
+    this.#stmtConvRunProgress = db.prepare(`
+      SELECT
+        conversation_id,
+        MAX(COALESCE(submission_id, 0)) AS max_submission_id,
+        MAX(turn_index) AS max_turn_index,
+        MAX(CASE WHEN settlement IS NULL THEN 1 ELSE 0 END) AS has_unsettled
+      FROM runs
+      GROUP BY conversation_id
+    `);
+    this.#stmtConvGenProgress = db.prepare(`
+      SELECT
+        conversation_id,
+        MAX(COALESCE(entry_id, 0)) AS max_entry_id
+      FROM generations
+      GROUP BY conversation_id
+    `);
+    this.#stmtConvLatestModelRun = db.prepare(`
+      SELECT run_id, provider, model_id, thinking_level
+      FROM runs
+      WHERE conversation_id = ? AND provider != '' AND model_id != ''
+      ORDER BY turn_index DESC, started_at DESC, rowid DESC
+      LIMIT 1
+    `);
+    this.#stmtUpdateRunSourceBySubmission = db.prepare(
+      "UPDATE runs SET run_source = ? WHERE submission_id = ? AND is_subagent = 0 AND run_source != ?",
+    );
+  }
+
+  #prepareCached(sql: string): StatementSync {
+    const cached = this.#dynamicStmts.get(sql);
+    if (cached) return cached;
+    if (this.#dynamicStmts.size >= MAX_DYNAMIC_STATEMENTS) {
+      const oldest = this.#dynamicStmts.keys().next().value;
+      if (oldest !== undefined) this.#dynamicStmts.delete(oldest);
+    }
+    const stmt = this.#db.prepare(sql);
+    this.#dynamicStmts.set(sql, stmt);
+    return stmt;
+  }
+
+  getMeta(): MetricsMeta {
+    const row = this.#stmtGetMeta.get() as
+      { schema_version: number; store_id: string; backfill_watermark: number; updated_at: number };
+    return {
+      schemaVersion: row.schema_version,
+      storeId: row.store_id,
+      backfillWatermark: row.backfill_watermark,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  setBackfillWatermark(watermark: number): void {
+    this.#stmtSetBackfillWatermark.run(watermark, Date.now());
+  }
+
+  getConversationProgress(): Map<number, ConversationMetricsProgress> {
+    const out = new Map<number, ConversationMetricsProgress>();
+    const runRows = this.#stmtConvRunProgress.all() as Array<{
+      conversation_id: number;
+      max_submission_id: number;
+      max_turn_index: number;
+      has_unsettled: number;
+    }>;
+    for (const row of runRows) {
+      out.set(row.conversation_id, {
+        conversationId: row.conversation_id,
+        maxSubmissionId: row.max_submission_id,
+        maxTurnIndex: row.max_turn_index,
+        hasUnsettledRun: row.has_unsettled === 1,
+        maxEntryId: 0,
+      });
+    }
+    const genRows = this.#stmtConvGenProgress.all() as Array<{
+      conversation_id: number;
+      max_entry_id: number;
+    }>;
+    for (const row of genRows) {
+      const existing = out.get(row.conversation_id);
+      if (existing) {
+        existing.maxEntryId = row.max_entry_id;
+      }
+    }
+    return out;
+  }
+
+  hasRunWithSource(submissionId: number, runSource: RunSource): boolean {
+    const row = this.#prepareCached(
+      "SELECT 1 AS hit FROM runs WHERE submission_id = ? AND is_subagent = 0 AND run_source = ? LIMIT 1",
+    ).get(submissionId, runSource) as { hit: number } | undefined;
+    return row !== undefined;
+  }
+
+  getLatestModelRunForConversation(
+    conversationId: number,
+  ): { runId: string; provider: string; modelId: string; thinkingLevel: string } | undefined {
+    const row = this.#stmtConvLatestModelRun.get(conversationId) as
+      { run_id: string; provider: string; model_id: string; thinking_level: string } | undefined;
+    return row
+      ? { runId: row.run_id, provider: row.provider, modelId: row.model_id, thinkingLevel: row.thinking_level }
+      : undefined;
+  }
+
+  updateRunSourceBySubmission(submissionId: number, runSource: RunSource): boolean {
+    return Number(this.#stmtUpdateRunSourceBySubmission.run(runSource, submissionId, runSource).changes) > 0;
+  }
+
+  upsertRun(run: RunRecordInput): void {
+    this.#stmtUpsertRun.run(
       run.runId,
       run.conversationId,
       run.parentConversationId ?? null,
@@ -928,49 +1139,7 @@ export class MetricsStore {
   }
 
   upsertGeneration(gen: GenerationRecordInput): void {
-    this.#db.prepare(`
-      INSERT INTO generations (
-        generation_id, run_id, conversation_id, entry_id, workspace_key, call_kind,
-        provider, model_id, thinking_level, stop_reason, attempt, is_rate_limit_retry,
-        started_at, ttft_ms, duration_ms, context_tokens,
-        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, reasoning_tokens, total_tokens,
-        cost_input_usd, cost_output_usd, cost_cache_read_usd, cost_cache_write_usd, cost_usd, cost_is_billed
-      ) VALUES (
-        ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?
-      )
-      ON CONFLICT(generation_id) DO UPDATE SET
-        run_id = COALESCE(excluded.run_id, generations.run_id),
-        entry_id = COALESCE(excluded.entry_id, generations.entry_id),
-        workspace_key = CASE WHEN excluded.workspace_key != '' THEN excluded.workspace_key ELSE generations.workspace_key END,
-        call_kind = excluded.call_kind,
-        provider = CASE WHEN excluded.provider != '' THEN excluded.provider ELSE generations.provider END,
-        model_id = CASE WHEN excluded.model_id != '' THEN excluded.model_id ELSE generations.model_id END,
-        thinking_level = excluded.thinking_level,
-        stop_reason = COALESCE(excluded.stop_reason, generations.stop_reason),
-        attempt = MAX(generations.attempt, excluded.attempt),
-        is_rate_limit_retry = MAX(generations.is_rate_limit_retry, excluded.is_rate_limit_retry),
-        started_at = MIN(generations.started_at, excluded.started_at),
-        ttft_ms = COALESCE(excluded.ttft_ms, generations.ttft_ms),
-        duration_ms = COALESCE(excluded.duration_ms, generations.duration_ms),
-        context_tokens = COALESCE(excluded.context_tokens, generations.context_tokens),
-        input_tokens = excluded.input_tokens,
-        output_tokens = excluded.output_tokens,
-        cache_read_tokens = excluded.cache_read_tokens,
-        cache_write_tokens = excluded.cache_write_tokens,
-        cache_write_1h_tokens = excluded.cache_write_1h_tokens,
-        reasoning_tokens = excluded.reasoning_tokens,
-        total_tokens = excluded.total_tokens,
-        cost_input_usd = excluded.cost_input_usd,
-        cost_output_usd = excluded.cost_output_usd,
-        cost_cache_read_usd = excluded.cost_cache_read_usd,
-        cost_cache_write_usd = excluded.cost_cache_write_usd,
-        cost_usd = excluded.cost_usd,
-        cost_is_billed = MAX(generations.cost_is_billed, excluded.cost_is_billed)
-    `).run(
+    this.#stmtUpsertGeneration.run(
       gen.generationId,
       gen.runId ?? null,
       gen.conversationId,
@@ -1007,34 +1176,7 @@ export class MetricsStore {
   // AssistantEntry-enriched fields (cache_write_1h, reasoning, itemized costs)
   // if the committed entry was projected before the span finished.
   upsertGenerationTiming(gen: GenerationRecordInput): void {
-    this.#db.prepare(`
-      INSERT INTO generations (
-        generation_id, run_id, conversation_id, entry_id, workspace_key, call_kind,
-        provider, model_id, thinking_level, stop_reason, attempt, is_rate_limit_retry,
-        started_at, ttft_ms, duration_ms, context_tokens,
-        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, reasoning_tokens, total_tokens,
-        cost_input_usd, cost_output_usd, cost_cache_read_usd, cost_cache_write_usd, cost_usd, cost_is_billed
-      ) VALUES (
-        ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?
-      )
-      ON CONFLICT(generation_id) DO UPDATE SET
-        run_id = COALESCE(generations.run_id, excluded.run_id),
-        entry_id = COALESCE(generations.entry_id, excluded.entry_id),
-        workspace_key = CASE WHEN generations.workspace_key != '' THEN generations.workspace_key ELSE excluded.workspace_key END,
-        provider = CASE WHEN generations.provider != '' THEN generations.provider ELSE excluded.provider END,
-        model_id = CASE WHEN generations.model_id != '' THEN generations.model_id ELSE excluded.model_id END,
-        thinking_level = CASE WHEN generations.thinking_level != 'off' THEN generations.thinking_level ELSE excluded.thinking_level END,
-        stop_reason = COALESCE(generations.stop_reason, excluded.stop_reason),
-        attempt = MAX(generations.attempt, excluded.attempt),
-        is_rate_limit_retry = MAX(generations.is_rate_limit_retry, excluded.is_rate_limit_retry),
-        started_at = MIN(generations.started_at, excluded.started_at),
-        ttft_ms = COALESCE(excluded.ttft_ms, generations.ttft_ms),
-        duration_ms = COALESCE(excluded.duration_ms, generations.duration_ms)
-    `).run(
+    this.#stmtUpsertGenerationTiming.run(
       gen.generationId,
       gen.runId ?? null,
       gen.conversationId,
@@ -1068,49 +1210,43 @@ export class MetricsStore {
   }
 
   getRun(runId: string): RunRow | undefined {
-    const row = this.#db.prepare("SELECT * FROM runs WHERE run_id = ?").get(runId) as RawRunRow | undefined;
+    const row = this.#stmtGetRun.get(runId) as RawRunRow | undefined;
     return row ? mapRunRow(row) : undefined;
   }
 
   getGeneration(generationId: string): GenerationRow | undefined {
-    const row = this.#db.prepare("SELECT * FROM generations WHERE generation_id = ?").get(generationId) as RawGenerationRow | undefined;
+    const row = this.#stmtGetGeneration.get(generationId) as RawGenerationRow | undefined;
     return row ? mapGenerationRow(row) : undefined;
   }
 
   getLatestRunForConversation(conversationId: number, beforeStartedAt?: number): RunRow | undefined {
     const row = (beforeStartedAt === undefined
-      ? this.#db.prepare("SELECT * FROM runs WHERE conversation_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1").get(conversationId)
-      : this.#db.prepare("SELECT * FROM runs WHERE conversation_id = ? AND started_at < ? ORDER BY started_at DESC, rowid DESC LIMIT 1")
-        .get(conversationId, beforeStartedAt)) as RawRunRow | undefined;
+      ? this.#stmtGetLatestRun.get(conversationId)
+      : this.#stmtGetLatestRunBefore.get(conversationId, beforeStartedAt)) as RawRunRow | undefined;
     return row ? mapRunRow(row) : undefined;
   }
 
   markRunAborted(runId: string): boolean {
-    return Number(this.#db.prepare("UPDATE runs SET aborted = 1 WHERE run_id = ?").run(runId).changes) > 0;
+    return Number(this.#stmtMarkRunAborted.run(runId).changes) > 0;
   }
 
   markRunRewound(runId: string): boolean {
-    return Number(this.#db.prepare("UPDATE runs SET rewound = 1 WHERE run_id = ?").run(runId).changes) > 0;
+    return Number(this.#stmtMarkRunRewound.run(runId).changes) > 0;
   }
 
   markConversationRunsRewound(conversationId: number, fromStartedAt: number): number {
-    return Number(this.#db.prepare("UPDATE runs SET rewound = 1 WHERE conversation_id = ? AND started_at >= ?")
-      .run(conversationId, fromStartedAt).changes);
+    return Number(this.#stmtMarkConvRunsRewound.run(conversationId, fromStartedAt).changes);
   }
 
   recordNextTurnSwitch(
     prevRunId: string,
     next: { provider: string; modelId: string; thinkingLevel: string },
   ): boolean {
-    const prev = this.#db.prepare("SELECT provider, model_id, thinking_level FROM runs WHERE run_id = ?").get(prevRunId) as
+    const prev = this.#stmtGetRunModel.get(prevRunId) as
       { provider: string; model_id: string; thinking_level: string } | undefined;
     if (!prev) return false;
     const changed = prev.provider !== next.provider || prev.model_id !== next.modelId || prev.thinking_level !== next.thinkingLevel;
-    this.#db.prepare(`
-      UPDATE runs
-      SET switched_next_turn = ?, next_provider = ?, next_model_id = ?, next_thinking_level = ?
-      WHERE run_id = ?
-    `).run(
+    this.#stmtUpdateNextTurnSwitch.run(
       changed ? 1 : 0,
       changed ? next.provider : null,
       changed ? next.modelId : null,
@@ -1122,29 +1258,25 @@ export class MetricsStore {
 
   queryRuns(filter?: MetricsFilter): RunRow[] {
     const { sql, params } = buildRunWhere(filter);
-    const rows = this.#db.prepare(`SELECT * FROM runs ${sql} ORDER BY started_at DESC, rowid DESC`).all(...params) as RawRunRow[];
+    const rows = this.#prepareCached(`SELECT * FROM runs ${sql} ORDER BY started_at DESC, rowid DESC`).all(...params) as RawRunRow[];
     return rows.map(mapRunRow);
   }
 
   queryGenerations(filter?: MetricsFilter): GenerationRow[] {
     const { sql, params } = buildGenerationWhere(filter);
-    const rows = this.#db.prepare(`SELECT * FROM generations ${sql} ORDER BY started_at DESC, rowid DESC`).all(...params) as RawGenerationRow[];
+    const rows = this.#prepareCached(`SELECT * FROM generations ${sql} ORDER BY started_at DESC, rowid DESC`).all(...params) as RawGenerationRow[];
     return rows.map(mapGenerationRow);
   }
 
   listWorkspaceKeys(): string[] {
-    const rows = this.#db.prepare(`
-      SELECT workspace_key FROM runs WHERE workspace_key != ''
-      UNION
-      SELECT workspace_key FROM generations WHERE workspace_key != ''
-    `).all() as Array<{ workspace_key: string }>;
+    const rows = this.#stmtListWorkspaceKeys.all() as Array<{ workspace_key: string }>;
     return rows.map(row => row.workspace_key);
   }
 
   listWorkspaces(filter?: MetricsFilter): WorkspaceMetricRow[] {
     const { sql, params } = buildRunWhere(filter);
     const where = sql ? `${sql} AND workspace_key != ''` : "WHERE workspace_key != ''";
-    const rows = this.#db.prepare(`
+    const rows = this.#prepareCached(`
       SELECT
         workspace_key,
         MAX(workspace_name) AS workspace_name,

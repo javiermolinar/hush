@@ -70,7 +70,12 @@ test("directory searches workspace names, titles and committed chat before pagin
     await assert.rejects(list({ ...search, browseAll: true, cursor: first.nextCursor }), { code: "invalid_cursor" });
 
     await append(recent, user(`Recently committed ${phrase}`, 5));
-    assert.deepEqual(ids(await list({ ...search, browseAll: true })), [String(recent.id)], "new chat becomes searchable");
+    const [concurrentA, concurrentB] = await Promise.all([
+      list({ ...search, browseAll: true }),
+      list({ ...search, browseAll: true }),
+    ]);
+    assert.deepEqual(ids(concurrentA), [String(recent.id)], "new chat becomes searchable");
+    assert.deepEqual(ids(concurrentB), [String(recent.id)], "concurrent searches share FTS indexing cleanly");
     await directory.management.archive({ threadId: String(recent.id), archived: true }, signal);
     assert.deepEqual(ids(await list({ ...search, browseAll: true })), [String(old.id)], "archived matches stay hidden");
   } finally {
@@ -115,6 +120,37 @@ test("directory projects a durable future background wake as scheduled", { timeo
     }
     assert.equal(page.threads.find(row => row.id === String(root.id))?.status, "idle");
     assert.equal(page.threads.find(row => row.id === String(thread.id))?.status, "scheduled");
+  } finally {
+    await directory?.close();
+    await h?.close(context);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("concurrent FTS searches wait for in-flight multi-page chat indexing", async () => {
+  const dir = await mkdtemp("/tmp/hush-dir-concurrent-fts-");
+  let h, directory;
+  try {
+    const storage = await openNodeSqliteStorage(join(dir, "history.sqlite"));
+    h = await Harness.open(storage, { models: createModels(), registry: createRegistry() }, context);
+    const root = await h.createConversation({ ownership: { kind: "ownerless" }, agent: { cwd: dir } }, context);
+    // Commit > 16 entries so #indexChat yields across multiple historyBatch pages.
+    for (let i = 0; i < 20; i++) {
+      await h.commit(tx => tx.appendEntry(root.id, {
+        kind: "pi.user",
+        model: [{ role: "user", content: i === 0 ? "needle-from-earliest-page" : `filler entry ${i}`, timestamp: 1000 + i }],
+      }), context);
+    }
+    directory = new ThreadDirectory(h, dir);
+    await directory.ready;
+    const [a, b] = await Promise.all([
+      directory.list({ limit: 10, query: "earliest" }, new AbortController().signal, 2),
+      directory.list({ limit: 10, query: "earliest" }, new AbortController().signal, 2),
+    ]);
+    assert.equal(a.indexing, false);
+    assert.equal(b.indexing, false);
+    assert.deepEqual(a.threads.map(row => row.id), [String(root.id)]);
+    assert.deepEqual(b.threads.map(row => row.id), [String(root.id)]);
   } finally {
     await directory?.close();
     await h?.close(context);

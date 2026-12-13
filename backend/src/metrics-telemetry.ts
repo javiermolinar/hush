@@ -14,9 +14,11 @@ import {
   type ConversationRecord,
   type Cursor,
   type DocumentRecord,
+  type EntryId,
   type EntryRecord,
   type Harness,
   type Storage,
+  type SubmissionId,
   type SubmissionRecord,
   type TaskId,
 } from "@earendil-works/pi-durable";
@@ -32,6 +34,7 @@ import type {
 import {
   resolveWorkspaceSnapshot,
   type CallKind,
+  type ConversationMetricsProgress,
   type MetricsStore,
   type RunSettlement,
   type RunSource,
@@ -41,6 +44,46 @@ import {
 const RATE_LIMIT_PATTERN = /\b429\b|\b529\b|rate[\s_-]?limit|too many requests|overloaded|quota exceeded|resource_exhausted/i;
 const MAX_WORKSPACE_CACHE = 512;
 const MAX_TIMING_CACHE = 2048;
+const MAX_CONV_STATE = 2048;
+const MAX_FAILED_ATTEMPT_TASKS = 512;
+const MAX_FAILED_ATTEMPT_CONVS = 512;
+const MAX_FAILED_ATTEMPTS_PER_KEY = 64;
+const MAX_RUN_SOURCE_OVERRIDES = 2048;
+const MAX_SEEN_PLAN_SUBMISSIONS = 4096;
+const MAX_REWIND_CACHE = 512;
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+type ModelRunRef = {
+  runId: string;
+  provider: string;
+  modelId: string;
+  thinkingLevel: string;
+};
+
+type ConversationWorkspaceInfo = {
+  workspace: WorkspaceSnapshot;
+  cwd: string;
+  isSubagent: boolean;
+  parentConversationId: number | null;
+  rootConversationId: number;
+};
+
+type ConvProjectionState = {
+  settledSubmissionId: number;
+  settledEntryId: number;
+  settledTurnIndex: number;
+  lastModelRun?: ModelRunRef;
+  wsInfo?: ConversationWorkspaceInfo;
+};
 
 export function isRateLimitMessage(message: string | null | undefined): boolean {
   return !!message && RATE_LIMIT_PATTERN.test(message);
@@ -187,8 +230,14 @@ export class MetricsCollector {
   readonly #failedAttemptsByConv = new Map<number, FailedAttemptRecord[]>();
   readonly #workspaceCache = new Map<string, WorkspaceSnapshot>();
   readonly #runSourceOverrides = new Map<number, RunSource>();
-  readonly #rewindsByConv = new Map<number, number[]>();
+  readonly #pendingSourceUpdates = new Map<number, { source: RunSource; threadId?: ConversationId }>();
+  readonly #seenPlanSubmissions = new Set<number>();
+  readonly #rewindsByConv = new Map<number, number>();
+  readonly #convState = new Map<ConversationId, ConvProjectionState>();
+  readonly #forceFullReproject = new Set<ConversationId>();
+  readonly #unsettledConversations = new Set<ConversationId>();
   readonly #pendingConversations = new Set<ConversationId>();
+  #hadProjectionError = false;
 
   #harness?: Harness;
   #storage?: Storage;
@@ -196,6 +245,8 @@ export class MetricsCollector {
   #life = new AbortController();
   #queue: Promise<void> = Promise.resolve();
   #dirtyScheduled = false;
+  #backfillComplete = false;
+  #maxObservedWatermark = 0;
   #closed = false;
 
   constructor(options: MetricsCollectorOptions) {
@@ -291,7 +342,7 @@ export class MetricsCollector {
   }
 
   flush(): Promise<void> {
-    if (this.#pendingConversations.size > 0 && !this.#dirtyScheduled && !this.#closed) {
+    if ((this.#pendingConversations.size > 0 || this.#pendingSourceUpdates.size > 0) && !this.#dirtyScheduled && !this.#closed) {
       this.#scheduleDirtyDrain();
     }
     return this.#queue;
@@ -514,22 +565,51 @@ export class MetricsCollector {
   }
 
   #rememberEntryTiming(entryId: number, aiReq: AiRequestRecord): void {
-    if (this.#entryTimings.size >= MAX_TIMING_CACHE) {
-      const oldest = this.#entryTimings.keys().next().value;
-      if (oldest !== undefined) this.#entryTimings.delete(oldest);
-    }
-    this.#entryTimings.set(entryId, aiReq);
+    setBounded(this.#entryTimings, entryId, aiReq, MAX_TIMING_CACHE);
   }
 
   #recordFailedAttemptInMemory(record: FailedAttemptRecord): void {
     if (record.taskId !== undefined) {
       let list = this.#failedAttemptsByTask.get(record.taskId);
-      if (!list) this.#failedAttemptsByTask.set(record.taskId, list = []);
-      if (!list.some(item => item.generationId === record.generationId)) list.push(record);
+      if (!list) {
+        list = [];
+        setBounded(this.#failedAttemptsByTask, record.taskId, list, MAX_FAILED_ATTEMPT_TASKS);
+      }
+      if (!list.some(item => item.generationId === record.generationId)) {
+        if (list.length >= MAX_FAILED_ATTEMPTS_PER_KEY) list.shift();
+        list.push(record);
+      }
     }
     let byConv = this.#failedAttemptsByConv.get(record.conversationId);
-    if (!byConv) this.#failedAttemptsByConv.set(record.conversationId, byConv = []);
-    if (!byConv.some(item => item.generationId === record.generationId)) byConv.push(record);
+    if (!byConv) {
+      byConv = [];
+      setBounded(this.#failedAttemptsByConv, record.conversationId, byConv, MAX_FAILED_ATTEMPT_CONVS);
+    }
+    if (!byConv.some(item => item.generationId === record.generationId)) {
+      if (byConv.length >= MAX_FAILED_ATTEMPTS_PER_KEY) byConv.shift();
+      byConv.push(record);
+    }
+  }
+
+  #evictFailedAttempts(records: readonly FailedAttemptRecord[]): void {
+    if (records.length === 0) return;
+    const genIds = new Set(records.map(r => r.generationId));
+    for (const r of records) {
+      if (r.taskId !== undefined) {
+        const list = this.#failedAttemptsByTask.get(r.taskId);
+        if (list) {
+          const next = list.filter(item => !genIds.has(item.generationId));
+          if (next.length === 0) this.#failedAttemptsByTask.delete(r.taskId);
+          else this.#failedAttemptsByTask.set(r.taskId, next);
+        }
+      }
+      const byConv = this.#failedAttemptsByConv.get(r.conversationId);
+      if (byConv) {
+        const next = byConv.filter(item => !genIds.has(item.generationId));
+        if (next.length === 0) this.#failedAttemptsByConv.delete(r.conversationId);
+        else this.#failedAttemptsByConv.set(r.conversationId, next);
+      }
+    }
   }
 
   #observeChanges(changes: readonly CommitChange[]): void {
@@ -548,49 +628,108 @@ export class MetricsCollector {
       } else if (c.type === "document" && c.kind === "change") {
         const kind = c.record.kind;
         if (kind === "hush.plan-run-log") {
-          this.#ingestPlanRunLog(c.value);
+          this.#invalidateBackfillWatermarkForDocs();
+          this.#ingestPlanRunLog(c.value, true);
         } else if (kind === "hush.schedule" && c.conversationId !== undefined) {
-          this.#ingestScheduleDoc(c.conversationId, c.value);
+          this.#invalidateBackfillWatermarkForDocs();
+          this.#ingestScheduleDoc(c.conversationId, c.value, true);
         } else if (kind === "hush.rewind" && c.conversationId !== undefined) {
-          this.#ingestRewindDoc(c.conversationId, c.value);
-        } else if ((kind === LiveDoc.definition.kind || kind === AgentDoc.definition.kind) && c.conversationId !== undefined) {
+          this.#invalidateBackfillWatermarkForDocs();
+          this.#ingestRewindDoc(c.conversationId, c.value, true);
+        } else if (kind === AgentDoc.definition.kind && c.conversationId !== undefined) {
+          // Invalidate cached workspace info for this conversation and any nested subagents inheriting from it.
+          for (const [id, st] of this.#convState) {
+            if (id === c.conversationId ||
+                st.wsInfo?.parentConversationId === c.conversationId ||
+                st.wsInfo?.rootConversationId === c.conversationId) {
+              st.wsInfo = undefined;
+              if (this.#unsettledConversations.has(id)) {
+                this.#pendingConversations.add(id);
+              }
+            }
+          }
+          this.#pendingConversations.add(c.conversationId);
+        } else if (kind === LiveDoc.definition.kind && c.conversationId !== undefined) {
           this.#pendingConversations.add(c.conversationId);
         }
       }
     }
-    if (this.#pendingConversations.size > 0) this.#scheduleDirtyDrain();
+    if (this.#pendingConversations.size > 0 || this.#pendingSourceUpdates.size > 0) this.#scheduleDirtyDrain();
   }
 
-  #ingestPlanRunLog(value: Record<string, unknown>): void {
+  #invalidateBackfillWatermarkForDocs(): void {
+    // Post-settlement metadata docs do not advance submission/entry IDs; clear the
+    // persisted watermark until #drainDirtyConversations finishes projecting them.
+    try {
+      if (this.#store.getMeta().backfillWatermark > 0) {
+        this.#store.setBackfillWatermark(0);
+      }
+    } catch (error) {
+      this.#onError("metrics_write_failed", error);
+    }
+  }
+
+  #recordRunSourceOverride(
+    subId: number,
+    source: RunSource,
+    queueUpdate: boolean,
+    threadId?: ConversationId,
+  ): boolean {
+    const existing = this.#runSourceOverrides.get(subId);
+    if (existing === source) return false;
+    setBounded(this.#runSourceOverrides, subId, source, MAX_RUN_SOURCE_OVERRIDES);
+    if (queueUpdate) setBounded(this.#pendingSourceUpdates, subId, { source, threadId }, MAX_RUN_SOURCE_OVERRIDES);
+    return true;
+  }
+
+  #ingestPlanRunLog(value: Record<string, unknown>, queueDirty: boolean): Array<{ subId: number; threadId?: ConversationId }> {
+    const out: Array<{ subId: number; threadId?: ConversationId }> = [];
     const runs = value.runs;
-    if (!Array.isArray(runs)) return;
+    if (!Array.isArray(runs)) return out;
     for (const item of runs) {
       if (!isObject(item)) continue;
       const subId = parseIntString(asString(item.submissionId));
-      const threadId = parseIntString(asString(item.threadId));
-      if (subId !== undefined) this.#runSourceOverrides.set(subId, "plan");
-      if (threadId !== undefined) this.#pendingConversations.add(threadId as ConversationId);
+      const threadId = parseIntString(asString(item.threadId)) as ConversationId | undefined;
+      if (subId !== undefined) {
+        out.push({ subId, threadId });
+        if (queueDirty && this.#seenPlanSubmissions.has(subId)) continue;
+        if (this.#seenPlanSubmissions.size >= MAX_SEEN_PLAN_SUBMISSIONS) {
+          const oldest = this.#seenPlanSubmissions.values().next().value;
+          if (oldest !== undefined) this.#seenPlanSubmissions.delete(oldest);
+        }
+        this.#seenPlanSubmissions.add(subId);
+        this.#recordRunSourceOverride(subId, "plan", queueDirty, threadId);
+        if (queueDirty && threadId !== undefined) this.#pendingConversations.add(threadId);
+      } else if (queueDirty && threadId !== undefined) {
+        this.#pendingConversations.add(threadId);
+      }
     }
+    return out;
   }
 
-  #ingestScheduleDoc(conversationId: ConversationId, value: Record<string, unknown>): void {
+  #ingestScheduleDoc(conversationId: ConversationId, value: Record<string, unknown>, queueDirty: boolean): number | undefined {
     const row = isObject(value.row) ? value.row : undefined;
     const subId = parseIntString(asString(row?.submissionId));
     if (subId !== undefined) {
-      this.#runSourceOverrides.set(subId, "schedule");
-      this.#pendingConversations.add(conversationId);
+      const changed = this.#recordRunSourceOverride(subId, "schedule", queueDirty, conversationId);
+      if (queueDirty && changed) this.#pendingConversations.add(conversationId);
     }
+    return subId;
   }
 
-  #ingestRewindDoc(conversationId: ConversationId, value: Record<string, unknown>): void {
+  #ingestRewindDoc(conversationId: ConversationId, value: Record<string, unknown>, queueDirty: boolean): void {
     const result = isObject(value.result) ? value.result : undefined;
     if (result?.state !== "ready") return;
     const atEntryId = parseIntString(asString(result.atEntryId));
     if (atEntryId === undefined) return;
-    let marks = this.#rewindsByConv.get(conversationId);
-    if (!marks) this.#rewindsByConv.set(conversationId, marks = []);
-    if (!marks.includes(atEntryId)) marks.push(atEntryId);
-    this.#pendingConversations.add(conversationId);
+    const prev = this.#rewindsByConv.get(conversationId);
+    if (prev === undefined || atEntryId < prev) {
+      setBounded(this.#rewindsByConv, conversationId, atEntryId, MAX_REWIND_CACHE);
+      if (queueDirty) {
+        this.#forceFullReproject.add(conversationId);
+        this.#pendingConversations.add(conversationId);
+      }
+    }
   }
 
   #scheduleDirtyDrain(): void {
@@ -634,15 +773,10 @@ export class MetricsCollector {
     }
   }
 
-  async #resolveConversationWorkspace(conversationId: ConversationId): Promise<{
-    workspace: WorkspaceSnapshot;
-    cwd: string;
-    isSubagent: boolean;
-    parentConversationId: number | null;
-  }> {
+  async #resolveConversationWorkspace(conversationId: ConversationId): Promise<ConversationWorkspaceInfo> {
     if (!this.#harness || !this.#storage) {
       const ws = await this.#resolveWorkspace(this.#defaultCwd);
-      return { workspace: ws, cwd: ws.cwd, isSubagent: false, parentConversationId: null };
+      return { workspace: ws, cwd: ws.cwd, isSubagent: false, parentConversationId: null, rootConversationId: conversationId };
     }
     const ctx = BACKGROUND_CONTEXT;
     const conv = await this.#storage.conversation(conversationId, ctx);
@@ -668,6 +802,7 @@ export class MetricsCollector {
       cwd: ownCwd || workspace.cwd,
       isSubagent,
       parentConversationId,
+      rootConversationId: rootId,
     };
   }
 
@@ -770,6 +905,11 @@ export class MetricsCollector {
       costUsd: aiReq.costUsd,
     });
     if (convId > 0) {
+      const st = this.#convState.get(convId);
+      if (st && entryId <= st.settledEntryId) {
+        // Phase span ended after a follow-up already sealed this bucket; re-project to attach duration/timing.
+        this.#forceFullReproject.add(convId);
+      }
       this.#pendingConversations.add(convId);
       this.#scheduleDirtyDrain();
     }
@@ -813,6 +953,12 @@ export class MetricsCollector {
       costUsd: aiReq.costUsd,
     });
     if (convId > 0) {
+      const st = this.#convState.get(convId);
+      if (st && st.settledSubmissionId > 0 &&
+          (aiReq.submissionId === undefined || aiReq.submissionId <= st.settledSubmissionId)) {
+        // Failed-attempt span arrived after its bucket was sealed; re-project to attach retry counts.
+        this.#forceFullReproject.add(convId);
+      }
       this.#pendingConversations.add(convId);
       this.#scheduleDirtyDrain();
     }
@@ -820,22 +966,94 @@ export class MetricsCollector {
 
   async #drainDirtyConversations(): Promise<void> {
     if (!this.#harness || !this.#storage) return;
+    if (this.#pendingSourceUpdates.size > 0) {
+      const updates = [...this.#pendingSourceUpdates];
+      this.#pendingSourceUpdates.clear();
+      for (const [subId, { source, threadId }] of updates) {
+        const updated = this.#store.updateRunSourceBySubmission(subId, source);
+        if (!updated && threadId !== undefined && !this.#store.hasRunWithSource(subId, source)) {
+          // Steered submission collapsed into an earlier bucket; force re-projection.
+          this.#forceFullReproject.add(threadId);
+          this.#pendingConversations.add(threadId);
+        }
+      }
+    }
     const batch = [...this.#pendingConversations];
     this.#pendingConversations.clear();
-    for (const id of batch) {
+    for (let i = 0; i < batch.length; i++) {
+      const id = batch[i]!;
       if (this.#closed || this.#life.signal.aborted) return;
-      await this.#projectConversation(id);
+      const forceFull = this.#forceFullReproject.delete(id);
+      try {
+        const high = await this.#projectConversation(id, { forceFull });
+        if (high > this.#maxObservedWatermark) this.#maxObservedWatermark = high;
+      } catch (error) {
+        this.#hadProjectionError = true;
+        if (forceFull) this.#forceFullReproject.add(id);
+        for (let j = i; j < batch.length; j++) {
+          this.#pendingConversations.add(batch[j]!);
+        }
+        throw error;
+      }
     }
+    this.#maybeAdvanceWatermark();
+  }
+
+  #maybeAdvanceWatermark(): void {
+    if (this.#backfillComplete && !this.#hadProjectionError &&
+        this.#pendingConversations.size === 0 && this.#unsettledConversations.size === 0) {
+      const current = this.#store.getMeta().backfillWatermark;
+      if (this.#maxObservedWatermark > current) {
+        this.#store.setBackfillWatermark(this.#maxObservedWatermark);
+      }
+    }
+  }
+
+  async #findLatestRunSubmission(conversationId: ConversationId, ctx: Context): Promise<SubmissionRecord | undefined> {
+    if (!this.#storage) return undefined;
+    let cursor: Cursor | undefined;
+    for (;;) {
+      const page = await this.#storage.scanSubmissions({ conversationId, order: "descending" }, 8, cursor, ctx);
+      for (const sub of page.items) {
+        if (sub.type === "input" || sub.type === "continue") return sub;
+      }
+      if (!page.next) return undefined;
+      cursor = page.next;
+    }
+  }
+
+  async #findLatestOwnEntryId(conversationId: ConversationId, ctx: Context): Promise<number> {
+    if (!this.#storage) return 0;
+    const page = await this.#storage.scanEntries({ conversationId, order: "descending" }, 1, undefined, ctx);
+    const first = page.items[0];
+    return first && first.conversationId === conversationId ? first.id : 0;
+  }
+
+  async #seedStateFromProgress(
+    conversationId: ConversationId,
+    prog: ConversationMetricsProgress,
+    ctx: Context,
+  ): Promise<ConvProjectionState | undefined> {
+    if (!this.#storage || prog.hasUnsettledRun || prog.maxSubmissionId <= 0) return undefined;
+    const sub = await this.#storage.submission(prog.maxSubmissionId as SubmissionId, ctx);
+    if (!sub || sub.status !== "done" || sub.answer === undefined) return undefined;
+    const lastModelRun = this.#store.getLatestModelRunForConversation(conversationId);
+    return {
+      settledSubmissionId: sub.id,
+      settledEntryId: sub.answer,
+      settledTurnIndex: prog.maxTurnIndex,
+      lastModelRun,
+    };
   }
 
   async #runBackfill(): Promise<void> {
     if (!this.#harness || !this.#storage) return;
     const ctx = BACKGROUND_CONTEXT;
 
-    // 1. Scan session-scoped plan run logs first so plan submissions are tagged.
-    await this.#scanDocumentsOfKind({ kind: "session" }, "hush.plan-run-log", (_convId, value) => this.#ingestPlanRunLog(value), ctx);
+    const initialWatermark = this.#store.getMeta().backfillWatermark;
+    const progress = this.#store.getConversationProgress();
 
-    // 2. Scan all conversations: project ownerless threads first, then owned subagents.
+    // Scan all conversations: project ownerless threads first, then owned subagents.
     const conversations: ConversationRecord[] = [];
     let cursor: Cursor | undefined;
     for (;;) {
@@ -844,22 +1062,103 @@ export class MetricsCollector {
       if (!page.next) break;
       cursor = page.next;
     }
-    const ownerless = conversations.filter(c => !c.owner);
-    const owned = conversations.filter(c => !!c.owner);
-    let maxWatermark = this.#store.getMeta().backfillWatermark;
-    for (const conv of [...ownerless, ...owned]) {
+    const ordered = [
+      ...conversations.filter(c => !c.owner),
+      ...conversations.filter(c => !!c.owner),
+    ];
+
+    const toProject: Array<{ conv: ConversationRecord; resumeFrom?: ConvProjectionState; forceFull?: boolean }> = [];
+    const skippedById = new Map<ConversationId, ConversationRecord>();
+    let maxWatermark = initialWatermark;
+
+    for (const conv of ordered) {
       if (this.#closed || this.#life.signal.aborted) return;
-      const scope = { kind: "conversation" as const, conversationId: conv.id };
-      await this.#scanDocumentsOfKind(scope, "hush.schedule", (convId, value) => {
-        if (convId !== undefined) this.#ingestScheduleDoc(convId, value);
-      }, ctx);
-      await this.#scanDocumentsOfKind(scope, "hush.rewind", (convId, value) => {
-        if (convId !== undefined) this.#ingestRewindDoc(convId, value);
-      }, ctx);
-      const high = await this.#projectConversation(conv.id);
-      if (high > maxWatermark) maxWatermark = high;
+      const latestSub = await this.#findLatestRunSubmission(conv.id, ctx);
+      if (!latestSub) continue;
+
+      const latestOwnEntryId = await this.#findLatestOwnEntryId(conv.id, ctx);
+      if (latestSub.id > maxWatermark) maxWatermark = latestSub.id;
+      if (latestOwnEntryId > maxWatermark) maxWatermark = latestOwnEntryId;
+
+      const prog = progress.get(conv.id);
+      const subSettled = latestSub.status === "done" || latestSub.status === "unanswered";
+      let coversLatestSub = false;
+      if (prog !== undefined && prog.maxSubmissionId > 0) {
+        if (prog.maxSubmissionId >= latestSub.id) {
+          coversLatestSub = true;
+        } else if (latestSub.status === "done" && latestSub.answer !== undefined) {
+          const prevSub = await this.#storage.submission(prog.maxSubmissionId as SubmissionId, ctx);
+          if (prevSub?.status === "done" && prevSub.answer === latestSub.answer) {
+            coversLatestSub = true;
+          }
+        }
+      }
+
+      const alreadyProjected = initialWatermark > 0 &&
+        latestSub.id <= initialWatermark &&
+        latestOwnEntryId <= initialWatermark &&
+        subSettled &&
+        prog !== undefined &&
+        !prog.hasUnsettledRun &&
+        coversLatestSub;
+
+      if (alreadyProjected) {
+        skippedById.set(conv.id, conv);
+        if (!this.#convState.has(conv.id)) {
+          const seeded = await this.#seedStateFromProgress(conv.id, prog, ctx);
+          if (seeded) setBounded(this.#convState, conv.id, seeded, MAX_CONV_STATE);
+        }
+        continue;
+      }
+
+      let resumeFrom: ConvProjectionState | undefined;
+      if (prog && !prog.hasUnsettledRun && prog.maxSubmissionId > 0) {
+        resumeFrom = await this.#seedStateFromProgress(conv.id, prog, ctx);
+      }
+      toProject.push({ conv, resumeFrom });
     }
-    if (maxWatermark > this.#store.getMeta().backfillWatermark) {
+
+    if (toProject.length > 0) {
+      // Scan session-scoped plan run logs only when at least one conversation needs projection.
+      const extraReproject = new Set<ConversationId>();
+      await this.#scanDocumentsOfKind({ kind: "session" }, "hush.plan-run-log", (_convId, value) => {
+        for (const { subId, threadId } of this.#ingestPlanRunLog(value, false)) {
+          if (threadId !== undefined && skippedById.has(threadId) &&
+              !this.#store.updateRunSourceBySubmission(subId, "plan") &&
+              !this.#store.hasRunWithSource(subId, "plan")) {
+            extraReproject.add(threadId);
+          }
+        }
+      }, ctx);
+      for (const tid of extraReproject) {
+        const conv = skippedById.get(tid);
+        if (conv) toProject.push({ conv, forceFull: true });
+      }
+
+      for (const { conv, resumeFrom, forceFull: forced } of toProject) {
+        if (this.#closed || this.#life.signal.aborted) return;
+        const scope = { kind: "conversation" as const, conversationId: conv.id };
+        await this.#scanDocumentsOfKind(scope, "hush.schedule", (convId, value) => {
+          if (convId !== undefined) this.#ingestScheduleDoc(convId, value, false);
+        }, ctx);
+        const rewindCount = await this.#scanDocumentsOfKind(scope, "hush.rewind", (convId, value) => {
+          if (convId !== undefined) this.#ingestRewindDoc(convId, value, false);
+        }, ctx);
+        const hadRewind = rewindCount > 0 || forced === true;
+        if (resumeFrom && !hadRewind) {
+          setBounded(this.#convState, conv.id, resumeFrom, MAX_CONV_STATE);
+        } else {
+          this.#convState.delete(conv.id);
+        }
+        const high = await this.#projectConversation(conv.id, { forBackfill: true, forceFull: hadRewind });
+        if (high > maxWatermark) maxWatermark = high;
+      }
+    }
+
+    this.#backfillComplete = true;
+    this.#hadProjectionError = false;
+    if (maxWatermark > this.#maxObservedWatermark) this.#maxObservedWatermark = maxWatermark;
+    if (this.#unsettledConversations.size === 0 && maxWatermark > this.#store.getMeta().backfillWatermark) {
       this.#store.setBackfillWatermark(maxWatermark);
     }
   }
@@ -869,28 +1168,34 @@ export class MetricsCollector {
     kind: string,
     onDoc: (conversationId: ConversationId | undefined, value: Record<string, unknown>) => void,
     ctx: Context,
-  ): Promise<void> {
-    if (!this.#storage) return;
+  ): Promise<number> {
+    if (!this.#storage) return 0;
+    let count = 0;
     let cursor: Cursor | undefined;
     for (;;) {
       const page = await this.#storage.scanDocuments({ scope, at: "current", kind }, 64, cursor, ctx);
       for (const record of page.items) {
         const stored = await this.#storage.document(record.id, "current", ctx);
         if (!stored || !isObject(stored.value)) continue;
+        count++;
         const convId = record.scope.kind === "conversation" ? record.scope.conversationId : undefined;
         onDoc(convId, stored.value);
       }
       if (!page.next) break;
       cursor = page.next;
     }
+    return count;
   }
 
-  async #scanOwnEntries(conversationId: ConversationId, ctx: Context): Promise<EntryRecord[]> {
+  async #scanOwnEntriesAfter(conversationId: ConversationId, afterEntryId: number, ctx: Context): Promise<EntryRecord[]> {
     if (!this.#storage) return [];
     const entries: EntryRecord[] = [];
     let cursor: Cursor | undefined;
+    const query = afterEntryId > 0
+      ? { conversationId, order: "ascending" as const, minEntryId: (afterEntryId + 1) as EntryId }
+      : { conversationId, order: "ascending" as const };
     for (;;) {
-      const page = await this.#storage.scanEntries({ conversationId, order: "ascending" }, 128, cursor, ctx);
+      const page = await this.#storage.scanEntries(query, 128, cursor, ctx);
       for (const entry of page.items) {
         if (entry.conversationId === conversationId) entries.push(entry);
       }
@@ -900,37 +1205,73 @@ export class MetricsCollector {
     return entries;
   }
 
-  async #scanRunSubmissions(conversationId: ConversationId, ctx: Context): Promise<SubmissionRecord[]> {
+  async #scanRunSubmissionsAfter(conversationId: ConversationId, afterSubmissionId: number, ctx: Context): Promise<SubmissionRecord[]> {
     if (!this.#storage) return [];
-    const submissions: SubmissionRecord[] = [];
-    let cursor: Cursor | undefined;
-    for (;;) {
-      const page = await this.#storage.scanSubmissions({ conversationId, order: "ascending" }, 128, cursor, ctx);
-      for (const sub of page.items) {
-        if (sub.type === "input" || sub.type === "continue") submissions.push(sub);
+    if (afterSubmissionId <= 0) {
+      const submissions: SubmissionRecord[] = [];
+      let cursor: Cursor | undefined;
+      for (;;) {
+        const page = await this.#storage.scanSubmissions({ conversationId, order: "ascending" }, 128, cursor, ctx);
+        for (const sub of page.items) {
+          if (sub.type === "input" || sub.type === "continue") submissions.push(sub);
+        }
+        if (!page.next) break;
+        cursor = page.next;
       }
-      if (!page.next) break;
+      return submissions;
+    }
+    const newestFirst: SubmissionRecord[] = [];
+    let cursor: Cursor | undefined;
+    let reached = false;
+    for (;;) {
+      const page = await this.#storage.scanSubmissions({ conversationId, order: "descending" }, 32, cursor, ctx);
+      for (const sub of page.items) {
+        if (sub.id <= afterSubmissionId) {
+          reached = true;
+          break;
+        }
+        if (sub.type === "input" || sub.type === "continue") newestFirst.push(sub);
+      }
+      if (reached || !page.next) break;
       cursor = page.next;
     }
-    return submissions;
+    newestFirst.reverse();
+    return newestFirst;
   }
 
-  async #projectConversation(conversationId: ConversationId): Promise<number> {
+  async #projectConversation(
+    conversationId: ConversationId,
+    options?: { forBackfill?: boolean; forceFull?: boolean },
+  ): Promise<number> {
     if (!this.#harness || !this.#storage) return 0;
     const ctx = BACKGROUND_CONTEXT;
-    const conv = await this.#storage.conversation(conversationId, ctx);
-    if (!conv) return 0;
+    const existingState = options?.forceFull ? undefined : this.#convState.get(conversationId);
+    let wsInfo = existingState?.wsInfo;
+    if (!wsInfo) {
+      const conv = await this.#storage.conversation(conversationId, ctx);
+      if (!conv) return 0;
+    }
 
-    const [wsInfo, entries, submissions, live] = await Promise.all([
-      this.#resolveConversationWorkspace(conversationId),
-      this.#scanOwnEntries(conversationId, ctx),
-      this.#scanRunSubmissions(conversationId, ctx),
+    const afterSubId = existingState?.settledSubmissionId ?? 0;
+    const afterEntryId = existingState?.settledEntryId ?? 0;
+    const baseTurnIndex = existingState?.settledTurnIndex ?? 0;
+
+    const [resolvedWsInfo, entries, rawSubmissions, live] = await Promise.all([
+      wsInfo ? Promise.resolve(wsInfo) : this.#resolveConversationWorkspace(conversationId),
+      this.#scanOwnEntriesAfter(conversationId, afterEntryId, ctx),
+      this.#scanRunSubmissionsAfter(conversationId, afterSubId, ctx),
       this.#harness.snapshot(LiveDoc, conversationId, ctx),
     ]);
+    wsInfo = resolvedWsInfo;
 
-    let maxWatermark = 0;
+    // Filter steered submissions whose shared answer was already absorbed into the sealed prefix.
+    const submissions = afterEntryId > 0
+      ? rawSubmissions.filter(sub => !(sub.status === "done" && sub.answer !== undefined && sub.answer <= afterEntryId))
+      : rawSubmissions;
+
+    let maxWatermark = Math.max(afterSubId, afterEntryId);
     for (const e of entries) if (e.id > maxWatermark) maxWatermark = e.id;
-    for (const s of submissions) if (s.id > maxWatermark) maxWatermark = s.id;
+    for (const s of rawSubmissions) if (s.id > maxWatermark) maxWatermark = s.id;
 
     // Group submissions into logical runs (steered inputs sharing one `answer` collapse into one run).
     type RunBucket = {
@@ -962,20 +1303,18 @@ export class MetricsCollector {
       });
     }
 
-    // Assign each own entry to its owning run bucket by entry ID range.
-    const assignedEntryIds = new Set<number>();
+    // Assign each own entry to its owning run bucket by entry ID range in a single linear pass.
+    let entryCursor = 0;
     for (let i = 0; i < buckets.length; i++) {
       const bucket = buckets[i]!;
-      const prevEnd = i > 0 ? buckets[i - 1]!.endEntryId : null;
+      const prevEnd = i > 0 ? buckets[i - 1]!.endEntryId : (afterEntryId > 0 ? afterEntryId : null);
       const nextStart = i + 1 < buckets.length ? buckets[i + 1]!.startEntryId : null;
       const lower = bucket.startEntryId ?? (prevEnd !== null ? prevEnd + 1 : 0);
       const upper = bucket.endEntryId ?? (nextStart !== null ? nextStart - 1 : Number.MAX_SAFE_INTEGER);
-      for (const entry of entries) {
-        if (assignedEntryIds.has(entry.id)) continue;
-        if (entry.id >= lower && entry.id <= upper) {
-          bucket.entries.push(entry);
-          assignedEntryIds.add(entry.id);
-        }
+      while (entryCursor < entries.length && entries[entryCursor]!.id < lower) entryCursor++;
+      while (entryCursor < entries.length && entries[entryCursor]!.id <= upper) {
+        bucket.entries.push(entries[entryCursor]!);
+        entryCursor++;
       }
       if (bucket.startEntryId === null && bucket.entries.length > 0) {
         bucket.startEntryId = bucket.entries[0]!.id;
@@ -985,12 +1324,19 @@ export class MetricsCollector {
       }
     }
 
-    const rewindCutoffs = this.#rewindsByConv.get(conversationId) ?? [];
+    const rewindCutoff = this.#rewindsByConv.get(conversationId);
     const callKind: CallKind = wsInfo.isSubagent ? "subagent" : "generation";
     const convFailures = this.#failedAttemptsByConv.get(conversationId) ?? [];
     const usedFailureGenIds = new Set<string>();
 
-    let prevRun: { runId: string; provider: string; modelId: string; thinkingLevel: string } | undefined;
+    let prevRun: ModelRunRef | undefined = existingState?.lastModelRun;
+    let hasUnsettled = false;
+    let sealedCount = 0;
+    let nextSettledSubId = afterSubId;
+    let nextSettledEntryId = afterEntryId;
+    let nextSettledTurnIndex = baseTurnIndex;
+    let nextSettledModelRun: ModelRunRef | undefined = existingState?.lastModelRun;
+    let canSealMore = true;
 
     for (let i = 0; i < buckets.length; i++) {
       const bucket = buckets[i]!;
@@ -1017,11 +1363,13 @@ export class MetricsCollector {
       let costIsBilled = false;
       let aborted = sub.status === "unanswered" && sub.reason === "aborted";
       const taskIds = new Set<number>();
-      const assistantEntryIndices = bucket.entries.reduce<number[]>((acc, e, idx) => {
-        if (assistantFromEntry(e)) acc.push(idx);
-        return acc;
-      }, []);
-      const lastAssistantIdx = assistantEntryIndices.at(-1) ?? -1;
+      let lastAssistantIdx = -1;
+      for (let idx = bucket.entries.length - 1; idx >= 0; idx--) {
+        if (assistantFromEntry(bucket.entries[idx]!)) {
+          lastAssistantIdx = idx;
+          break;
+        }
+      }
 
       for (let entryIdx = 0; entryIdx < bucket.entries.length; entryIdx++) {
         const entry = bucket.entries[entryIdx]!;
@@ -1179,14 +1527,18 @@ export class MetricsCollector {
         if (thinkingLevel === "off" && existingGen?.thinkingLevel) thinkingLevel = existingGen.thinkingLevel;
       }
 
-      // Preserve any retries already recorded in SQLite (e.g., across restarts) when re-projecting.
+      // Preserve any retries or model/source fields already recorded in SQLite when re-projecting.
       const existingRun = this.#store.getRun(bucket.runId);
       if (existingRun) {
         retries = Math.max(retries, existingRun.retries);
         rateLimitRetries = Math.max(rateLimitRetries, existingRun.rateLimitRetries);
+        if (!provider && existingRun.provider) provider = existingRun.provider;
+        if (!modelId && existingRun.modelId) modelId = existingRun.modelId;
+        if (thinkingLevel === "off" && existingRun.thinkingLevel) thinkingLevel = existingRun.thinkingLevel;
       }
 
       const settlement: RunSettlement | null = sub.status === "done" || sub.status === "unanswered" ? sub.status : null;
+      if (settlement === null) hasUnsettled = true;
       const failureReason = sub.status === "unanswered" ? sub.reason : null;
       const endedAt = settlement !== null ? (lastGenEndedAt ?? startedAt) : null;
       const durationMs = endedAt !== null
@@ -1195,18 +1547,24 @@ export class MetricsCollector {
 
       let runSource: RunSource = wsInfo.isSubagent ? "subagent" : "user";
       if (!wsInfo.isSubagent) {
+        let matchedOverride = false;
         for (const subId of bucket.submissionIds) {
           const override = this.#runSourceOverrides.get(subId);
           if (override) {
             runSource = override;
+            matchedOverride = true;
             break;
           }
         }
+        if (!matchedOverride && existingRun && existingRun.runSource !== "user" && existingRun.runSource !== "subagent") {
+          runSource = existingRun.runSource;
+        }
       }
 
-      const rewound = rewindCutoffs.some(atEntryId =>
-        (bucket.startEntryId !== null && bucket.startEntryId > atEntryId) ||
-        (bucket.endEntryId !== null && bucket.endEntryId > atEntryId));
+      const rewound = rewindCutoff !== undefined && (
+        (bucket.startEntryId !== null && bucket.startEntryId > rewindCutoff) ||
+        (bucket.endEntryId !== null && bucket.endEntryId > rewindCutoff)
+      );
 
       this.#store.upsertRun({
         runId: bucket.runId,
@@ -1232,7 +1590,7 @@ export class MetricsCollector {
         retries,
         rateLimitRetries,
         compactions,
-        turnIndex: i + 1,
+        turnIndex: baseTurnIndex + i + 1,
         contextTokensStart,
         promptChars,
         hasImages,
@@ -1262,8 +1620,44 @@ export class MetricsCollector {
         }
         prevRun = { runId: bucket.runId, provider, modelId, thinkingLevel };
       }
+
+      // Seal settled buckets that have a subsequent bucket (or all `done` buckets during backfill)
+      // and only evict matched failure records when sealing so late retries never drop counts.
+      const hasSuccessor = i < buckets.length - 1;
+      const sealable = settlement !== null && (hasSuccessor || (options?.forBackfill === true && sub.status === "done"));
+      if (canSealMore && sealable) {
+        sealedCount++;
+        const bucketMaxSub = bucket.submissionIds[bucket.submissionIds.length - 1] ?? sub.id;
+        if (bucketMaxSub > nextSettledSubId) nextSettledSubId = bucketMaxSub;
+        if (bucket.endEntryId !== null && bucket.endEntryId > nextSettledEntryId) {
+          nextSettledEntryId = bucket.endEntryId;
+        }
+        nextSettledTurnIndex = baseTurnIndex + i + 1;
+        nextSettledModelRun = prevRun;
+        if (matchedFailures.length > 0) {
+          this.#evictFailedAttempts(matchedFailures);
+        }
+        for (const subId of bucket.submissionIds) {
+          this.#runSourceOverrides.delete(subId);
+        }
+      } else {
+        canSealMore = false;
+      }
     }
 
+    if (hasUnsettled) this.#unsettledConversations.add(conversationId);
+    else this.#unsettledConversations.delete(conversationId);
+
+    setBounded(this.#convState, conversationId, {
+      settledSubmissionId: nextSettledSubId,
+      settledEntryId: nextSettledEntryId,
+      settledTurnIndex: nextSettledTurnIndex,
+      lastModelRun: nextSettledModelRun,
+      wsInfo,
+    }, MAX_CONV_STATE);
+
+    // Avoid unused warning while documenting sealedCount advancement.
+    void sealedCount;
     return maxWatermark;
   }
 }

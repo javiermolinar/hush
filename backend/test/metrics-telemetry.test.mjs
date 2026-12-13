@@ -658,3 +658,146 @@ test("startBackend wires MetricsCollector into Harness.open and writes metrics.s
     manifestStore.close();
   }
 });
+
+test("incremental per-turn projection avoids full-history rescans and backfill skips up-to-date conversations", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "hush-telemetry-inc-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const runtime = join(dir, "runtime");
+  const wsDir = join(dir, "proj");
+  await mkdir(runtime, { mode: 0o700 });
+  await mkdir(wsDir, { recursive: true });
+  const identity = await initializeStore(runtime);
+
+  const models = createModels();
+  models.setProvider(scriptedProvider("inc", [{ id: "m1" }, { id: "m2" }], () => ({
+    ttftDelayMs: 1,
+    decodeDelayMs: 1,
+    text: "ok",
+  })));
+
+  const historyPath = join(runtime, "history.sqlite");
+  let rawStorage = await openNodeSqliteStorage(historyPath);
+  const entryQueries = [];
+  const docScans = [];
+  const wrapStorage = s => new Proxy(s, {
+    get(target, prop, receiver) {
+      if (prop === "scanEntries") {
+        return (query, limit, cursor, ctx) => {
+          entryQueries.push({ ...query, limit });
+          return target.scanEntries(query, limit, cursor, ctx);
+        };
+      }
+      if (prop === "scanDocuments") {
+        return (query, limit, cursor, ctx) => {
+          docScans.push({ ...query });
+          return target.scanDocuments(query, limit, cursor, ctx);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  let storage = wrapStorage(rawStorage);
+  let metricsStore = await openMetricsStore({ dataDir: runtime, storeId: identity.storeId });
+  assert.ok(metricsStore);
+  let collector = new MetricsCollector({ store: metricsStore, defaultCwd: wsDir });
+  let harness = await Harness.open(storage, {
+    models,
+    registry: createRegistry(),
+    telemetry: collector.telemetry,
+    settings: { compaction: { enabled: false }, retry: { enabled: false } },
+  }, context);
+
+  let closedAll = false;
+  t.after(async () => {
+    if (closedAll) return;
+    await harness.close(context);
+    await collector.close();
+  });
+
+  collector.attach(harness, storage, { runBackfill: true });
+  await collector.flush();
+
+  const conv = await harness.root(context, {
+    agent: { cwd: wsDir, model: { provider: "inc", modelId: "m1" }, thinkingLevel: "low" },
+  });
+  harness.resume();
+
+  // Run 8 turns sequentially and verify later turns only scan entries after earlier settled answers.
+  const answers = [];
+  for (let i = 0; i < 8; i++) {
+    if (i === 4) await conv.configure({ model: { provider: "inc", modelId: "m2" }, thinkingLevel: "high" }, context);
+    entryQueries.length = 0;
+    const sub = await conv.submit({ type: "input", requestId: `inc-${i}`, content: `prompt ${i}` }, context);
+    const res = await sub.wait(context);
+    assert.equal(res.status, "done");
+    answers.push(res.answer);
+    await collector.flush();
+    if (i >= 2) {
+      const ascendingScans = entryQueries.filter(q => q.order === "ascending" && q.conversationId === conv.id);
+      assert.ok(ascendingScans.length > 0);
+      assert.ok(
+        ascendingScans.every(q => typeof q.minEntryId === "number" && q.minEntryId > answers[i - 2]),
+        `turn ${i + 1} should scan incrementally after turn ${i - 1}'s answer (${answers[i - 2]}), saw ${JSON.stringify(ascendingScans)}`,
+      );
+    }
+  }
+
+  const runsAfterLive = metricsStore.queryRuns().reverse();
+  assert.equal(runsAfterLive.length, 8);
+  assert.deepEqual(runsAfterLive.map(r => r.turnIndex), [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.equal(runsAfterLive[3].switchedNextTurn, true);
+  assert.equal(runsAfterLive[3].nextModelId, "m2");
+  assert.equal(runsAfterLive[4].prevModelId, "m1");
+  assert.ok(metricsStore.getMeta().backfillWatermark >= answers[7]);
+
+  await harness.close(context);
+  await collector.close();
+
+  // Reopen on the same store: startup backfill should skip the up-to-date conversation completely.
+  rawStorage = await openNodeSqliteStorage(historyPath);
+  storage = wrapStorage(rawStorage);
+  metricsStore = await openMetricsStore({ dataDir: runtime, storeId: identity.storeId });
+  assert.ok(metricsStore);
+  collector = new MetricsCollector({ store: metricsStore, defaultCwd: wsDir });
+  harness = await Harness.open(storage, {
+    models,
+    registry: createRegistry(),
+    telemetry: collector.telemetry,
+    settings: { compaction: { enabled: false }, retry: { enabled: false } },
+  }, context);
+
+  entryQueries.length = 0;
+  docScans.length = 0;
+  collector.attach(harness, storage, { runBackfill: true });
+  await collector.flush();
+
+  const fullEntryScansOnReboot = entryQueries.filter(q => q.order === "ascending");
+  assert.equal(fullEntryScansOnReboot.length, 0, `expected 0 ascending entry scans on clean reboot, saw ${JSON.stringify(fullEntryScansOnReboot)}`);
+  const metricsDocScans = docScans.filter(q => q.kind === "hush.plan-run-log" || q.kind === "hush.schedule" || q.kind === "hush.rewind");
+  assert.equal(metricsDocScans.length, 0, `expected 0 doc scans on clean reboot, saw ${JSON.stringify(metricsDocScans)}`);
+
+  // Submitting turn 9 after reboot still projects incrementally with turnIndex = 9 and minEntryId > answers[7].
+  const rootAfterReboot = await harness.root(context);
+  harness.resume();
+  entryQueries.length = 0;
+  const sub9 = await rootAfterReboot.submit({ type: "input", requestId: "inc-8", content: "prompt 8" }, context);
+  assert.equal((await sub9.wait(context)).status, "done");
+  await collector.flush();
+
+  const turn9Scans = entryQueries.filter(q => q.order === "ascending" && q.conversationId === rootAfterReboot.id);
+  assert.ok(turn9Scans.length > 0);
+  assert.ok(
+    turn9Scans.every(q => typeof q.minEntryId === "number" && q.minEntryId > answers[7]),
+    `turn 9 after reboot should scan incrementally after answer ${answers[7]}, saw ${JSON.stringify(turn9Scans)}`,
+  );
+  const runsAfter9 = metricsStore.queryRuns().reverse();
+  assert.equal(runsAfter9.length, 9);
+  assert.equal(runsAfter9[8].turnIndex, 9);
+  assert.equal(runsAfter9[8].prevModelId, "m2");
+
+  await harness.close(context);
+  await collector.close();
+  closedAll = true;
+});

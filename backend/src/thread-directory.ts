@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { setImmediate as yieldTurn, setTimeout as delay } from "node:timers/promises";
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
@@ -105,6 +105,18 @@ export class ThreadDirectory implements ThreadDirectoryHost {
   readonly #mutating = new Set<Promise<unknown>>();
   readonly #titleCandidates = new Set<ConversationId>();
   readonly #chatThrough = new Map<ConversationId, EntryId>();
+  readonly #chatHead = new Map<ConversationId, EntryId>();
+  readonly #chatDirty = new Set<ConversationId>();
+  readonly #listStmts = new Map<string, StatementSync>();
+  readonly #stmtWorkspace: StatementSync;
+  readonly #stmtUpsert: StatementSync;
+  readonly #stmtSharedCheckout: StatementSync;
+  readonly #stmtGetById: StatementSync;
+  #ftsReady = false;
+  #stmtKnownEntry?: StatementSync;
+  #stmtIndexChat?: StatementSync;
+  #stmtLinkChat?: StatementSync;
+  #chatIndexTask?: Promise<void>;
   #titlesGenerating = 0;
   readonly #graph: Promise<void>;
   #activity: ReadonlyMap<ConversationId, ThreadStatus> = new Map();
@@ -121,14 +133,21 @@ export class ThreadDirectory implements ThreadDirectoryHost {
       CREATE TABLE directory (id INTEGER PRIMARY KEY, parent INTEGER, title TEXT NOT NULL, last INTEGER NOT NULL,
         archived INTEGER NOT NULL, status TEXT NOT NULL, cwd TEXT NOT NULL, branch TEXT NOT NULL, workspace TEXT NOT NULL,
         search_title TEXT NOT NULL, search_workspace TEXT NOT NULL);
-      CREATE VIRTUAL TABLE directory_chat USING fts5(body, content = '', tokenize = 'trigram');
-      CREATE TABLE directory_chat_threads (entry INTEGER NOT NULL, thread INTEGER NOT NULL, PRIMARY KEY (entry, thread)) WITHOUT ROWID;
       CREATE INDEX directory_recent ON directory(last DESC, id DESC);
       CREATE INDEX directory_visible ON directory(last DESC, id DESC) WHERE archived = 0;
       CREATE INDEX directory_checkout ON directory(cwd);
       CREATE INDEX directory_workspace ON directory(workspace, last DESC, id DESC);
       CREATE INDEX directory_workspace_visible ON directory(workspace, last DESC, id DESC) WHERE archived = 0;
     `);
+    this.#stmtWorkspace = this.#db.prepare("SELECT workspace FROM directory WHERE id = ? AND cwd = ?");
+    this.#stmtUpsert = this.#db.prepare(`INSERT INTO directory VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET parent=excluded.parent, title=excluded.title, last=excluded.last, archived=excluded.archived,
+        status=excluded.status, cwd=excluded.cwd, branch=excluded.branch, workspace=excluded.workspace,
+        search_title=excluded.search_title, search_workspace=excluded.search_workspace
+      WHERE (parent, title, last, archived, status, cwd, branch, workspace) IS NOT
+        (excluded.parent, excluded.title, excluded.last, excluded.archived, excluded.status, excluded.cwd, excluded.branch, excluded.workspace)`);
+    this.#stmtSharedCheckout = this.#db.prepare("SELECT 1 FROM directory WHERE cwd = ? AND id != ? LIMIT 1");
+    this.#stmtGetById = this.#db.prepare("SELECT * FROM directory WHERE id = ?");
     this.#detach = h.observeCommits({
       advance: ({ changes }) => {
         // The observer only coalesces owners and schedules work; no SQL,
@@ -246,14 +265,73 @@ export class ThreadDirectory implements ThreadDirectoryHost {
     });
   }
 
+  #ensureFts() {
+    if (this.#ftsReady) return;
+    this.#db.exec(`
+      CREATE VIRTUAL TABLE directory_chat USING fts5(body, content = '', tokenize = 'trigram');
+      CREATE TABLE directory_chat_threads (entry INTEGER NOT NULL, thread INTEGER NOT NULL, PRIMARY KEY (entry, thread)) WITHOUT ROWID;
+    `);
+    this.#stmtKnownEntry = this.#db.prepare("SELECT 1 FROM directory_chat_threads WHERE entry = ? LIMIT 1");
+    this.#stmtIndexChat = this.#db.prepare("INSERT INTO directory_chat(rowid, body) VALUES (?, ?)");
+    this.#stmtLinkChat = this.#db.prepare("INSERT OR IGNORE INTO directory_chat_threads VALUES (?, ?)");
+    this.#ftsReady = true;
+  }
+
+  #waitTask(task: Promise<void>, signal: AbortSignal, budgetMs?: number): Promise<void> {
+    signal.throwIfAborted();
+    const wait = new AbortController();
+    const racers: Promise<unknown>[] = [task];
+    if (budgetMs !== undefined) {
+      racers.push(delay(budgetMs, undefined, { signal: AbortSignal.any([signal, wait.signal]) }));
+    } else {
+      racers.push(new Promise<never>((_, reject) => {
+        const abort = () => reject(signal.reason);
+        signal.addEventListener("abort", abort, { once: true });
+        wait.signal.addEventListener("abort", () => signal.removeEventListener("abort", abort), { once: true });
+      }));
+    }
+    return Promise.race(racers).finally(() => wait.abort()).then(() => undefined);
+  }
+
+  async #ensureChatIndexed(signal: AbortSignal, partialBudgetMs?: number) {
+    this.#ensureFts();
+    while (this.#chatDirty.size > 0 || this.#chatIndexTask) {
+      if (!this.#chatIndexTask) {
+        this.#chatIndexTask = this.#drainChatIndex().catch(() => this.#fail()).finally(() => {
+          this.#chatIndexTask = undefined;
+        });
+      }
+      await this.#waitTask(this.#chatIndexTask, signal, partialBudgetMs);
+      signal.throwIfAborted();
+      if (this.#failed) throw new WireError("internal");
+      if (partialBudgetMs !== undefined) break;
+    }
+  }
+
+  async #drainChatIndex() {
+    this.#ensureFts();
+    while (this.#chatDirty.size > 0) {
+      const id = this.#chatDirty.values().next().value!;
+      const head = this.#chatHead.get(id);
+      this.#chatDirty.delete(id);
+      if (head !== undefined) {
+        await this.#indexChat(id, head);
+        const latest = this.#chatHead.get(id);
+        if (latest !== undefined && latest > head) this.#chatDirty.add(id);
+      }
+      if (this.#chatDirty.size > 0) await yieldTurn(undefined, { signal: this.#life.signal });
+    }
+  }
+
   async #indexChat(id: ConversationId, maxEntryId: EntryId) {
     const through = this.#chatThrough.get(id);
     if (through !== undefined && through >= maxEntryId) return;
+    this.#ensureFts();
     const minEntryId = through === undefined ? undefined : (through + 1) as EntryId;
     const query = { conversationId: id, order: "descending" as const, minEntryId, maxEntryId };
-    const known = this.#db.prepare("SELECT 1 FROM directory_chat_threads WHERE entry = ? LIMIT 1");
-    const index = this.#db.prepare("INSERT INTO directory_chat(rowid, body) VALUES (?, ?)");
-    const link = this.#db.prepare("INSERT INTO directory_chat_threads VALUES (?, ?)");
+    const known = this.#stmtKnownEntry!;
+    const index = this.#stmtIndexChat!;
+    const link = this.#stmtLinkChat!;
     let cursor: Cursor | undefined;
     do {
       const page = await this.h.commit(tx => tx.scanEntries(query, historyBatch, cursor), this.#ctx);
@@ -317,20 +395,22 @@ export class ThreadDirectory implements ThreadDirectoryHost {
       : failure?.reason === "aborted" ? "stopped" : failure && actionableFailure(failure.reason) ? "failed" : outcome ?? "idle";
     const cwd = wireCwd(agent?.cwd);
     const branch = cwd && cwd === presentation?.checkout?.cwd ? presentation.checkout.branch : "";
-    const indexed = this.#db.prepare("SELECT workspace FROM directory WHERE id = ? AND cwd = ?").get(id, cwd) as Pick<DirectoryRow, "workspace"> | undefined;
+    const indexed = this.#stmtWorkspace.get(id, cwd) as Pick<DirectoryRow, "workspace"> | undefined;
     // A stable stored cwd keeps its identity for this index lifetime. A
     // missing/unresolvable cwd never falls into another workspace's scope.
     const workspace = indexed?.workspace || (cwd ? await workspaceIdentity(resolve(this.cwd, cwd), this.#life.signal).catch(() => "") : "");
     this.#life.signal.throwIfAborted();
-    if (newest !== undefined) await this.#indexChat(id, newest);
-    const update = this.#db.prepare(`INSERT INTO directory VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET parent=excluded.parent, title=excluded.title, last=excluded.last, archived=excluded.archived,
-        status=excluded.status, cwd=excluded.cwd, branch=excluded.branch, workspace=excluded.workspace,
-        search_title=excluded.search_title, search_workspace=excluded.search_workspace
-      WHERE (parent, title, last, archived, status, cwd, branch, workspace) IS NOT
-        (excluded.parent, excluded.title, excluded.last, excluded.archived, excluded.status, excluded.cwd, excluded.branch, excluded.workspace)`)
-      .run(id, record.parent?.conversationId ?? null, title ?? "", last, presentation?.archived ? 1 : 0, status, cwd, branch, workspace,
-        searchText(title ?? ""), workspace ? searchText(workspaceName(workspace)) : "");
+    if (newest !== undefined) {
+      const prevHead = this.#chatHead.get(id);
+      if (prevHead === undefined || newest > prevHead) {
+        this.#chatHead.set(id, newest);
+        const through = this.#chatThrough.get(id);
+        if (through === undefined || newest > through) this.#chatDirty.add(id);
+      }
+    }
+    const update = this.#stmtUpsert.run(id, record.parent?.conversationId ?? null, title ?? "", last,
+      presentation?.archived ? 1 : 0, status, cwd, branch, workspace,
+      searchText(title ?? ""), workspace ? searchText(workspaceName(workspace)) : "");
     if (update.changes) this.#advance();
     if (remote && exchange?.user && exchange.answer) {
       this.#titlesGenerating++;
@@ -366,7 +446,7 @@ export class ThreadDirectory implements ThreadDirectoryHost {
 
   #view(row: DirectoryRow): ManagedThreadRow {
     const { cwd, branch } = row;
-    const shared = !branch || this.#indexing || this.#db.prepare("SELECT 1 FROM directory WHERE cwd = ? AND id != ? LIMIT 1").get(cwd, row.id);
+    const shared = !branch || this.#indexing || this.#stmtSharedCheckout.get(cwd, row.id);
     return { ...this.#legacy(row), status: this.#activity.get(row.id) ?? row.status, archived: row.archived === 1,
       checkout: shared ? { kind: "shared", ...(cwd && { cwd }) } : { kind: "managed", cwd, branch } };
   }
@@ -379,9 +459,8 @@ export class ThreadDirectory implements ThreadDirectoryHost {
     if (!this.#failed && query.after === this.#revision) await this.#wait(signal);
     signal.throwIfAborted();
     if (this.#failed) throw new WireError("internal");
-    const read = this.#db.prepare("SELECT * FROM directory WHERE id = ?");
     const threads = query.threadIds.flatMap(id => {
-      const row = read.get(Number(id)) as DirectoryRow | undefined;
+      const row = this.#stmtGetById.get(Number(id)) as DirectoryRow | undefined;
       return row ? [this.#view(row)] : [];
     });
     return { revision: this.#revision, threads };
@@ -471,13 +550,12 @@ export class ThreadDirectory implements ThreadDirectoryHost {
     if (this.#task) {
       // Often the initial catalogue or a pending commit is ready immediately.
       // Large inventories get a partial first page instead of blocking the picker.
-      const wait = new AbortController();
-      try {
-        await Promise.race([this.#task, delay(120, undefined, { signal: AbortSignal.any([signal, wait.signal]) })]);
-      } finally { wait.abort(); }
+      await this.#waitTask(this.#task, signal, 120);
     }
     signal.throwIfAborted();
     if (this.#failed) throw new WireError("internal");
+    const useFts = term !== "" && Array.from(term).length >= 3;
+    if (useFts) await this.#ensureChatIndexed(signal, this.#indexing ? 120 : undefined);
     const filters: string[] = [], params: Array<string | number> = [];
     if (!query.includeArchived) filters.push("archived = 0");
     if (scoped) { filters.push("workspace = ?"); params.push(workspace); }
@@ -486,7 +564,7 @@ export class ThreadDirectory implements ThreadDirectoryHost {
       const matches = ["instr(search_title, ?) > 0", "instr(search_workspace, ?) > 0",
         "instr(replace(replace(search_workspace, '_', ' '), '-', ' '), ?) > 0"];
       params.push(term, term, term);
-      if (Array.from(term).length >= 3) {
+      if (useFts) {
         // Trigrams require three characters. Treat user input as a literal
         // phrase, not FTS operators, column references, or wildcards.
         matches.push(`id IN (SELECT thread FROM directory_chat JOIN directory_chat_threads ON entry = directory_chat.rowid
@@ -496,9 +574,14 @@ export class ThreadDirectory implements ThreadDirectoryHost {
       filters.push(`(${matches.join(" OR ")})`);
     }
     const where = filters.length ? "WHERE " + filters.join(" AND ") : "";
-    const rows = this.#db.prepare(`SELECT * FROM directory ${where} ORDER BY last DESC,id DESC LIMIT ?`)
-      .all(...params, query.limit + 1) as unknown as DirectoryRow[];
-    const indexing = this.#indexing;
+    const sql = `SELECT * FROM directory ${where} ORDER BY last DESC,id DESC LIMIT ?`;
+    let stmt = this.#listStmts.get(sql);
+    if (!stmt) {
+      stmt = this.#db.prepare(sql);
+      this.#listStmts.set(sql, stmt);
+    }
+    const rows = stmt.all(...params, query.limit + 1) as unknown as DirectoryRow[];
+    const indexing = this.#indexing || (useFts && (this.#chatDirty.size > 0 || this.#chatIndexTask !== undefined));
     const selected = rows.slice(0, query.limit), tail = selected.at(-1);
     return {
       indexing,
@@ -514,7 +597,7 @@ export class ThreadDirectory implements ThreadDirectoryHost {
   async close() {
     this.#detach();
     this.#life.abort();
-    await Promise.allSettled([this.#task, this.#graph, ...this.#mutating]);
+    await Promise.allSettled([this.#task, this.#chatIndexTask, this.#graph, ...this.#mutating]);
     this.#db.close();
   }
 }
