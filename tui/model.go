@@ -112,6 +112,7 @@ type Model struct {
 	now                       time.Time
 	localTime                 *time.Location
 	frame                     *frameMemo
+	spacePad, rulePad         string
 	selection                 selection
 	slashIndex                int
 	files                     filePicker
@@ -615,6 +616,7 @@ func (m *Model) switchThread(id sdk.ID) tea.Cmd {
 		old = append(old, m.sheet)
 	}
 	m.overlays, m.sheet = nil, nil
+	m.threads[previous].evictCaches()
 	m.reprojectBackgroundTab(previous)
 	m.emit(id, extension.Event{Kind: extension.ThreadSwitched, PreviousThreadID: previous})
 	cmds := []tea.Cmd{m.beginFeed(), m.beginBackendReport(), m.editor.area.Focus(), m.syncDirectory(), m.syncGitDiff(), m.syncPlanWatch(), m.syncSubagents()}
@@ -645,7 +647,11 @@ func (m *Model) emit(owner sdk.ID, event extension.Event) {
 	if m.closed {
 		return
 	}
-	for _, sub := range m.host.events[event.Kind] {
+	subs := m.host.events[event.Kind]
+	if len(subs) == 0 {
+		return
+	}
+	for _, sub := range subs {
 		copy := event
 		if copy.Kind == extension.EntryObserved {
 			copy.Entry = detachEntry(event.Entry.Record)

@@ -183,9 +183,10 @@ func TestGitDiffPatchScrollKeepsPanelFixed(t *testing.T) {
 	d.git.patch, d.git.view = true, newGitPatchView(longDiffFixturePatch())
 	assertFrame(t, m)
 	first := *m.frame
+	first.rows = slices.Clone(first.rows)
 	body := func(f *frameMemo) []string {
 		start := f.dialogY + f.dialogBodyStart
-		return f.rows[start+1 : start+f.dialogBodyHeight] // exclude the workspace context
+		return slices.Clone(f.rows[start+1 : start+f.dialogBodyHeight]) // exclude the workspace context
 	}
 	start := first.dialogY + first.dialogBodyStart + 1
 	end := first.dialogY + first.dialogBodyStart + first.dialogBodyHeight

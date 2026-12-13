@@ -443,6 +443,7 @@ func (d *document) codeLine(s, lang string, w int, state hlState) ([]string, hlS
 		var a []codeSpan
 		a, state = sx.tokens(s, state)
 		var styles strings.Builder
+		styles.Grow(len(s) + len(a)*16)
 		for _, part := range a {
 			ink := d.m.palette.roles[part.role].ink
 			styles.WriteString(ink.start)

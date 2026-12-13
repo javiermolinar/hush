@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -175,8 +176,13 @@ func (m *Model) receiveFeed(msg feedMsg) tea.Cmd {
 		t.awaiting = ""
 	}
 	t.stream = detachStream(s.Streaming)
-	if !reflect.DeepEqual(stream, t.stream) {
+	streamChanged := !streamsEqual(stream, t.stream)
+	if streamChanged {
 		t.streamRevision++
+	}
+	if !t.stream.Present {
+		t.liveCache = blockCache{}
+		t.liveDocs = nil
 	}
 	oldTools := t.tools
 	t.tools = projectTools(s.Tools, s.Streaming, t.entries, t.projected.pending)
@@ -195,7 +201,7 @@ func (m *Model) receiveFeed(msg feedMsg) tea.Cmd {
 	if old != t.info {
 		m.emit(owner, extension.Event{Kind: extension.StatusChanged})
 	}
-	if !reflect.DeepEqual(stream, t.stream) {
+	if streamChanged && len(m.host.events[extension.StreamChanged]) > 0 {
 		m.emit(owner, extension.Event{Kind: extension.StreamChanged, Stream: t.stream})
 	}
 	m.observeTools(owner, oldTools, t.tools)
@@ -210,6 +216,34 @@ func (m *Model) receiveFeed(msg feedMsg) tea.Cmd {
 		review = m.expediteGitDiff()
 	}
 	return tea.Batch(next, m.fetchGap(t), m.maybeOlder(false), m.desktopStatus(owner, old.Status, t.info.Status), probe, review)
+}
+
+func streamsEqual(a, b extension.Stream) bool {
+	if a.Present != b.Present || a.Truncated != b.Truncated {
+		return false
+	}
+	if !a.Present {
+		return true
+	}
+	av, bv := a.Value, b.Value
+	if av.Attempt != bv.Attempt || len(av.Blocks) != len(bv.Blocks) {
+		return false
+	}
+	if (av.Retry == nil) != (bv.Retry == nil) {
+		return false
+	}
+	if av.Retry != nil && *av.Retry != *bv.Retry {
+		return false
+	}
+	for i := range av.Blocks {
+		ab, bb := av.Blocks[i], bv.Blocks[i]
+		if ab.Type != bb.Type || ab.Text != bb.Text || ab.ID != bb.ID ||
+			ab.Name != bb.Name || ab.Kind != bb.Kind ||
+			(ab.Arguments == nil) != (bb.Arguments == nil) || !bytes.Equal(ab.Arguments, bb.Arguments) {
+			return false
+		}
+	}
+	return true
 }
 
 type historyMsg struct {

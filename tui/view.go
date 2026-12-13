@@ -54,9 +54,44 @@ func clipWidth(s string, w int) (string, int) {
 	}
 	return s, n
 }
+
+var spaces256 = strings.Repeat(" ", 256)
+
 func fit(s string, w int) string {
 	s, n := clipWidth(s, w)
-	return s + strings.Repeat(" ", max(0, w-n))
+	pad := w - n
+	if pad <= 0 {
+		return s
+	}
+	if pad <= len(spaces256) {
+		return s + spaces256[:pad]
+	}
+	return s + strings.Repeat(" ", pad)
+}
+
+func (m *Model) spaces(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if n <= len(spaces256) {
+		return spaces256[:n]
+	}
+	if len(m.spacePad) < n {
+		m.spacePad = strings.Repeat(" ", max(n, 256))
+	}
+	return m.spacePad[:n]
+}
+
+func (m *Model) rules(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	const unit = "─"
+	need := n * len(unit)
+	if len(m.rulePad) < need {
+		m.rulePad = strings.Repeat(unit, max(n, 256))
+	}
+	return m.rulePad[:need]
 }
 
 func (m *Model) scrollCell(f *frameMemo, y int) string {
@@ -81,7 +116,34 @@ func (m *Model) View() tea.View {
 			return v
 		}
 	}
-	f := frameMemo{owner: m.active, navigation: m.navigation, theme: m.theme.Revision, width: m.width, height: m.height, rows: make([]string, m.height), hits: make([][]spanHit, m.height)}
+	frameRows := m.frame.rows
+	clear(frameRows)
+	if cap(frameRows) >= m.height {
+		frameRows = frameRows[:m.height]
+	} else {
+		frameRows = make([]string, m.height)
+	}
+	frameHits := m.frame.hits
+	for i := range frameHits {
+		if len(frameHits[i]) > 0 {
+			clear(frameHits[i])
+			frameHits[i] = frameHits[i][:0]
+		}
+	}
+	if cap(frameHits) >= m.height {
+		if len(frameHits) > m.height {
+			clear(frameHits[m.height:])
+		}
+		frameHits = frameHits[:m.height]
+	} else {
+		frameHits = make([][]spanHit, m.height)
+	}
+	imageWants := m.frame.imageWants
+	if len(imageWants) > 0 {
+		clear(imageWants)
+		imageWants = imageWants[:0]
+	}
+	f := frameMemo{owner: m.active, navigation: m.navigation, theme: m.theme.Revision, width: m.width, height: m.height, rows: frameRows, hits: frameHits, imageWants: imageWants}
 	v := tea.NewView("")
 	v.AltScreen = true
 	pane := m.pane()
@@ -166,6 +228,7 @@ func (m *Model) View() tea.View {
 	}
 	f.transcriptHeight = max(0, m.height-fixedRows-len(editorRows)-len(below)-len(completions)-len(widgetAbove)-len(queued)-noticeRows-len(attachments)-len(planRows))
 	rows := m.transcript(t, w, f.transcriptHeight)
+	t.evictOffscreenCaches(rows)
 	origin := 0
 	// Keep short transcripts under their intro. Once the viewport fills,
 	// tail-following scrolls the intro away like any other block.
@@ -207,7 +270,7 @@ func (m *Model) View() tea.View {
 			copySweep = m.copied.sweep
 		}
 	}
-	padding := strings.Repeat(" ", m.width)
+	padding := m.spaces(m.width)
 	margin, railGap := padding[:pane.edge], padding[:pane.edge-1]
 	add := func(y int, r displayRow) {
 		if y < 0 || y >= len(f.rows) {
@@ -568,7 +631,7 @@ func (m *Model) promptRule(t *threadState, w int, paused string, hints []string)
 	if right.text != "" {
 		strokes--
 	}
-	out.text += m.quiet(strings.Repeat("─", max(0, strokes)))
+	out.text += m.quiet(m.rules(max(0, strokes)))
 	mergeRow(&out, right, " ")
 	return out
 }

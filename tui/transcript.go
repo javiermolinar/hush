@@ -15,6 +15,10 @@ import (
 
 const recordBytes = 128 << 10
 const recordRows = 512
+const (
+	blockCacheMargin = 32
+	maxCachedBlocks  = 96
+)
 
 type threadState struct {
 	intro                                                    *introState
@@ -46,6 +50,7 @@ type threadState struct {
 	sendingInput                                             sdk.QueueItem
 	admittedInputs                                           []sdk.QueueItem
 	streamRevision                                           uint64
+	cachedCount, nextEvict                                   int
 	liveCache                                                blockCache
 	liveDocs                                                 map[int]*markdownStream
 	status                                                   map[string]extension.SetStatus
@@ -380,8 +385,83 @@ func (m *Model) blockRows(t *threadState, i, width int) []displayRow {
 			rows = append([]displayRow{{}}, rows...)
 		}
 	}
+	if r.cache.rows == nil {
+		t.cachedCount++
+	}
 	r.cache = blockCache{key, rows}
 	return rows
+}
+
+func (t *threadState) clearRecordCache(r *record) {
+	if r == nil {
+		return
+	}
+	if r.cache.rows != nil && t.cachedCount > 0 {
+		t.cachedCount--
+	}
+	r.cache = blockCache{}
+}
+
+func (t *threadState) evictOffscreenCaches(rows []transcriptLine) {
+	threshold := max(maxCachedBlocks, t.nextEvict)
+	if t.cachedCount <= threshold || len(t.shown) == 0 {
+		return
+	}
+	lo, hi := len(t.shown), -1
+	for _, row := range rows {
+		id := row.anchor.id
+		if id == "" || id == introEntry {
+			continue
+		}
+		if idx := t.shownIndex(id); idx < len(t.shown) && t.shown[idx] == id {
+			lo = idx
+			break
+		}
+	}
+	for i := len(rows) - 1; i >= 0; i-- {
+		id := rows[i].anchor.id
+		if id == "" || id == introEntry {
+			continue
+		}
+		if idx := t.shownIndex(id); idx < len(t.shown) && t.shown[idx] == id {
+			hi = idx
+			break
+		}
+	}
+	if hi < lo {
+		lo = max(0, len(t.shown)-blockCacheMargin)
+		hi = len(t.shown) - 1
+	} else {
+		lo = max(0, lo-blockCacheMargin)
+		hi = min(len(t.shown)-1, hi+blockCacheMargin)
+	}
+	retained := 0
+	for i, id := range t.shown {
+		r := t.entries[id]
+		if r == nil || r.cache.rows == nil {
+			continue
+		}
+		if i < lo || i > hi {
+			r.cache.rows = nil
+		} else {
+			retained++
+		}
+	}
+	t.cachedCount = retained
+	t.nextEvict = max(maxCachedBlocks, retained+blockCacheMargin)
+}
+
+func (t *threadState) evictCaches() {
+	if t == nil {
+		return
+	}
+	for _, r := range t.entries {
+		r.cache = blockCache{}
+	}
+	t.cachedCount = 0
+	t.nextEvict = 0
+	t.liveCache = blockCache{}
+	t.liveDocs = nil
 }
 
 func (r *record) details(t *threadState) bool {

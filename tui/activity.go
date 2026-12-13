@@ -198,7 +198,7 @@ func thoughtTarget(t *threadState, line transcriptLine) string {
 
 func (m *Model) applyActivity(t *threadState, s sdk.State, now time.Time, newRows []*record) {
 	old := t.activity
-	v := activityState{thinkAt: old.thinkAt, thought: old.thought, tools: make(map[string]time.Time)}
+	v := activityState{thinkAt: old.thinkAt, thought: old.thought}
 	if s.Run != nil {
 		v.task, v.answered = s.Run.TaskID, t.answeredLast()
 	}
@@ -268,6 +268,9 @@ func (m *Model) applyActivity(t *threadState, s sdk.State, now time.Time, newRow
 	for _, tool := range t.tools {
 		if tool.Status == "done" {
 			continue
+		}
+		if v.tools == nil {
+			v.tools = make(map[string]time.Time, len(t.tools))
 		}
 		started := old.tools[tool.CallID]
 		if started.IsZero() || old.task != v.task {

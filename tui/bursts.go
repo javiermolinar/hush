@@ -107,7 +107,8 @@ func (r *record) startsTurn() bool {
 }
 
 func (t *threadState) projectRecord(p *activityProjection, r *record) bool {
-	r.bursts, r.burstAnchor, r.afterBurst, r.cache = nil, "", 0, blockCache{}
+	r.bursts, r.burstAnchor, r.afterBurst = nil, "", 0
+	t.clearRecordCache(r)
 	r.voice = voiceAgent
 	r.thoughts = 0
 	e := r.entry.Record
@@ -143,6 +144,7 @@ func (t *threadState) projectRecord(p *activityProjection, r *record) bool {
 			}
 			r.burstAnchor = p.burst.owner.entry.Record.ID
 			p.burst.add(r, i, msg, call)
+			t.clearRecordCache(p.burst.owner)
 			continue
 		}
 		intent := ""
@@ -224,7 +226,6 @@ func (b *toolBurst) add(r *record, i int, msg sdk.Message, call callInfo) {
 		b.start = at
 	}
 	b.end = max(b.end, msg.TimestampMS)
-	b.owner.cache = blockCache{}
 }
 
 func (b *toolBurst) id() string { return string(b.owner.entry.Record.ID) + "/" + strconv.Itoa(b.slot) }

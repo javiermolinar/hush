@@ -112,36 +112,51 @@ type hlState struct {
 
 func (sx *syntax) tokens(l string, st hlState) ([]codeSpan, hlState) {
 	var out []codeSpan
-	emit := func(s string, role colorRole) {
-		if s == "" {
+	var curRole colorRole
+	curStart, curEnd := 0, 0
+	flushSpan := func() {
+		if curEnd > curStart {
+			out = append(out, codeSpan{s: l[curStart:curEnd], role: curRole})
+		}
+		curStart, curEnd = 0, 0
+	}
+	emit := func(start, end int, role colorRole) {
+		if end <= start {
 			return
 		}
-		if n := len(out); n > 0 && out[n-1].role == role {
-			out[n-1].s += s
+		if curEnd == curStart {
+			curRole, curStart, curEnd = role, start, end
 			return
 		}
-		out = append(out, codeSpan{s: s, role: role})
+		if role == curRole && start == curEnd {
+			curEnd = end
+			return
+		}
+		flushSpan()
+		curRole, curStart, curEnd = role, start, end
 	}
 	i, plainFrom := 0, 0
-	flush := func() { emit(l[plainFrom:i], roleNormal) }
+	flush := func() { emit(plainFrom, i, roleNormal) }
 	// what the line above left open
 	if st.comment != "" {
 		end := strings.Index(l, st.comment)
 		if end < 0 {
-			emit(l, roleSyntaxComment)
+			emit(0, len(l), roleSyntaxComment)
+			flushSpan()
 			return out, st
 		}
 		i = end + len(st.comment)
-		emit(l[:i], roleSyntaxComment)
+		emit(0, i, roleSyntaxComment)
 		st.comment, plainFrom = "", i
 	} else if st.str != "" {
 		end := sx.closeString(l, 0, st.str)
 		if end < 0 {
-			emit(l, roleSyntaxLiteral)
+			emit(0, len(l), roleSyntaxLiteral)
+			flushSpan()
 			return out, st
 		}
 		i = end
-		emit(l[:i], roleSyntaxLiteral)
+		emit(0, i, roleSyntaxLiteral)
 		st.str, plainFrom = "", i
 	}
 	for i < len(l) {
@@ -156,8 +171,8 @@ func (sx *syntax) tokens(l string, st hlState) ([]codeSpan, hlState) {
 			for k < len(l) && (isIdentByte(l[k]) || l[k] == '-' || l[k] == ':') {
 				k++
 			}
-			emit(l[i:j], roleNormal)
-			emit(l[j:k], roleSyntaxKeyword)
+			emit(i, j, roleNormal)
+			emit(j, k, roleSyntaxKeyword)
 			i, plainFrom = k, k
 			continue
 		}
@@ -165,31 +180,34 @@ func (sx *syntax) tokens(l string, st hlState) ([]codeSpan, hlState) {
 			flush()
 			end := strings.Index(l[i+len(opener):], closer)
 			if end < 0 {
-				emit(l[i:], roleSyntaxComment)
+				emit(i, len(l), roleSyntaxComment)
+				flushSpan()
 				st.comment = closer
 				return out, st
 			}
 			stop := i + len(opener) + end + len(closer)
-			emit(l[i:stop], roleSyntaxComment)
+			emit(i, stop, roleSyntaxComment)
 			i, plainFrom = stop, stop
 			continue
 		}
 		if sx.lineAt(l, i) {
 			flush()
-			emit(l[i:], roleSyntaxComment)
+			emit(i, len(l), roleSyntaxComment)
+			flushSpan()
 			return out, st
 		}
 		if q := sx.quoteAt(l, i); q != "" {
 			flush()
 			end := sx.closeString(l, i+len(q), q)
 			if end < 0 {
-				emit(l[i:], roleSyntaxLiteral)
+				emit(i, len(l), roleSyntaxLiteral)
+				flushSpan()
 				if slices.Contains(sx.multi, q) {
 					st.str = q
 				}
 				return out, st
 			}
-			emit(l[i:end], roleSyntaxLiteral)
+			emit(i, end, roleSyntaxLiteral)
 			i, plainFrom = end, end
 			continue
 		}
@@ -199,7 +217,7 @@ func (sx *syntax) tokens(l string, st hlState) ([]codeSpan, hlState) {
 			for j < len(l) && (isIdentByte(l[j]) || l[j] == '.' && j+1 < len(l) && l[j+1] >= '0' && l[j+1] <= '9') {
 				j++
 			}
-			emit(l[i:j], roleSyntaxLiteral)
+			emit(i, j, roleSyntaxLiteral)
 			i, plainFrom = j, j
 			continue
 		}
@@ -214,7 +232,7 @@ func (sx *syntax) tokens(l string, st hlState) ([]codeSpan, hlState) {
 			}
 			if sx.keywords[w] && (i == 0 || l[i-1] != '.') { // obj.type is a name
 				flush()
-				emit(l[i:j], roleSyntaxKeyword)
+				emit(i, j, roleSyntaxKeyword)
 				plainFrom = j
 			}
 			i = j
@@ -223,6 +241,7 @@ func (sx *syntax) tokens(l string, st hlState) ([]codeSpan, hlState) {
 		i++
 	}
 	flush()
+	flushSpan()
 	return out, st
 }
 
