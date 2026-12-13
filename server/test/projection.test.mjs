@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { diffRevisions } from "@earendil-works/chord/delta";
-import { projectView } from "../../dist/server/src/durable.js";
-import { cleanJSON, encode, patchShape, stateShape } from "../../dist/server/src/wire.js";
+import { diffStreaming, isGenerationOnlyChange, projectView } from "../../dist/server/src/durable.js";
+import { cleanJSON, encode, parseRecord, patchShape, stateShape } from "../../dist/server/src/wire.js";
 import { projectState } from "../../protocol/v1/native-probe.mjs";
 import { readFrames, Replica } from "../../protocol/v1/replay.mjs";
 
@@ -97,4 +97,98 @@ test("the projection memo does not retain evicted entries", { skip: !global.gc }
     if (refs.every(ref => ref.deref() === undefined)) return;
   }
   assert.fail("evicted record or memoized projection is still retained");
+});
+
+test("streaming fast path matches full projection and diff across all generation transitions", () => {
+  const conv = Object.freeze({ id: 1 });
+  const records = Object.freeze([entry(1), entry(2)]);
+  const agent = Object.freeze({ model: { provider: "faux", modelId: "faux-1" }, thinkingLevel: "off", cwd: "/workspace" });
+  const run = Object.freeze({ taskId: 9, inputs: [10] });
+  const makeView = (generation, extra = {}) => ({
+    conversation: conv, entries: records, before: undefined,
+    docs: { "pi.agent": agent, "pi.live": { run, ...(generation === undefined ? {} : { generation }), ...extra } },
+  });
+
+  const steps = [
+    makeView(undefined),
+    makeView({ attempt: 1, message: { content: [{ type: "text", text: "hello" }] } }),
+    makeView({ attempt: 1, message: { content: [{ type: "text", text: "hello world" }] } }),
+    makeView({ attempt: 1, message: { content: [{ type: "thinking", thinking: "plan" }, { type: "text", text: "hello world" }] } }),
+    makeView({ attempt: 1, message: { content: [{ type: "thinking", thinking: "plan!" }, { type: "text", text: "hello world" }] } }),
+    makeView({ attempt: 1, message: { content: [{ type: "thinking", thinking: "plan!" }, { type: "text", text: "hello world" }] }, retry: { at: 5000 } }),
+    makeView({ attempt: 2, message: { content: [{ type: "text", text: "retry" }] } }),
+    makeView(undefined),
+  ];
+
+  let prevView = steps[0];
+  let prevState = projectView(prevView);
+  for (let i = 1; i < steps.length; i++) {
+    const nextView = steps[i];
+    assert.equal(isGenerationOnlyChange(prevView, nextView), true);
+    const fast = projectView(nextView, { view: prevView, state: prevState });
+    const full = projectView(nextView);
+    assert.equal(encode(fast), encode(full));
+    assert.equal(fast.window, prevState.window);
+
+    const fastDiff = diffStreaming(prevState.streaming, fast.streaming);
+    const fullOps = diffRevisions(prevState, full);
+    assert.deepEqual(fastDiff.ops, fullOps);
+    if (fastDiff.validated) {
+      const delta = { type: "patch", epoch: "e", subscriptionId: "s", baseRev: i - 1, nextRev: i, ops: fastDiff.ops };
+      assert.equal(cleanJSON(fastDiff.ops) && patchShape(delta), true);
+    }
+    prevView = nextView;
+    prevState = fast;
+  }
+
+  // Invalid streaming in fast path still throws internal.
+  assert.throws(() => projectView(makeView({ attempt: 0, message: { content: [] } }), { view: prevView, state: prevState }), { code: "internal" });
+  assert.throws(() => projectView(makeView({ attempt: 1, message: { content: [{ type: "text", text: "\ud800" }] } }), { view: prevView, state: prevState }), { code: "internal" });
+
+  // Non-generation change returns false for isGenerationOnlyChange.
+  assert.equal(isGenerationOnlyChange(prevView, makeView(undefined, { tools: [] })), false);
+});
+
+test("parseRecord rejects duplicate keys with and without escapes", () => {
+  assert.deepEqual(parseRecord(Buffer.from('{"a":1,"b":{"a":2,"c\\u0064":3}}')), { a: 1, b: { a: 2, cd: 3 } });
+  assert.throws(() => parseRecord(Buffer.from('{"a":1,"a":2}')), SyntaxError);
+  assert.throws(() => parseRecord(Buffer.from('{"id":"x","i\\u0064":"y"}')), SyntaxError);
+  assert.throws(() => parseRecord(Buffer.from('{"a" : 1, "a" : 2}')), SyntaxError);
+});
+
+test("projectView rejects payloads that would exceed 256 wire-frame depth inside patch frames", () => {
+  const nested = depth => {
+    let v = "leaf";
+    for (let i = 0; i < depth; i++) v = { n: v };
+    return v;
+  };
+  const conv = Object.freeze({ id: 1 });
+  const agent = Object.freeze({ model: { provider: "faux", modelId: "faux-1" }, thinkingLevel: "off", cwd: "/workspace" });
+  const baseView = { conversation: conv, entries: [], before: undefined, docs: { "pi.agent": agent, "pi.live": {} } };
+  const baseState = projectView(baseView);
+
+  // Streaming toolCall arguments nested 251 levels sit at depth 4 (patch+r+streaming) + 3 (blocks+block+arguments) + 251 = 258 > 256.
+  const deepStreamView = {
+    ...baseView,
+    docs: {
+      "pi.agent": agent,
+      "pi.live": {
+        generation: {
+          attempt: 1,
+          message: { content: [{ type: "toolCall", id: "c1", name: "t", arguments: nested(251) }] },
+        },
+      },
+    },
+  };
+  assert.throws(() => projectView(deepStreamView, { view: baseView, state: baseState }), { code: "internal" });
+
+  // Window entry toolCall arguments nested 248 levels sit at depth 6 (patch+r+window+entries) + 4 (messages+msg+blocks+block+arguments) + 248 > 256.
+  const deepEntry = Object.freeze({
+    id: 99, conversationId: 1, kind: "pi.assistant",
+    model: [{
+      role: "assistant", timestamp: 1, stopReason: "toolUse",
+      content: [{ type: "toolCall", id: "c1", name: "t", arguments: nested(248) }],
+    }],
+  });
+  assert.throws(() => projectView({ ...baseView, entries: [deepEntry] }), { code: "internal" });
 });

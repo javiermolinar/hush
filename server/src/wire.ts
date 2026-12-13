@@ -1,7 +1,7 @@
 import type { JsonValue } from "@earendil-works/chord/delta";
 import schema from "../../protocol/v1/core.schema.json" with { type: "json" };
 import { requestShape } from "./validators.js";
-export { entryShape, patchShape, stateEnvelopeShape, stateShape, successShape } from "./validators.js";
+export { entryShape, patchShape, stateEnvelopeShape, stateShape, streamingShape, successShape } from "./validators.js";
 
 export const MAX_RECORD = 8 * 1024 * 1024;
 export const object = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -73,10 +73,12 @@ export function cleanJSON(value: unknown, depth = 0): value is JsonValue {
   return typeof value !== "bigint" && typeof value !== "symbol" && typeof value !== "function";
 }
 
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 // Parse with V8 for syntax first, then check duplicate keys (including escaped spellings).
 // JSON.parse alone has already discarded them. Each object owns its independent key set.
 export function parseRecord(line: Buffer): unknown {
-  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(line);
+  const text = utf8Decoder.decode(line);
   const value: unknown = JSON.parse(text);
   if (!cleanJSON(value)) throw new SyntaxError("Non-JSON value");
   const stack: (Set<string> | null)[] = [];
@@ -87,14 +89,22 @@ export function parseRecord(line: Buffer): unknown {
     else if (c === 125 || c === 93) stack.pop();
     else if (c === 34) {
       const start = i++;
+      let escaped = false;
       while (text.charCodeAt(i) !== 34) {
-        if (text.charCodeAt(i++) === 92) i++;
+        if (text.charCodeAt(i++) === 92) {
+          escaped = true;
+          i++;
+        }
       }
       let j = i + 1;
-      while (text[j] === " " || text[j] === "\t" || text[j] === "\r" || text[j] === "\n") j++;
-      if (text[j] === ":") {
-        const keys = stack.at(-1)!;
-        const k: string = JSON.parse(text.slice(start, i + 1));
+      while (j < text.length) {
+        const ws = text.charCodeAt(j);
+        if (ws !== 32 && ws !== 9 && ws !== 13 && ws !== 10) break;
+        j++;
+      }
+      if (text.charCodeAt(j) === 58) {
+        const keys = stack[stack.length - 1]!;
+        const k: string = escaped ? JSON.parse(text.slice(start, i + 1)) : text.slice(start + 1, i);
         if (keys.has(k)) throw new SyntaxError("Duplicate object key");
         keys.add(k);
       }
@@ -103,8 +113,8 @@ export function parseRecord(line: Buffer): unknown {
   return value;
 }
 
-export function encode(value: object): string {
-  if (!cleanJSON(value)) throw new WireError("internal");
+export function encode(value: object, validated = false): string {
+  if (!validated && !cleanJSON(value)) throw new WireError("internal");
   const data = JSON.stringify(value);
   if (Buffer.byteLength(data) > MAX_RECORD) throw new WireError("limit");
   return data + "\n";

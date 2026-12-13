@@ -5,7 +5,7 @@
 // Run directly for more samples: HUSH_BENCH_SAMPLES=2000 node server/test/feed-flush.test.mjs
 import { test } from "node:test";
 import { diffRevisions } from "@earendil-works/chord/delta";
-import { projectView } from "../../dist/server/src/durable.js";
+import { diffStreaming, isGenerationOnlyChange, projectView } from "../../dist/server/src/durable.js";
 import { cleanJSON, encode, patchShape } from "../../dist/server/src/wire.js";
 import { checkTarget, samples, summary } from "./perf.mjs";
 
@@ -29,30 +29,44 @@ function entries(n, toolBytes) {
   });
 }
 
+const conversation = Object.freeze({ id: 1 });
+const agent = Object.freeze({ model: { provider: "faux", modelId: "faux-1" }, thinkingLevel: "off", cwd: "/workspace" });
+const run = Object.freeze({ taskId: 900, inputs: [901] });
 const view = (records, text) => ({
-  conversation: { id: 1 }, entries: records, before: undefined,
+  conversation, entries: records, before: undefined,
   docs: {
-    "pi.agent": { model: { provider: "faux", modelId: "faux-1" }, thinkingLevel: "off", cwd: "/workspace" },
-    "pi.live": { run: { taskId: 900, inputs: [901] }, generation: { attempt: 1, message: { content: [{ type: "text", text }] } } },
+    "pi.agent": agent,
+    "pi.live": { run, generation: { attempt: 1, message: { content: [{ type: "text", text }] } } },
   },
 });
 
 function measure(n, toolBytes) {
   const records = entries(n, toolBytes), identity = { epoch: "bench-epoch", subscriptionId: "bench-sub" };
   const phases = { project_and_validate: [], diff: [], encode: [] }, total = [];
-  let before = projectView(view(records, "")), rev = 0, text = "";
+  let prevView = view(records, ""), before = projectView(prevView), rev = 0, text = "";
   for (let i = 0; i < warmup + count; i++) {
-    if (i === warmup) before = projectView(view(records, text = ""));
+    if (i === warmup) {
+      prevView = view(records, text = "");
+      before = projectView(prevView);
+    }
     text += " token";
+    const nextView = view(records, text);
     const t0 = performance.now();
-    const next = projectView(view(records, text));
+    const genOnly = isGenerationOnlyChange(prevView, nextView);
+    const next = genOnly ? projectView(nextView, { view: prevView, state: before }) : projectView(nextView);
     const t1 = performance.now();
-    const ops = diffRevisions(before, next);
+    let ops, validated = false;
+    if (genOnly) {
+      const fast = diffStreaming(before.streaming, next.streaming);
+      if (fast !== null) ({ ops, validated } = fast);
+      else ops = diffRevisions(before, next);
+    } else ops = diffRevisions(before, next);
     const t2 = performance.now();
     const delta = { type: "patch", ...identity, baseRev: rev, nextRev: rev + 1, ops };
-    encode(cleanJSON(ops) && patchShape(delta) ? delta : { ...delta, ops: [["r", next]] });
+    encode(validated || (cleanJSON(ops) && patchShape(delta)) ? delta : { ...delta, ops: [["r", next]] }, true);
     const t3 = performance.now();
     before = next;
+    prevView = nextView;
     rev++;
     if (i < warmup) continue;
     total.push(t3 - t0);

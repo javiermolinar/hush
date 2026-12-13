@@ -3,7 +3,8 @@ import { lstatSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { diffRevisions } from "@earendil-works/chord/delta";
 import type { Harness } from "@earendil-works/pi-durable";
-import { DurableAdapter, nativeStopVersion, parseStop, projectView, requestError, type NativeHost, type StructuralView } from "./durable.js";
+import { diffStreaming, DurableAdapter, isGenerationOnlyChange, nativeStopVersion, parseStop, projectView, requestError,
+  type NativeHost, type ProjectedView, type StructuralView } from "./durable.js";
 export type { NativeHost } from "./durable.js";
 import { clientEnvironment, clientEnvironmentVersion, type ClientEnvironment } from "./client-environment.js";
 import { paneControlVersion, paneFileIdentity, paneLaunchInput, parsePaneCapabilities, threadViewVersion,
@@ -45,6 +46,7 @@ import {
 } from "./wire.js";
 
 const MAX_CONNECTION_REQUESTS = 262_144;
+const MAX_SEEN_IDS = MAX_CONNECTION_REQUESTS;
 const MAX_PENDING_WAITS = 64;
 const MAX_BACKLOG = MAX_RECORD * 2 + 1024;
 
@@ -79,7 +81,6 @@ export interface ServerOptions {
 }
 
 type Context = ReturnType<DurableAdapter["context"]>;
-type Projected = ReturnType<typeof projectView>;
 type EndReason = "overflow" | "source_failed";
 type Write = (record: string, flushed?: () => void) => boolean;
 
@@ -88,11 +89,11 @@ class Feed {
   #pending: StructuralView | undefined;
   #pendingCount = 0;
   #detach?: () => void;
-  #state?: Projected;
+  #view?: StructuralView;
+  #state?: ProjectedView;
   #rev = 0;
   #scheduled?: NodeJS.Immediate;
   #flushing = false;
-  #project = projectView as (view: StructuralView) => Projected | Promise<Projected>;
   #armed = false;
   #closed = false;
   #reason?: EndReason;
@@ -103,7 +104,6 @@ class Feed {
   }
 
   async attach(adapter: DurableAdapter, params: Params["subscribe"], ctx: Context) {
-    this.#project = view => projectView(view);
     const observation = await adapter.observe(params, {
       // Called on the Session line. Retain only the newest immutable view. No projection or socket I/O.
       advance: (call) => {
@@ -115,7 +115,8 @@ class Feed {
       end: () => this.#fail("source_failed"),
     }, ctx);
     this.#detach = () => observation.detach();
-    const state = this.#state = await this.#project(observation.value);
+    const state = this.#state = projectView(observation.value);
+    this.#view = observation.value;
     return { ...this.identity, rev: 0, state };
   }
 
@@ -127,7 +128,7 @@ class Feed {
     this.#scheduled = undefined;
     this.#detach?.();
     this.#detach = undefined;
-    this.#state = this.#pending = undefined;
+    this.#state = this.#view = this.#pending = undefined;
   }
 
   #fail(reason: EndReason) {
@@ -146,7 +147,7 @@ class Feed {
   }
   async #flush() {
     if (this.#reason) {
-      this.write(encode({ type: "state_end", ...this.identity, reason: this.#reason }));
+      this.write(encode({ type: "state_end", ...this.identity, reason: this.#reason }, true));
       this.close();
       return;
     }
@@ -156,22 +157,45 @@ class Feed {
     this.#pendingCount = 0;
     this.#flushing = true;
     try {
-      const candidate = this.#project(view);
-      const next = candidate instanceof Promise ? await candidate : candidate;
+      const prevView = this.#view;
+      const prevState = this.#state!;
+      const genOnly = prevView !== undefined && isGenerationOnlyChange(prevView, view);
+      const next = genOnly ? projectView(view, { view: prevView, state: prevState }) : projectView(view);
       if (this.#closed || this.#reason) return;
       if (this.backpressured()) {
         this.#pending ??= view;
         return;
       }
-      const ops = diffRevisions(this.#state!, next);
-      if (ops.length === 0) return;
+      if (next === prevState) {
+        this.#view = view;
+        return;
+      }
+      let ops: ReturnType<typeof diffRevisions>;
+      let validated = false;
+      if (genOnly) {
+        const fast = diffStreaming(prevState.streaming, next.streaming);
+        if (fast !== null) {
+          ops = fast.ops;
+          validated = fast.validated;
+        } else {
+          ops = diffRevisions(prevState, next);
+        }
+      } else {
+        ops = diffRevisions(prevState, next);
+      }
+      if (ops.length === 0) {
+        this.#view = view;
+        this.#state = next;
+        return;
+      }
       const base = { type: "patch", ...this.identity, baseRev: this.#rev, nextRev: this.#rev + 1 };
       const delta = { ...base, ops };
       // A Chord delta may have a nested path too deep for v1, or a split UTF-16 suffix.
-      const frame = cleanJSON(ops) && patchShape(delta) ? delta : { ...base, ops: [["r", next]] };
-      if (this.write(encode(frame))) {
+      const frame = validated || (cleanJSON(ops) && patchShape(delta)) ? delta : { ...base, ops: [["r", next]] };
+      if (this.write(encode(frame, true))) {
         this.#rev++;
         this.#state = next;
+        this.#view = view;
       }
     } catch (err) {
       this.#fail(err instanceof WireError && err.code === "limit" ? "overflow" : "source_failed");
@@ -186,6 +210,8 @@ class Peer {
   readonly #abort = new AbortController();
   readonly #context: Context;
   readonly #seen = new Set<string>();
+  #seenWatermark = 0;
+  #requestCount = 0;
   #version?: number;
   #intro?: { host: IntroHost; version: IntroVersion };
   #threadDirectory?: { host: ThreadDirectoryHost; version: ThreadDirectoryVersion; workspace?: ThreadWorkspaceVersion };
@@ -348,12 +374,34 @@ class Peer {
     }).finally(() => this.#pendingMetadata.delete(capability));
   }
 
+  #recordSeen(id: string): boolean {
+    if (this.#requestCount >= MAX_CONNECTION_REQUESTS) return false;
+    const first = id.charCodeAt(0);
+    if (first >= 49 && first <= 57 && id.length <= 16) {
+      const n = Number(id);
+      if (Number.isSafeInteger(n) && String(n) === id) {
+        if (n <= this.#seenWatermark) return false;
+        if (n === this.#seenWatermark + 1) {
+          this.#seenWatermark = n;
+          while (this.#seen.size > 0 && this.#seen.delete(String(this.#seenWatermark + 1))) {
+            this.#seenWatermark++;
+          }
+          this.#requestCount++;
+          return true;
+        }
+      }
+    }
+    if (this.#seen.has(id) || this.#seen.size >= MAX_SEEN_IDS) return false;
+    this.#seen.add(id);
+    this.#requestCount++;
+    return true;
+  }
+
   async #request(raw: unknown) {
     if (!object(raw) || raw.type !== "request" || !token(raw.id) || typeof raw.method !== "string" ||
         !raw.method.length || raw.method.length > 320 || [...raw.method].length > 160 ||
-        this.#seen.has(raw.id) || this.#seen.size >= MAX_CONNECTION_REQUESTS) throw new WireError("invalid_request");
+        !this.#recordSeen(raw.id)) throw new WireError("invalid_request");
     const req = raw as Envelope;
-    this.#seen.add(req.id);
     try {
       if (req.method !== "hello" && !this.#version) throw new WireError("not_negotiated");
       if (Object.keys(req).length !== 4 || !object(req.params)) throw new WireError("invalid_request");

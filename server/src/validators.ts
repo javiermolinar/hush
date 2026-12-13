@@ -13,7 +13,7 @@ function refs<const N extends string, const S extends { $id: string; $defs: obje
 
 const { window: stateWindow } = core.$defs.state.properties;
 const shapes = {
-  ...refs(core, { requestShape: "request", successShape: "success", patchShape: "patch", stateShape: "state", entryShape: "entry" }),
+  ...refs(core, { requestShape: "request", successShape: "success", patchShape: "patch", stateShape: "state", entryShape: "entry", streamingShape: "streaming" }),
   // Entries are verified when projected. Validate everything else on each feed.
   stateEnvelopeShape: {
     ...core.$defs.state, $defs: core.$defs,
@@ -49,7 +49,7 @@ function validator(name: keyof typeof shapes) {
 }
 
 export const requestShape = validator("requestShape"), successShape = validator("successShape"), patchShape = validator("patchShape"),
-  stateShape = validator("stateShape"), entryShape = validator("entryShape"), stateEnvelopeShape = validator("stateEnvelopeShape"),
+  stateShape = validator("stateShape"), entryShape = validator("entryShape"), streamingShape = validator("streamingShape"), stateEnvelopeShape = validator("stateEnvelopeShape"),
   imageSubmit = validator("imageSubmit"), imageGet = validator("imageGet"), imageSuccess = validator("imageSuccess"),
   introGet = validator("introGet"), introRename = validator("introRename"), introRecover = validator("introRecover"),
   introSuccess = validator("introSuccess"), introSuccessV2 = validator("introSuccessV2"),

@@ -1,6 +1,6 @@
 // Adapter for the pinned Durable public API. No host settings, provider credentials or Pi CLI imports.
 import { withAbortSignal, BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { JsonValue } from "@earendil-works/chord/delta";
+import { diffRevisions, type JsonValue } from "@earendil-works/chord/delta";
 import {
   AgentDoc, ConversationBusy, ConversationIdle, ReadOnlySession, ResetEntry, configure,
   type AgentChange, type AgentState, type Conversation, type ConversationId, type ConversationRecord, type ConversationView,
@@ -18,7 +18,7 @@ import { scheduleNoticeKind, scheduleReportKind } from "./scheduling.js";
 import { subagentResultsKind } from "./subagents.js";
 import { checkpointKind, effectKind } from "./checkpoints.js";
 import type { CatalogCreation } from "./model-catalog.js";
-import { cleanJSON, durableID, encode, entryShape, object, stateEnvelopeShape, WireError,
+import { cleanJSON, durableID, encode, entryShape, object, stateEnvelopeShape, streamingShape, WireError,
   type CoreRequest, type ExplicitRange, type Params } from "./wire.js";
 
 function inputEntry(environment: ClientEnvironment | undefined, pane?: SelectPaneAdmission) {
@@ -102,8 +102,9 @@ function projectWindowEntry(entry: EntryRecord) {
   const cached = projectedEntries.get(entry);
   if (cached) return cached;
   const projected = projectEntry(entry);
-  // Use the same depth limit as the whole state at window.entries[i].
-  if (!cleanJSON(projected, 3) || !entryShape(projected)) throw new WireError("internal");
+  // Account for the maximum wire-frame nesting offset:
+  // { type:"patch", ops:[["r", { window:{ entries:[projected] } }]] } => depth 6.
+  if (!cleanJSON(projected, 6) || !entryShape(projected)) throw new WireError("internal");
   projectedEntries.set(entry, projected);
   return projected;
 }
@@ -124,7 +125,31 @@ export function projectUsage(ledger: UsageState | undefined) {
 }
 
 type Builtins = { "pi.agent"?: AgentState; "pi.live"?: LiveState; "pi.usage"?: UsageState; "pi.inbox"?: InboxState };
-export function projectView(view: ConversationView) {
+
+function projectStreaming(generation: LiveState["generation"]) {
+  if (!generation) return undefined;
+  return {
+    attempt: generation.attempt,
+    blocks: blocks(generation.message?.content),
+    ...field("retry", generation.retry && { atMs: generation.retry.at, detail: "Generation will retry" }),
+  };
+}
+
+export function isGenerationOnlyChange(prev: ConversationView, next: ConversationView): boolean {
+  if (prev.conversation !== next.conversation || prev.entries !== next.entries || prev.before !== next.before) return false;
+  const prevDocs: Builtins = prev.docs, nextDocs: Builtins = next.docs;
+  if (prevDocs["pi.agent"] !== nextDocs["pi.agent"] || prevDocs["pi.usage"] !== nextDocs["pi.usage"] ||
+      prevDocs["pi.inbox"] !== nextDocs["pi.inbox"]) return false;
+  const prevLive = prevDocs["pi.live"], nextLive = nextDocs["pi.live"];
+  if (prevLive === nextLive) return true;
+  return prevLive?.tools === nextLive?.tools &&
+    prevLive?.compactions === nextLive?.compactions &&
+    prevLive?.compactionFailure === nextLive?.compactionFailure &&
+    prevLive?.run === nextLive?.run &&
+    prevLive?.runFailure === nextLive?.runFailure;
+}
+
+function projectFullView(view: ConversationView) {
   const docs: Builtins = view.docs;
   const agent = docs["pi.agent"] ?? {};
   const live = docs["pi.live"] ?? {};
@@ -161,17 +186,80 @@ export function projectView(view: ConversationView) {
     }),
     ...field("run", live.run && { taskId: id(live.run.taskId), submissionIds: live.run.inputs.map(id) }),
     ...field("failure", live.runFailure && { taskId: id(live.runFailure.taskId), reason: live.runFailure.reason }),
-    ...field("streaming", live.generation && {
-      attempt: live.generation.attempt, blocks: blocks(live.generation.message?.content),
-      ...field("retry", live.generation.retry && { atMs: live.generation.retry.at, detail: "Generation will retry" }),
-    }),
+    ...field("streaming", projectStreaming(live.generation)),
   };
   // The envelope validator still sees the real array (including its size).
   // Only cleanJSON's recursive pass skips the already-checked entries.
-  if (!cleanJSON({ ...state, window: { ...state.window, entries: [] } }) || !stateEnvelopeShape(state)) {
+  // Account for ["r", state] inside { type:"patch", ops:[...] } => depth 3.
+  if (!cleanJSON({ ...state, window: { ...state.window, entries: [] } }, 3) || !stateEnvelopeShape(state)) {
     throw new WireError("internal");
   }
   return state as typeof state & JsonValue;
+}
+
+export type ProjectedView = ReturnType<typeof projectFullView>;
+
+export function projectView(view: ConversationView, previous?: { view: ConversationView; state: ProjectedView }): ProjectedView {
+  if (previous && isGenerationOnlyChange(previous.view, view)) {
+    const prevGen = (previous.view.docs as Builtins)["pi.live"]?.generation;
+    const nextGen = (view.docs as Builtins)["pi.live"]?.generation;
+    if (prevGen === nextGen) return previous.state;
+    const streaming = projectStreaming(nextGen);
+    // Account for ["r", { streaming }] inside { type:"patch", ops:[...] } => depth 4.
+    if (streaming !== undefined && (!cleanJSON(streaming, 4) || !streamingShape(streaming))) {
+      throw new WireError("internal");
+    }
+    if (streaming === undefined) {
+      if (previous.state.streaming === undefined) return previous.state;
+      const { streaming: _, ...rest } = previous.state as Record<string, unknown>;
+      return rest as unknown as ProjectedView;
+    }
+    return { ...(previous.state as Record<string, unknown>), streaming } as unknown as ProjectedView;
+  }
+  return projectFullView(view);
+}
+
+export function diffStreaming(
+  before: ProjectedView["streaming"],
+  after: ProjectedView["streaming"],
+): { ops: ReturnType<typeof diffRevisions>; validated: boolean } | null {
+  if (before === after) return { ops: [], validated: true };
+  if (before === undefined) return { ops: [["s", ["streaming"], after as unknown as JsonValue]], validated: true };
+  if (after === undefined) return { ops: [["d", ["streaming"]]], validated: true };
+  if (before.attempt === after.attempt && before.retry === undefined && after.retry === undefined &&
+      before.blocks.length === after.blocks.length) {
+    let diffIdx = -1;
+    let fast = true;
+    for (let i = 0; i < after.blocks.length; i++) {
+      const b = before.blocks[i]!, a = after.blocks[i]!;
+      if (b.type !== a.type) { fast = false; break; }
+      if (b.type === "text" || b.type === "thinking") {
+        const bt = b.text, at = a.text;
+        if (typeof bt !== "string" || typeof at !== "string") { fast = false; break; }
+        if (bt !== at) {
+          if (diffIdx !== -1 || at.length <= bt.length || at.slice(0, bt.length) !== bt) { fast = false; break; }
+          diffIdx = i;
+        }
+      } else if (b.type === "omitted") {
+        if (b.kind !== a.kind) { fast = false; break; }
+      } else {
+        fast = false;
+        break;
+      }
+    }
+    if (fast) {
+      if (diffIdx === -1) return { ops: [], validated: true };
+      const bt = (before.blocks[diffIdx] as { text: string }).text;
+      const at = (after.blocks[diffIdx] as { text: string }).text;
+      const suffix = at.slice(bt.length);
+      if (suffix.isWellFormed()) {
+        return { ops: [["a", ["streaming", "blocks", diffIdx, "text"], suffix]], validated: true };
+      }
+    }
+  }
+  const ops = diffRevisions({ streaming: before as unknown as JsonValue }, { streaming: after as unknown as JsonValue });
+  if (ops.length > 0 && ops[0]?.[0] === "r") return null;
+  return { ops, validated: false };
 }
 
 function projectSubmission(row: SubmissionRecord | undefined, thread: ConversationId) {
@@ -566,7 +654,7 @@ export class DurableAdapter {
     const next: ExplicitRange | null = eligible.length > limit && last
       ? (range.kind === "after" ? { ...range, afterEntryId: id(last.id) } : { ...range, beforeEntryId: id(last.id) }) : null;
     return {
-      threadId, entries: (ascending ? selected : selected.reverse()).map(projectEntry),
+      threadId, entries: (ascending ? selected : selected.reverse()).map(projectWindowEntry),
       nextCursor: next ? this.#cursors.encode(namespace, next) : null,
     };
   }

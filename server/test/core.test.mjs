@@ -96,6 +96,18 @@ test("negotiation, strict frames, and uninstalled operations never touch the Har
   raw.socket.write(message);
   await raw.ended;
   assert.equal(raw.frames.length, 1);
+
+  const seq = await client(t, path);
+  seq.socket.write('{"type":"request","id":"1","method":"hello","params":{"versions":[1]}}\n');
+  result(await seq.wait(frame => frame.id === "1"));
+  seq.socket.write('{"type":"request","id":"3","method":"thread.list","params":{"limit":1}}\n');
+  result(await seq.wait(frame => frame.id === "3"));
+  seq.socket.write('{"type":"request","id":"2","method":"thread.list","params":{"limit":1}}\n');
+  result(await seq.wait(frame => frame.id === "2"));
+  // Now watermark has advanced past 1, 2, 3; reusing "1" or "3" must close the connection.
+  seq.socket.write('{"type":"request","id":"3","method":"thread.list","params":{"limit":1}}\n');
+  await seq.ended;
+  assert.equal(seq.frames.length, 3);
 });
 
 test("runtime stop is negotiated, validated and acknowledged before shutdown", async t => {
@@ -430,4 +442,17 @@ test("settings capability validates changes and detached replies", async t => {
   t.after(() => plain.close());
   result(await plain.send("hello", { versions: [1] }));
   code(await plain.send("ext.settings.get", {}), "unsupported_capability");
+});
+
+test("Peer accepts more than 4096 non-sequential token request IDs on one connection", async t => {
+  const { path } = await fixture(t);
+  const wire = await dial(path);
+  t.after(() => wire.close());
+  result(await wire.send("hello", { versions: [1] }));
+  for (let i = 1; i <= 4110; i++) {
+    const id = `req-${i}`;
+    wire.socket.write(JSON.stringify({ type: "request", id, method: "thread.list", params: { limit: 1 } }) + "\n");
+    const reply = await wire.wait(f => f.type === "response" && f.id === id);
+    assert.equal(reply.ok, true);
+  }
 });
