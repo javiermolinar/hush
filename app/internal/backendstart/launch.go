@@ -69,30 +69,45 @@ func findBundle(path string) (string, error) {
 var nodeVersion = regexp.MustCompile(`^v([0-9]+)\.([0-9]+)\.[0-9]+$`)
 
 func findNode(ctx context.Context) (path, version string, err error) {
+	path, version, _, err = findNodeCached(ctx, "")
+	return
+}
+
+func findNodeCached(ctx context.Context, agent string) (path, version string, fromCache bool, err error) {
 	path, err = exec.LookPath("node")
 	if err != nil {
-		return "", "", errors.New("starting a local backend requires Node.js 22.19.0 or newer on PATH")
+		return "", "", false, errors.New("starting a local backend requires Node.js 22.19.0 or newer on PATH")
+	}
+	if cached, ok := readCachedNodeVersion(agent, path); ok {
+		return path, cached, true, nil
 	}
 	check, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(check, path, "--version").Output()
 	if err != nil {
-		return "", "", fmt.Errorf("check Node.js version: %w", err)
+		return "", "", false, fmt.Errorf("check Node.js version: %w", err)
 	}
 	version = strings.TrimSpace(string(out))
+	if err := parseNodeVersion(version); err != nil {
+		return "", "", false, err
+	}
+	return path, version, false, nil
+}
+
+func parseNodeVersion(version string) error {
 	match := nodeVersion.FindStringSubmatch(version)
 	if match == nil {
-		return "", "", errors.New("could not read the Node.js version (requires 22.19.0 or newer)")
+		return errors.New("could not read the Node.js version (requires 22.19.0 or newer)")
 	}
 	major, majorErr := strconv.Atoi(match[1])
 	minor, minorErr := strconv.Atoi(match[2])
 	if majorErr != nil || minorErr != nil {
-		return "", "", errors.New("could not read the Node.js version (requires 22.19.0 or newer)")
+		return errors.New("could not read the Node.js version (requires 22.19.0 or newer)")
 	}
 	if major < 22 || major == 22 && minor < 19 {
-		return "", "", fmt.Errorf("starting a local backend requires Node.js 22.19.0 or newer; found %s", version)
+		return fmt.Errorf("starting a local backend requires Node.js 22.19.0 or newer; found %s", version)
 	}
-	return path, version, nil
+	return nil
 }
 
 var errContended = errors.New("another backend holds the data-directory lock")
@@ -111,9 +126,14 @@ func LocalRuntime(ctx context.Context, bundle string) (node, entry string, err e
 }
 
 func localRuntime(ctx context.Context, bundle string) (node, entry, version string, err error) {
+	node, entry, version, _, err = localRuntimeForAgent(ctx, bundle, "")
+	return
+}
+
+func localRuntimeForAgent(ctx context.Context, bundle, agent string) (node, entry, version string, versionCached bool, err error) {
 	entry, err = findBundle(bundle)
 	if err == nil {
-		node, version, err = findNode(ctx)
+		node, version, versionCached, err = findNodeCached(ctx, agent)
 	}
 	return
 }
@@ -191,11 +211,11 @@ func RuntimeEnv() []string {
 	return out
 }
 
-func launch(ctx context.Context, node, bundle, version string, t target) (resultErr error) {
+func launch(ctx context.Context, node, bundle, version string, versionCached bool, t target) (resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	entry, cache, cleanup, err := managedInvocation(bundle, node, version, t)
+	entry, cache, cleanup, err := managedInvocation(bundle, node, version, versionCached, t)
 	if err != nil {
 		return err
 	}

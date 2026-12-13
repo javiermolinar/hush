@@ -6,7 +6,6 @@ import { WireError } from "../../server/src/wire.js";
 import type { FitJob } from "./image-worker.js";
 import type { WasmAssets } from "./wasm-assets.js";
 
-declare const HUSH_IMAGE_WORKER: string | undefined;
 type Fitted = Awaited<ReturnType<ImagesHost["fit"]>>;
 
 export class ImageFitter implements ImagesHost {
@@ -33,15 +32,19 @@ export class ImageFitter implements ImagesHost {
     };
     this.#fitting = true;
     try {
-      const wasm = await this.assets?.read("photon").catch(() => { throw new WireError("internal"); });
+      const [wasm, file] = this.assets
+        ? await Promise.all([
+            this.assets.read("photon"),
+            this.assets.readWorkerUrl("imageWorker"),
+          ]).catch(() => { throw new WireError("internal"); })
+        : [undefined, new URL("./image-worker.js", import.meta.url)];
       if (this.#closed) throw new WireError("internal");
       signal.throwIfAborted();
-      return await this.#fit({ images, limits, wasm }, signal);
+      return await this.#fit({ images, limits, wasm }, file, signal);
     } finally { this.#fitting = false; }
   }
 
-  async #fit(job: FitJob, signal: AbortSignal): Promise<Fitted> {
-    const file = typeof HUSH_IMAGE_WORKER === "undefined" ? new URL("./image-worker.js", import.meta.url) : new URL(HUSH_IMAGE_WORKER);
+  async #fit(job: FitJob, file: URL, signal: AbortSignal): Promise<Fitted> {
     const worker = this.#worker = new Worker(file, {
       workerData: job, transferList: job.wasm ? [job.wasm.buffer] : [],
     });

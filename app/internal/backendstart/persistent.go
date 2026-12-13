@@ -108,11 +108,11 @@ func (t target) ensure(ctx context.Context, bundlePath string) error {
 	} else if installed {
 		return t.waitSupervisor(startup)
 	}
-	node, bundle, version, err := localRuntime(startup, bundlePath)
+	node, bundle, version, versionCached, err := localRuntimeForAgent(startup, bundlePath, t.agent)
 	if err != nil {
 		return err
 	}
-	err = launch(startup, node, bundle, version, t)
+	err = launch(startup, node, bundle, version, versionCached, t)
 	if errors.Is(err, errSupervised) { // An install raced the pre-launch probe.
 		return t.waitSupervisor(startup)
 	}

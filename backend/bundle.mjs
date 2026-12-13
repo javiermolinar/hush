@@ -15,6 +15,8 @@ const common = {
   platform: "node",
   target: "node22.19",
   format: "esm",
+  minify: true,
+  keepNames: true,
   legalComments: "eof",
   metafile: true,
   plugins: [{
@@ -39,15 +41,15 @@ function check(result) {
   return result;
 }
 
-// Worker JS stays inline. It can run even after the launcher removes the
-// extracted backend and its directory; WASM is loaded separately on demand.
+// Worker JS is packed into .wasm-pack and loaded on demand through the open
+// pack descriptor, keeping worker code out of the eager main-bundle parse path.
 async function worker(entry, define, plugins = common.plugins) {
   const result = check(await build({ ...common, entryPoints: [entry], write: false, define, plugins,
     // In a data: URL worker, import.meta.url is not a valid createRequire base.
     banner: { js: 'import { createRequire as hushCreateRequire } from "node:module"; const require = hushCreateRequire(process.execPath);' },
   }));
   return {
-    url: "data:text/javascript;base64," + Buffer.from(result.outputFiles[0].contents).toString("base64"),
+    bytes: Buffer.from(result.outputFiles[0].contents),
     meta: result.metafile,
   };
 }
@@ -74,15 +76,24 @@ const [imageWorker, codemodeWorker] = await Promise.all([
   worker(fileURLToPath(import.meta.resolve("@earendil-works/pi-codemode/worker"))),
 ]);
 const slice = (bytes, offset) => ({ offset, length: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
-const wasmIndex = { photon: slice(photon, 0), quickjs: slice(quickjs, photon.length) };
+const packedAssets = [
+  ["photon", photon],
+  ["quickjs", quickjs],
+  ["imageWorker", imageWorker.bytes],
+  ["codemodeWorker", codemodeWorker.bytes],
+];
+let packOffset = 0;
+const wasmIndex = Object.fromEntries(packedAssets.map(([name, bytes]) => {
+  const entrySlice = slice(bytes, packOffset);
+  packOffset += bytes.length;
+  return [name, entrySlice];
+}));
 const wire = configureValidators(true);
 const validators = standaloneValidators(wire.ajv, wire.exports);
 const stem = "dist/hush-backend";
 const entry = stem + ".mjs";
 const main = check(await build({ ...common, entryPoints: ["backend/src/entry.ts"], outfile: entry,
   define: {
-    HUSH_IMAGE_WORKER: JSON.stringify(imageWorker.url),
-    HUSH_CODEMODE_WORKER: JSON.stringify(codemodeWorker.url),
     HUSH_WASM_INDEX: JSON.stringify(wasmIndex),
     HUSH_SYSTEM_PROMPT: JSON.stringify(readFileSync("backend/src/prompts/system.md", "utf8")),
   },
@@ -91,7 +102,7 @@ const main = check(await build({ ...common, entryPoints: ["backend/src/entry.ts"
       ({ contents: validators, resolveDir: dirname(path), loader: "js" }));
   } }],
 }));
-writeFileSync(entry + ".wasm-pack", Buffer.concat([photon, quickjs]));
+writeFileSync(entry + ".wasm-pack", Buffer.concat(packedAssets.map(([, bytes]) => bytes)));
 writeFileSync(stem + "-inputs.json", JSON.stringify({
   main: main.metafile, image: imageWorker.meta, codemode: codemodeWorker.meta, wasm: wasmIndex,
   npmLockSha256, quickjsWasmPath: relative(process.cwd(), quickjsSource),

@@ -7,8 +7,6 @@ import { CODEMODE_TOOL_NAME, createCodemodeExtension, type CodemodeToolInput } f
 
 import type { WasmAssets } from "./wasm-assets.js";
 
-declare const HUSH_CODEMODE_WORKER: string | undefined;
-
 const maxScriptBytes = 32 * 1024;
 const maxOutputTokens = 1500; // Pi's estimate, backed by the byte limit below.
 const maxTimeMs = 10_000;
@@ -68,12 +66,24 @@ function scriptAgent(agent: Agent): Agent {
 
 export function workspaceCodemode(assets: WasmAssets | undefined) {
   let wasm: Promise<WebAssembly.Module> | undefined;
+  let workerUrl: URL | undefined;
   let workers = 0;
   const sandbox = new WorkspaceSandbox({
-    // The worker launcher accesses this getter on the first execution, not
-    // when Durable registers the tool. Deduplicate concurrent first calls.
-    get wasm() { return assets && (wasm ??= assets.read("quickjs").then(bytes => WebAssembly.compile(bytes))); },
-    workerUrl: typeof HUSH_CODEMODE_WORKER === "undefined" ? undefined : new URL(HUSH_CODEMODE_WORKER),
+    // The worker launcher awaits this getter before reading workerUrl on the
+    // first execution, not when Durable registers the tool. Deduplicate concurrent calls.
+    get wasm() {
+      return assets && (wasm ??= Promise.all([
+        assets.read("quickjs").then(bytes => WebAssembly.compile(bytes)),
+        assets.readWorkerUrl("codemodeWorker"),
+      ]).then(([mod, url]) => {
+        workerUrl = url;
+        return mod;
+      }, err => {
+        wasm = undefined;
+        throw err;
+      }));
+    },
+    get workerUrl() { return workerUrl; },
     memoryLimitBytes: 32 * 1024 * 1024,
     acquireWorker() {
       if (workers >= maxWorkers) throw new Error("Codemode worker limit reached");

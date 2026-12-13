@@ -3,13 +3,16 @@ import { constants } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { BackendError } from "./config.js";
 
-export type WasmAsset = "photon" | "quickjs";
+export type WasmAsset = "photon" | "quickjs" | "imageWorker" | "codemodeWorker";
+export type WorkerAsset = "imageWorker" | "codemodeWorker";
 type Slice = { offset: number; length: number; sha256: string };
 declare const HUSH_WASM_INDEX: Record<WasmAsset, Slice> | undefined;
 
 // The launcher unlinks its extraction directory after ready. Keep the inode
-// open, but don't read, decode, hash or compile any WASM until a tool needs it.
+// open, but don't read, decode, hash or compile any WASM or worker JS until a tool needs it.
 export class WasmAssets {
+  readonly #workerUrls = new Map<WorkerAsset, Promise<URL>>();
+
   private constructor(private readonly file: FileHandle, private readonly index: Record<WasmAsset, Slice>) {}
 
   static async open(entry: string): Promise<WasmAssets | undefined> {
@@ -18,7 +21,10 @@ export class WasmAssets {
     try {
       file = await open(new URL(entry + ".wasm-pack"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       const st = await file.stat();
-      const size = HUSH_WASM_INDEX.quickjs.offset + HUSH_WASM_INDEX.quickjs.length;
+      let size = 0;
+      for (const slice of Object.values(HUSH_WASM_INDEX)) {
+        size = Math.max(size, slice.offset + slice.length);
+      }
       if (!st.isFile() || st.size !== size) throw new BackendError("wasm_pack");
       return new WasmAssets(file, HUSH_WASM_INDEX);
     } catch {
@@ -38,6 +44,21 @@ export class WasmAssets {
     // The hash is in the entry that the store gate and release checks bind.
     if (createHash("sha256").update(bytes).digest("hex") !== sha256) throw new Error("bad backend WASM asset");
     return bytes;
+  }
+
+  readWorkerUrl(asset: WorkerAsset): Promise<URL> {
+    let pending = this.#workerUrls.get(asset);
+    if (!pending) {
+      pending = this.read(asset).then(
+        bytes => new URL("data:text/javascript;base64," + bytes.toString("base64")),
+        err => {
+          this.#workerUrls.delete(asset);
+          throw err;
+        },
+      );
+      this.#workerUrls.set(asset, pending);
+    }
+    return pending;
   }
 
   close() { return this.file.close(); }

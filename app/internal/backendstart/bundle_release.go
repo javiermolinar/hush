@@ -9,3 +9,6 @@ var releaseBackend []byte
 
 //go:embed release-assets/hush-backend.mjs.wasm-pack
 var releaseWasmPack []byte
+
+//go:embed release-assets/hush-backend.mjs.sha256
+var releaseBackendSHA256 string

@@ -269,3 +269,28 @@ test("revoked workspace trust blocks Codemode replay even after execution intent
 
 test("a replacement grant cannot authorize replay of a previously admitted Codemode attempt", { timeout: 20_000 },
   t => codemodeRecovery(t, "regrant"));
+
+test("workspaceCodemode retries lazy worker and WASM loading after a transient read failure", async () => {
+  const { workspaceCodemode } = await import("../../dist/backend/src/codemode.js");
+  let attempts = 0;
+  const fakeAssets = {
+    async read() {
+      attempts++;
+      if (attempts === 1) throw new Error("transient read error");
+      // Minimal valid empty WASM module header.
+      return Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    },
+    async readWorkerUrl() {
+      return new URL("data:text/javascript;base64,");
+    },
+  };
+  const { sandbox } = workspaceCodemode(fakeAssets);
+  // Access the private options via a run attempt or verify via sandbox.execute failure -> retry.
+  // First execution fails during wasm load (transient error); second attempt retries fakeAssets.read().
+  const first = await sandbox.execute("return 1;", { timeoutMs: 1000 });
+  assert.equal(first.ok, false);
+  assert.equal(attempts, 1);
+  await sandbox.execute("return 1;", { timeoutMs: 1000 });
+  assert.equal(attempts, 2);
+  await sandbox.close();
+});

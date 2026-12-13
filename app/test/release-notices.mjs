@@ -70,18 +70,14 @@ const bundle = read('dist/hush-backend.mjs');
 const pack = read('dist/hush-backend.mjs.wasm-pack');
 const bytes = read(join(install, 'hush'));
 assert.ok(bytes.includes(bundle), 'archive executable does not contain measured backend');
+assert.ok(bytes.includes(sha(bundle)), 'archive executable does not contain measured backend digest');
 assert.ok(bytes.includes(pack), 'archive executable does not contain measured WASM pack');
-const workerSources = Array.from(bundle.toString('utf8').matchAll(/data:text\/javascript;base64,([A-Za-z0-9+/=]{100,})/g),
-  ([, url]) => Buffer.from(url, 'base64').toString('utf8'));
-assert.equal(workerSources.length, 2);
+const inlineWorkers = Array.from(bundle.toString('utf8').matchAll(/data:text\/javascript;base64,([A-Za-z0-9+/=]{100,})/g));
+assert.equal(inlineWorkers.length, 0, 'lazy workers must not be inlined in primary bundle');
+const workerSources = [];
 const embeddedWasm = new Set();
-for (const src of [bundle.toString('utf8'), ...workerSources]) {
-  for (const [, payload] of src.matchAll(/\b(AGFzbQE[A-Za-z0-9+/=]{120,})/g)) {
-    embeddedWasm.add(sha(Buffer.from(payload, 'base64')));
-  }
-}
 let packEnd = 0;
-for (const name of ['photon', 'quickjs']) {
+for (const name of ['photon', 'quickjs', 'imageWorker', 'codemodeWorker']) {
   const { offset, length, sha256 } = input.wasm[name];
   assert.equal(offset, packEnd);
   assert.ok(length > 0 && Number.isSafeInteger(length) && offset + length <= pack.length);
@@ -89,9 +85,20 @@ for (const name of ['photon', 'quickjs']) {
   const payload = pack.subarray(offset, packEnd);
   assert.equal(sha(payload), sha256);
   if (name === 'quickjs') assert.equal(sha(read(input.quickjsWasmPath)), sha256, 'the resolved QuickJS source must match the packed asset');
-  assert.ok(bundle.includes(sha256), 'backend identity must bind each WASM asset');
-  assert.ok(!embeddedWasm.has(sha256), 'lazy WASM must not be inlined');
-  embeddedWasm.add(sha256);
+  assert.ok(bundle.includes(sha256), 'backend identity must bind each packed asset');
+  if (name === 'imageWorker' || name === 'codemodeWorker') {
+    workerSources.push(payload.toString('utf8'));
+  } else {
+    embeddedWasm.add(sha256);
+  }
+}
+assert.equal(workerSources.length, 2);
+for (const src of [bundle.toString('utf8'), ...workerSources]) {
+  for (const [, payload] of src.matchAll(/\b(AGFzbQE[A-Za-z0-9+/=]{120,})/g)) {
+    const digest = sha(Buffer.from(payload, 'base64'));
+    assert.ok(!embeddedWasm.has(digest), 'lazy WASM must not be inlined');
+    embeddedWasm.add(digest);
+  }
 }
 assert.equal(packEnd, pack.length);
 assert.deepEqual([...embeddedWasm].sort(), table(read(join(root, 'wasm.tsv'))).map(row => row[1]).sort(), 'WASM bytes changed');

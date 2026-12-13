@@ -20,7 +20,7 @@ assets=app/internal/backendstart/release-assets
 mkdir "$assets" # Refuse a concurrent build or stale generated input.
 stage=
 cleanup() {
-  rm -f "$assets/hush-backend.mjs" "$assets/hush-backend.mjs.wasm-pack"
+  rm -f "$assets/hush-backend.mjs" "$assets/hush-backend.mjs.wasm-pack" "$assets/hush-backend.mjs.sha256"
   rmdir "$assets"
   if [ -n "$stage" ]; then rm -rf "$stage"; fi
 }
@@ -29,14 +29,15 @@ trap 'exit 1' HUP INT TERM
 npm ci --ignore-scripts
 npm run backend:bundle
 cp dist/hush-backend.mjs dist/hush-backend.mjs.wasm-pack "$assets/"
-output="dist/release/$os-$arch"
-mkdir -p "$output"
-stage=$(mktemp -d "$output/.build-XXXXXXXX")
-CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -tags hush_release -o "$stage/hush" ./app/cmd/hush
 sha256() {
   node --input-type=module -e 'import {createHash} from "node:crypto"; import {readFileSync} from "node:fs"; console.log(createHash("sha256").update(readFileSync(process.argv[1])).digest("hex"));' "$1"
 }
 bundle_sha=$(sha256 "$assets/hush-backend.mjs")
+printf '%s\n' "$bundle_sha" > "$assets/hush-backend.mjs.sha256"
+output="dist/release/$os-$arch"
+mkdir -p "$output"
+stage=$(mktemp -d "$output/.build-XXXXXXXX")
+CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -tags hush_release -o "$stage/hush" ./app/cmd/hush
 artifact_sha=$(sha256 "$stage/hush")
 if [ "${1:-verify}" = verify ]; then
   evidence="$stage/evidence"
