@@ -44,9 +44,14 @@ type session struct {
 	hello    Hello // set before publishing the session
 	verified bool  // guarded by mu; events are forbidden during the handshake
 	event    func(map[string]any) error
+	rawEvent func([]byte) (bool, error)
 }
 
-func (c *Client) dial(ctx, lifetime context.Context, offered map[string][]uint64, event func(map[string]any) error) (_ *session, err error) {
+func (c *Client) dial(ctx, lifetime context.Context, offered map[string][]uint64, event func(map[string]any) error) (*session, error) {
+	return c.dialWithRaw(ctx, lifetime, offered, event, nil)
+}
+
+func (c *Client) dialWithRaw(ctx, lifetime context.Context, offered map[string][]uint64, event func(map[string]any) error, rawEvent func([]byte) (bool, error)) (_ *session, err error) {
 	if c.life.Err() != nil {
 		return nil, ErrClosed
 	}
@@ -72,7 +77,7 @@ func (c *Client) dial(ctx, lifetime context.Context, offered map[string][]uint64
 		return nil, ErrProtocol
 	}
 	s := &session{wire: conn, done: make(chan struct{}), gate: make(chan struct{}, 1),
-		paneGate: make(chan struct{}, 1), pending: make(map[string]pendingCall), event: event}
+		paneGate: make(chan struct{}, 1), pending: make(map[string]pendingCall), event: event, rawEvent: rawEvent}
 	release := context.AfterFunc(lifetime, func() { s.fail(ErrClosed) })
 	go func() { s.read(); release(); c.untrack(s) }()
 	defer func() {
@@ -162,6 +167,21 @@ func (s *session) read() {
 		if err != nil {
 			s.fail(err)
 			return
+		}
+		if s.rawEvent != nil {
+			s.mu.Lock()
+			verified := s.verified
+			s.mu.Unlock()
+			if verified {
+				handled, err := s.rawEvent(data)
+				if err != nil {
+					s.fail(err)
+					return
+				}
+				if handled {
+					continue
+				}
+			}
 		}
 		v, err := parseJSON(data)
 		if err == nil {
@@ -482,17 +502,59 @@ func (s *session) receive(f map[string]any) error {
 	return nil
 }
 
+func isExtensionMethod(method string) bool {
+	rest, ok := strings.CutPrefix(method, "ext.")
+	if !ok {
+		return false
+	}
+	ns, op, ok := strings.Cut(rest, ".")
+	if !ok || strings.ContainsRune(op, '.') {
+		return false
+	}
+	return validExtSegment(ns) && validExtSegment(op)
+}
+
+func validExtSegment(s string) bool {
+	if len(s) < 1 || len(s) > 64 {
+		return false
+	}
+	c0 := s[0]
+	if !(c0 >= 'A' && c0 <= 'Z' || c0 >= 'a' && c0 <= 'z') {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *session) send(ctx context.Context, method string, params any, receive func(any) error, reject func(*ServerError) error) (uint64, chan answer, error) {
+	var paramBytes []byte
+	var p any
 	if params == nil {
-		params = struct{}{}
-	}
-	paramBytes, err := json.Marshal(params)
-	if err != nil {
-		return 0, nil, err
-	}
-	p, err := parseJSON(paramBytes)
-	if err != nil {
-		return 0, nil, err
+		paramBytes = []byte("{}")
+		p = map[string]any{}
+	} else {
+		var err error
+		paramBytes, err = json.Marshal(params)
+		if err != nil {
+			return 0, nil, err
+		}
+		if err := validateJSONObject(paramBytes); err != nil {
+			return 0, nil, err
+		}
+		if !isExtensionMethod(method) {
+			var ok bool
+			if p, ok = toSchemaValue(params); !ok {
+				p, err = parseJSON(paramBytes)
+				if err != nil {
+					return 0, nil, err
+				}
+			}
+		}
 	}
 	select {
 	case s.gate <- struct{}{}:
@@ -502,7 +564,7 @@ func (s *session) send(ctx context.Context, method string, params any, receive f
 		return 0, nil, s.lost(false)
 	}
 	defer func() { <-s.gate }()
-	return s.write(ctx, method, p, receive, reject)
+	return s.write(ctx, method, paramBytes, p, receive, reject)
 }
 
 func (s *session) call(ctx context.Context, method string, params any, receive func(any) error) (any, error) {
@@ -540,7 +602,7 @@ func (s *session) await(ctx context.Context, n uint64, waiter chan answer) (any,
 	}
 }
 
-func (s *session) write(ctx context.Context, method string, p any, receive func(any) error, reject func(*ServerError) error) (uint64, chan answer, error) {
+func (s *session) write(ctx context.Context, method string, paramBytes []byte, p any, receive func(any) error, reject func(*ServerError) error) (uint64, chan answer, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, nil, err
 	}
@@ -553,17 +615,24 @@ func (s *session) write(ctx context.Context, method string, p any, receive func(
 	n := s.next + 1
 	s.mu.Unlock()
 	id := strconv.FormatUint(n, 10)
-	f := map[string]any{"type": "request", "id": id, "method": method, "params": p}
-	if err := schemaCheck("request", f); err != nil {
-		return 0, nil, err
+	if !isExtensionMethod(method) {
+		f := map[string]any{"type": "request", "id": id, "method": method, "params": p}
+		if err := schemaCheck("request", f); err != nil {
+			return 0, nil, err
+		}
 	}
-	bytes, err := json.Marshal(f)
-	if err != nil {
-		return 0, nil, err
-	}
-	if len(bytes) > MaxRecord {
+	frame := make([]byte, 0, len(paramBytes)+len(id)+len(method)+52)
+	frame = append(frame, `{"type":"request","id":`...)
+	frame = appendJSONString(frame, id)
+	frame = append(frame, `,"method":`...)
+	frame = appendJSONString(frame, method)
+	frame = append(frame, `,"params":`...)
+	frame = append(frame, paramBytes...)
+	frame = append(frame, '}')
+	if len(frame) > MaxRecord {
 		return 0, nil, fmt.Errorf("%w: record too large", ErrProtocol)
 	}
+	frame = append(frame, '\n')
 	waiter := make(chan answer, 1)
 	s.mu.Lock()
 	s.next, s.pending[id] = n, pendingCall{method: method, done: waiter, reply: receive, reject: reject}
@@ -575,12 +644,12 @@ func (s *session) write(ctx context.Context, method string, p any, receive func(
 	}
 	signalled := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() { _ = s.wire.SetWriteDeadline(time.Now()); close(signalled) })
-	written, err := s.wire.Write(append(bytes, '\n'))
+	written, err := s.wire.Write(frame)
 	if !stop() {
 		<-signalled
 	}
 	_ = s.wire.SetWriteDeadline(time.Time{})
-	if err == nil && written != len(bytes)+1 {
+	if err == nil && written != len(frame) {
 		err = io.ErrShortWrite
 	}
 	if err != nil {
@@ -594,4 +663,36 @@ func (s *session) write(ctx context.Context, method string, p any, receive func(
 		return 0, nil, &TransportError{Err: err, Indeterminate: written > 0}
 	}
 	return n, waiter, nil
+}
+
+func appendJSONString(dst []byte, s string) []byte {
+	const hex = "0123456789abcdef"
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x20 && c != '"' && c != '\\' {
+			continue
+		}
+		dst = append(dst, s[start:i]...)
+		switch c {
+		case '"', '\\':
+			dst = append(dst, '\\', c)
+		case '\b':
+			dst = append(dst, '\\', 'b')
+		case '\f':
+			dst = append(dst, '\\', 'f')
+		case '\n':
+			dst = append(dst, '\\', 'n')
+		case '\r':
+			dst = append(dst, '\\', 'r')
+		case '\t':
+			dst = append(dst, '\\', 't')
+		default:
+			dst = append(dst, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xf])
+		}
+		start = i + 1
+	}
+	dst = append(dst, s[start:]...)
+	return append(dst, '"')
 }

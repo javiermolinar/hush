@@ -171,7 +171,7 @@ func applyFullReplica(r *Replica, frame map[string]any) (bool, error) {
 		!baseOK || !nextOK || base != r.snapshot.Rev || next <= base || !opsOK || schemaCheck("patch", frame) != nil {
 		return r.invalid()
 	}
-	tree, err := applyOps(r.tree, ops)
+	tree, err := applyOps(r.materializeTree(), ops)
 	if err != nil {
 		return r.invalid()
 	}
@@ -179,7 +179,7 @@ func applyFullReplica(r *Replica, frame map[string]any) (bool, error) {
 	if err != nil {
 		return r.invalid()
 	}
-	r.tree, r.snapshot.State, r.snapshot.Rev = tree, state, next
+	r.tree, r.streamDirty, r.streamBufs, r.snapshot.State, r.snapshot.Rev = tree, false, nil, state, next
 	return true, nil
 }
 
@@ -206,7 +206,7 @@ func compareReplicaPatch(t *testing.T, inc, full *Replica, frame map[string]any)
 	}
 	wantChanged, wantErr := applyFullReplica(full, frame)
 	if changed != wantChanged || err != wantErr || inc.stale != full.stale ||
-		!reflect.DeepEqual(inc.snapshot, full.snapshot) || !reflect.DeepEqual(inc.tree, full.tree) {
+		!reflect.DeepEqual(inc.snapshot, full.snapshot) || !reflect.DeepEqual(inc.materializeTree(), full.materializeTree()) {
 		t.Fatalf("incremental/full disagreement applying %s: (%v, %v) vs (%v, %v)", frameJSON, changed, err, wantChanged, wantErr)
 	}
 	return changed, err
@@ -397,5 +397,129 @@ func TestStrictJSON(t *testing.T) {
 	}
 	if _, err := parseJSON([]byte(`{"a":"\ud83d\ude00","b":"\\ud800"}`)); err != nil {
 		t.Fatal(err)
+	}
+	for _, raw := range []string{
+		`{"a": 1, "\u0061": 2}`, `{"a":1,"a":2}`, `{"a":"\ud800"}`, `{"a":"\udfff"}`,
+		`{"n":1e999}`, "{\"a\":\"\xff\"}", "\ufeff{}", "{} {}", `[]`, `"str"`, `123`,
+	} {
+		if err := validateJSONObject([]byte(raw)); err == nil {
+			t.Fatalf("validateJSONObject accepted %q", raw)
+		}
+	}
+	if err := validateJSONObject([]byte(`{"a":"\ud83d\ude00","b":"\\ud800","c":[1,2.5,true,false,null]}`)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReplicaRawStreamAppendImmutabilityAndRace(t *testing.T) {
+	raw := replicaWindow(4, 512)
+	r := installWindow(t, raw)
+	var snaps []Snapshot
+	done := make(chan struct{})
+	snapshots := make(chan Snapshot, 64)
+	go func() {
+		defer close(done)
+		for s := range snapshots {
+			for _, b := range s.State.Streaming.Blocks {
+				if len(b.Text) > 0 && b.Text[0] == 0 {
+					t.Errorf("corrupt prefix")
+				}
+			}
+		}
+	}()
+	var want string
+	for i := range 300 {
+		tok := " token"
+		wireTok := `" token"`
+		if i%10 == 0 {
+			tok = "\n😀"
+			wireTok = `"\n\ud83d\ude00"`
+		}
+		want += tok
+		patch := json.RawMessage(fmt.Sprintf(`{"type":"patch","epoch":"bench-epoch","subscriptionId":"bench-sub","baseRev":%d,"nextRev":%d,"ops":[["a",["streaming","blocks",0,"text"],%s]]}`, i, i+1, wireTok))
+		changed, err := r.Apply(patch)
+		if !changed || err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+		snap, ok := r.Current()
+		if !ok || snap.State.Streaming.Blocks[0].Text != want {
+			t.Fatalf("step %d: got %q, want %q", i, snap.State.Streaming.Blocks[0].Text, want)
+		}
+		if i%25 == 0 {
+			snaps = append(snaps, snap)
+		}
+		select {
+		case snapshots <- snap:
+		default:
+		}
+	}
+	close(snapshots)
+	<-done
+	// Earlier snapshots must remain completely immutable.
+	if snaps[0].State.Streaming.Blocks[0].Text != "\n😀" {
+		t.Fatalf("first snapshot mutated: %q", snaps[0].State.Streaming.Blocks[0].Text)
+	}
+	// Invalid raw append (lone surrogate) must stale the replica.
+	bad := json.RawMessage(`{"type":"patch","epoch":"bench-epoch","subscriptionId":"bench-sub","baseRev":300,"nextRev":301,"ops":[["a",["streaming","blocks",0,"text"],"\ud800"]]}`)
+	if changed, err := r.Apply(bad); changed || !errors.Is(err, ErrStale) {
+		t.Fatalf("expected ErrStale on lone surrogate, got (%v, %v)", changed, err)
+	}
+}
+
+func TestCompactEntryPreservesExplicitEmptyError(t *testing.T) {
+	raw := json.RawMessage(`{
+		"epoch":"e1","subscriptionId":"s1","rev":0,
+		"state":{
+			"thread":{"id":"1"},
+			"agent":{},
+			"usage":{"inputTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0,"totalTokens":0,"costUsd":0},
+			"window":{"entries":[{"id":"1","threadId":"1","kind":"model","messages":[{"role":"assistant","timestampMs":1,"stopReason":"error","error":"","blocks":[{"type":"text","text":"hi"}]}]}],"beforeEntryId":null,"lastEntryId":"1"},
+			"tools":[],"queue":[],"compactions":[]
+		}
+	}`)
+	var r Replica
+	if err := r.Install(raw, "e1", "1"); err != nil {
+		t.Fatal(err)
+	}
+	patch := json.RawMessage(`{"type":"patch","epoch":"e1","subscriptionId":"s1","baseRev":0,"nextRev":1,"ops":[["a",["window","entries",0,"messages",0,"error"],"detail"]]}`)
+	if changed, err := r.Apply(patch); !changed || err != nil {
+		t.Fatalf("append on explicit empty error failed: changed=%v err=%v", changed, err)
+	}
+	snap, ok := r.Current()
+	if !ok || snap.State.Window.Entries[0].Messages[0].Error != "detail" {
+		t.Fatalf("unexpected error value: %+v", snap.State.Window.Entries[0].Messages[0])
+	}
+}
+
+func TestDecodeIntoEdgeCases(t *testing.T) {
+	type inner struct {
+		X string `json:"x"`
+	}
+	type unexportedEmbed struct {
+		Y string `json:"y"`
+	}
+	type outer struct {
+		X string `json:"x"`
+		inner
+		*unexportedEmbed
+	}
+	v, err := decode[outer](map[string]any{"x": "outer"})
+	if err != nil || v.X != "outer" || v.inner.X != "" {
+		t.Fatalf("outer shadowing failed: %+v, %v", v, err)
+	}
+	if _, err := decode[outer](map[string]any{"y": "nope"}); err == nil {
+		t.Fatal("accepted unexported anonymous pointer field")
+	}
+	if _, err := decode[struct{ N int64 }](map[string]any{"n": float64(1 << 63)}); err == nil {
+		t.Fatal("accepted overflowing float64 for int64")
+	}
+	if _, err := decode[struct{ N uint64 }](map[string]any{"n": float64(1 << 64)}); err == nil {
+		t.Fatal("accepted overflowing float64 for uint64")
+	}
+	if _, err := decode[struct{ F float32 }](map[string]any{"f": float64(1e300)}); err == nil {
+		t.Fatal("accepted overflowing float64 for float32")
+	}
+	if _, err := decode[struct{ ID string }](map[string]any{"id": "1", "ID": "2"}); err == nil {
+		t.Fatal("accepted colliding case-folded keys")
 	}
 }

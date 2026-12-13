@@ -63,7 +63,7 @@ func (c *Client) watchOnce(life context.Context, out chan StateUpdate, thread ID
 	buf := make(chan StateUpdate, 1)
 	ctx, cancel := context.WithTimeout(life, 10*time.Second)
 	defer cancel()
-	s, err := c.dial(ctx, life, c.offered, func(frame map[string]any) error {
+	s, err := c.dialWithRaw(ctx, life, c.offered, func(frame map[string]any) error {
 		if !installed {
 			return ErrProtocol
 		}
@@ -81,6 +81,25 @@ func (c *Client) watchOnce(life context.Context, out chan StateUpdate, thread ID
 			latest(buf, StateUpdate{Snapshot: got})
 		}
 		return nil
+	}, func(raw []byte) (bool, error) {
+		if !installed {
+			return false, nil
+		}
+		matched, changed, err := r.tryApplyRawStreamAppend(raw)
+		if !matched {
+			return false, nil
+		}
+		if err != nil {
+			if errors.Is(err, ErrStale) {
+				return true, err
+			}
+			return true, errors.Join(ErrStale, err)
+		}
+		if changed {
+			got, _ := r.Current()
+			latest(buf, StateUpdate{Snapshot: got})
+		}
+		return true, nil
 	})
 	if err != nil {
 		return false, err
