@@ -62,6 +62,7 @@ import { threadRead } from "./thread-read.js";
 import { openMetricsStore, type MetricsStore } from "./metrics-store.js";
 import { MetricsCollector } from "./metrics-telemetry.js";
 import { MetricsQueryService } from "./metrics-query.js";
+import { channelPrompt, startChannelRuntime, type ChannelAdapter, type ChannelRuntime } from "./channels/index.js";
 
 const codingOrder = ["read", "bash", "edit", "write"];
 const workspaceWriters = new Set(["write", "edit", "bash", "pane_open"]);
@@ -97,12 +98,17 @@ export interface RunningBackend {
   server: ReturnType<typeof createCoreServer>;
   runtime: Models;
   metrics?: MetricsCollector;
+  channels?: ChannelRuntime;
   readOnlyReason?: string;
   closed: Promise<void>;
   close(): Promise<void>;
 }
 
-export async function startBackend(config: BackendConfig): Promise<RunningBackend> {
+export interface StartBackendOptions {
+  readonly channelAdapters?: readonly ChannelAdapter[];
+}
+
+export async function startBackend(config: BackendConfig, options?: StartBackendOptions): Promise<RunningBackend> {
   if (config.ephemeral ? config.dataDir !== undefined : config.socket !== join(config.dataDir ?? "", "hush.sock")) {
     throw new BackendError("configuration");
   }
@@ -129,6 +135,7 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
   let stopGrantWatch: (() => void) | undefined;
   let metricsStore: MetricsStore | undefined;
   let metrics: MetricsCollector | undefined;
+  let channels: ChannelRuntime | undefined;
   let codemode: Awaited<ReturnType<typeof workspaceCodemode>> | undefined;
   let h: Harness | undefined, server: ReturnType<typeof createCoreServer> | undefined;
   let hushModels: Awaited<ReturnType<typeof loadModels>> | undefined;
@@ -145,6 +152,7 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
       // restart can use it immediately. No-op when Node caching is disabled.
       () => flushCompileCache(),
       () => server?.close(),
+      () => channels?.close(),
       () => images?.close(),
       () => stopGrantWatch?.(),
       () => gitDiff?.close(),
@@ -221,7 +229,10 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
     // Keep the existing prompt extension name so persisted threads get the
     // same request policy. Offer tools before deriving client shell hints.
     const withWorkspaceChanges: Extension = trust ? { ...prompt, hooks: [
-      ...(policy ? [modelToolOffer(() => h!, policy, paneRouting)] : []), ...prompt.hooks ?? [], hook(ToolTask, {
+      ...(policy ? [modelToolOffer(() => h!, policy, paneRouting)] : []),
+      ...prompt.hooks ?? [],
+      ...(modernStore ? [channelPrompt(() => h)] : []),
+      hook(ToolTask, {
       // Observe even failed writes; they may have already changed files.
       afterTool: call => {
         if (!workspaceWriters.has(call.name)) return;
@@ -391,7 +402,7 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
       }
       if (config.supervisor) return; // Only its login supervisor owns this lifetime.
       const wake = harness.wake();
-      if (server.connections !== 0 || wake.active || wake.at !== undefined) {
+      if (server.connections !== 0 || wake.active || wake.at !== undefined || channels?.active) {
         quiescentSince = undefined;
         return;
       }
@@ -435,6 +446,21 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
     await chmod(config.socket, 0o600);
     warn("listening");
     if (!modelIssue) harness.resume();
+    if (modernStore && !config.faux && !modelIssue && trust) {
+      channels = await startChannelRuntime({
+        agentDir: config.agentDir,
+        harness,
+        storage: store,
+        runtime,
+        worktrees,
+        images,
+        host,
+        trust,
+        resolveDirectory: cwd => resources.directory(cwd),
+        onWarn: label => log(label),
+        adapters: options?.channelAdapters,
+      });
+    }
     if (config.supervisor && !config.faux && !modelIssue) {
       const { provider } = nativeDefault();
       // A once-per-boot diagnostic must not stop the scheduler. Never print provider data.
@@ -445,7 +471,7 @@ export async function startBackend(config: BackendConfig): Promise<RunningBacken
     void harness.closed.then(() => { if (!closing) void close().catch(() => {}); });
     check();
     if (!config.supervisor) timer = setInterval(check, Math.min(250, Math.max(15, Math.ceil(config.idleMs / 4))));
-    return { harness, root, server, runtime, metrics, readOnlyReason, closed: stopped.promise, close };
+    return { harness, root, server, runtime, metrics, channels, readOnlyReason, closed: stopped.promise, close };
   } catch (err) {
     await close().catch(() => {});
     throw err;
