@@ -11,6 +11,7 @@ import { checkPreparedModel } from "../../server/src/durable.js";
 import { WireError } from "../../server/src/wire.js";
 import type { StandaloneResources } from "./resources.js";
 import { actionableFailure, displayTitle, failureDetail, ThreadPresentationDoc, threadLabel } from "./thread-presentation.js";
+import { loadSkillHint, loadSkillName } from "./workspace-skills.js";
 
 const MAX_SESSIONS = 256;
 const PAGE = 64;
@@ -335,10 +336,12 @@ export class IntroReports implements IntroHost {
     const model = ref && this.runtime.getModel(ref.provider, ref.modelId);
     let context: IntroReport["context"];
     if (ref && model?.contextWindow && uint(model.contextWindow)) {
-      const sections = await this.resources.promptSections(cwd, true, ctx.abortSignal);
-      const prompt = Object.values(sections).filter(text => text !== undefined).join("\n\n");
+      const sections = await this.resources.promptSections(cwd, true, ctx.abortSignal, {
+        includeSkills: agent.tools.some(tool => tool.name === loadSkillName),
+      });
+      const prompt = Object.values(sections).filter(text => text !== undefined).join("\n\n") + (sections.skills ? `\n\n${loadSkillHint}` : "");
       const instructions = agent.instructions ? `\n\n<instructions>\n${agent.instructions}\n</instructions>` : "";
-      const tools = JSON.stringify(agent.tools.map(toToolDeclaration));
+      const tools = JSON.stringify(agent.tools.filter(tool => tool.name !== loadSkillName || sections.skills).map(toToolDeclaration));
       const reportedTokens = bound ? await lastMeasuredContext(conv, ref, ctx) : undefined;
       context = { window: model.contextWindow, renderedBytes: Buffer.byteLength(prompt + instructions) + Buffer.byteLength(tools),
         ...(reportedTokens !== undefined && { reportedTokens }) };

@@ -3,8 +3,10 @@ import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } fr
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
-import { getSystemMessageText } from '@earendil-works/pi-ai';
+import { contentText, fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai';
+import { getCurrentSystemPrompt, getCurrentTools } from '@earendil-works/pi-ai/utils/transcript';
 import { dial } from '../../server/test/client.mjs';
+import { modelToolOffer } from '../../dist/backend/src/model-tools.js';
 import { WorkspaceTrust } from '../../dist/backend/src/workspace-trust.js';
 import { startBackend } from '../../dist/hush-backend.mjs';
 
@@ -161,7 +163,23 @@ test('fresh prompts discover standard roots without configuration and keep previ
   assert.deepEqual(await preview(), []);
 });
 
-test('standalone model prompts advertise eligible skill descriptions, not skill bodies', { timeout: 15_000 }, async t => {
+test('provider requests drop a replayed skill catalog when no loader is declared', async () => {
+  const beforeRequest = modelToolOffer(() => assert.fail('No workspace lookup without tools'), {
+    prepare: () => assert.fail('No tool policy preparation without tools'),
+    confirmWorkspace: () => assert.fail('No grant check without a loader'),
+  }).handlers.beforeRequest;
+  const first = { role: 'system', content: '', sections: { preamble: 'Keep this', skills: 'Old catalog' }, timestamp: 0 };
+  const user = { role: 'user', content: 'Hello', timestamp: 1 };
+  for (const skills of ['Catalog with no tools', null]) {
+    const patch = { role: 'system', content: '', sections: { skills }, timestamp: 2 };
+    const { messages } = await beforeRequest({ messages: [first, user, patch] });
+    assert.equal(getCurrentSystemPrompt(messages), 'Keep this');
+    assert.deepEqual(messages.map(m => m.sections?.skills), [undefined, undefined, undefined]);
+    assert.equal(first.sections.skills, 'Old catalog', 'provider filtering must not rewrite persisted messages');
+  }
+});
+
+test('plain-language requests can load only the matching skill in the current workspace', { timeout: 15_000 }, async t => {
   const dir = await realpath(await mkdtemp('/tmp/hs-skill-prompt-'));
   const agentDir = join(dir, '.hush'), dataDir = join(dir, 'run'), socket = join(dataDir, 'hush.sock');
   const cwd = join(dir, 'checkout'), other = join(dir, 'other');
@@ -170,27 +188,104 @@ test('standalone model prompts advertise eligible skill descriptions, not skill 
   await addSkill(join(cwd, '.agents/skills'), 'check-docs', 'Compare docs with source', 'WORKSPACE-BODY-SENTINEL');
   await addSkill(join(other, '.agents/skills'), 'other-only', 'Not in this checkout', 'OTHER-BODY-SENTINEL');
   const trust = new WorkspaceTrust(agentDir);
-  for (const path of [cwd, other]) await trust.change(path, 'grant', AbortSignal.timeout(5000));
+  const grant = (path, action = 'grant') => trust.change(path, action, AbortSignal.timeout(5000));
+  for (const path of [cwd, other]) await grant(path);
   const host = await startBackend({ cwd, agentDir, dataDir, socket, idleMs: 8000, ephemeral: false, faux: true });
   let wire;
   t.after(async () => { wire?.close(); await host.close(); await rm(dir, { recursive: true, force: true }); });
-  wire = await dial(socket);
-  ok(await wire.send('hello', { versions: [1] })); // no client extension is needed to render the catalog
-  const capture = async (path) => {
-    const { id: threadId } = ok(await wire.send('thread.new', { cwd: path }));
-    const { submissionId } = ok(await wire.send('submit', { threadId, requestId: 'capture', text: 'Hello', whenBusy: 'reject' }));
-    assert.equal(ok(await wire.send('submission.wait', { threadId, submissionId })).status, 'done');
-    const view = await host.harness.conversation(Number(threadId), BACKGROUND_CONTEXT);
-    const entries = (await view.entries({}, 100, undefined, BACKGROUND_CONTEXT)).items;
-    return entries.flatMap(e => e.model ?? []).filter(m => m.role === 'system').map(getSystemMessageText).join('\n');
+  const requests = [], faux = fauxProvider();
+  const compare = 'Compare the setup guide against the implementation';
+  const revoke = 'Compare the deployment guide against the implementation';
+  const renew = 'Compare the release guide against the implementation';
+  const missing = 'Use the other-only skill';
+  // Script only the provider. Hush still prepares the prompt, dispatches the
+  // tool, and sends the result back to the model within the same submission.
+  const respond = async ({ messages }) => {
+    faux.appendResponses([respond]);
+    const last = messages.findLast(m => m.role !== 'system');
+    const system = messages.filter(m => m.role === 'system');
+    const tools = getCurrentTools(messages).map(t => t.name), prompt = getCurrentSystemPrompt(messages);
+    requests.push({ prompt, tools, last, system });
+    if (last.role === 'toolResult') return fauxAssistantMessage('Done.');
+    const text = contentText(last.content);
+    if (text === revoke || text === renew) await grant(cwd, 'revoke');
+    if (text === renew) await grant(cwd);
+    if (text === compare && (!tools.includes('load_skill') || !prompt.includes('Compare docs with source')))
+      return fauxAssistantMessage('No skill was offered.');
+    const name = [compare, revoke, renew].includes(text) ? 'check-docs' : text === missing ? 'other-only' : undefined;
+    return name ? fauxAssistantMessage(fauxToolCall('load_skill', { name }), { stopReason: 'toolUse' }) : fauxAssistantMessage('Hello.');
   };
-  let prompt = await capture(cwd);
+  faux.setResponses([respond]);
+  host.runtime.setProvider(faux.provider);
+  wire = await dial(socket);
+  ok(await wire.send('hello', { versions: [1], capabilities: { paneControl: [1] } })); // no client skill capability is needed
+  const { route } = ok(await wire.send('ext.paneControl.bind', { capabilities: { left: false, above: false, tabs: false, read: false } }));
+  const send = async (threadId, text, paneOnly = false) => {
+    const offset = requests.length;
+    const input = { threadId, requestId: `capture-${offset}`, text, whenBusy: 'reject' };
+    const { submissionId } = ok(await (paneOnly ? wire.send('ext.paneControl.submit', { input, route }) : wire.send('submit', input)));
+    assert.equal(ok(await wire.send('submission.wait', { threadId, submissionId })).status, 'done');
+    return requests.slice(offset);
+  };
+  const open = async path => ok(await wire.send('thread.new', { cwd: path })).id;
+  const chat = async (path, text) => send(await open(path), text);
+  const unrelated = await chat(cwd, 'Hello');
+  assert.equal(unrelated.length, 1);
+  const { prompt } = unrelated[0];
   assert.match(prompt, /## Available skills/);
-  assert.ok(prompt.includes('{"command":"/skill:review","description":"Review an API change"}'));
-  assert.ok(prompt.includes('{"command":"/skill:check-docs","description":"Compare docs with source"}'));
+  assert.match(prompt, /call load_skill.*do not ask the user to type a slash command/);
+  assert.ok(prompt.includes('{"name":"review","description":"Review an API change"}'));
+  assert.ok(prompt.includes('{"name":"check-docs","description":"Compare docs with source"}'));
   assert.doesNotMatch(prompt, /other-only|BODY-SENTINEL|SKILL\.md/);
+
+  const matched = await chat(cwd, compare);
+  assert.equal(matched.length, 2);
+  assert.equal(contentText(matched[0].last.content), compare);
+  assert.doesNotMatch(matched[0].prompt, /BODY-SENTINEL/);
+  const result = matched[1].last;
+  assert.equal(result.toolName, 'load_skill');
+  assert.equal(!!result.isError, false);
+  assert.match(contentText(result.content), /<skill name="check-docs".*\nReferences are relative to .*\n\nWORKSPACE-BODY-SENTINEL\n<\/skill>/);
+  assert.doesNotMatch(contentText(result.content), /PERSONAL-BODY-SENTINEL|OTHER-BODY-SENTINEL/);
+
+  const threadId = await open(cwd);
+  await send(threadId, 'Hello');
+  const view = await host.harness.conversation(Number(threadId), BACKGROUND_CONTEXT);
+  const { items } = await view.entries({}, 30, undefined, BACKGROUND_CONTEXT);
+  const stored = JSON.stringify(items.flatMap(entry => entry.model ?? []).filter(m => m.role === 'system').map(m => m.sections));
+  assert.match(stored, /Available skills/);
+  assert.doesNotMatch(stored, /call load_skill/, 'call guidance is not persisted');
+  await view.configure({ modelTools: [{ name: 'load_skill' }] }, BACKGROUND_CONTEXT);
+  const [pane] = await send(threadId, '/pane open a side pane', true);
+  assert.deepEqual(pane.tools, []);
+  assert.doesNotMatch(pane.prompt, /Available skills|call load_skill/);
+  assert.doesNotMatch(JSON.stringify(pane.system.map(m => m.sections)), /Available skills|call load_skill/);
+
+  const refused = await chat(cwd, missing);
+  assert.equal(refused[1].last.toolName, 'load_skill');
+  assert.equal(refused[1].last.isError, true);
+  assert.match(contentText(refused[1].last.content), /unavailable/);
+  assert.doesNotMatch(contentText(refused[1].last.content), /BODY-SENTINEL|SKILL\.md/);
+
   await writeFile(join(agentDir, 'skills.json'), '{"personal":false}', { mode: 0o600 });
-  prompt = await capture(other);
-  assert.match(prompt, /\/skill:other-only/);
-  assert.doesNotMatch(prompt, /\/skill:review|\/skill:check-docs|BODY-SENTINEL/);
+  const elsewhere = await chat(other, 'Hello');
+  assert.match(elsewhere[0].prompt, /"name":"other-only"/);
+  assert.doesNotMatch(elsewhere[0].prompt, /"name":"review"|"name":"check-docs"|BODY-SENTINEL/);
+
+  for (const change of [renew, revoke]) {
+    const [before, after] = await chat(cwd, change);
+    assert.ok(before.tools.includes('load_skill'));
+    assert.equal(after.last.toolName, 'load_skill');
+    assert.equal(after.last.isError, true);
+    assert.doesNotMatch(contentText(after.last.content), /BODY-SENTINEL|SKILL\.md/);
+    assert.ok(!after.tools.includes('load_skill'));
+    assert.doesNotMatch(after.prompt, /Available skills|call load_skill/);
+    assert.doesNotMatch(JSON.stringify(after.system.map(m => m.sections)), /Available skills|call load_skill/);
+  }
+  await grant(cwd);
+  const restored = await chat(cwd, compare);
+  assert.ok(restored[0].tools.includes('load_skill'));
+  assert.match(restored[0].prompt, /call load_skill/);
+  assert.equal(restored[1].last.isError, false);
+  assert.match(contentText(restored[1].last.content), /WORKSPACE-BODY-SENTINEL/);
 });

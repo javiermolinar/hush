@@ -15,12 +15,13 @@ See [Thread model](thread-model.md) for ownership and [TUI](tui.md) for controls
 | `subagent` | Backend tool that starts a task-owned worker and returns at once. The run merges its public result after the parent answers. |
 | `thread_start` | Backend tool for a separate ownerless thread. Can admit work without any open view. |
 | `thread_read` | Backend tool that pages another thread's public chat in a workspace this thread's grant covers. |
+| `load_skill` | Reads one skill's instructions by name from the current thread's skill roots. |
 | `codemode` | Opt-in backend JavaScript worker. It can call `inspect_file`, which is not a direct model tool. |
 | `pane_open`, `pane_list`, `pane_focus`, `pane_read`, `thread_open` | Backend calls dispatched to the submitting TUI on an eligible live route. |
 
 This is the current writable persistent profile, not a promise that every tool
 is offered on every turn. Legacy format-1 stores lack the plan, subagent,
-thread-start, thread-read and routed pane tools. `--faux` is a scripted fixture runtime
+thread-start, thread-read, skill loader and routed pane tools. `--faux` is a scripted fixture runtime
 with test tools instead of real subagents. An invalid model configuration
 leaves an existing store read-only until repaired. Persistent headless and
 attached clients can use backend tools with grants on the **backend host**;
@@ -163,12 +164,17 @@ roots require trust; a private `~/.hush/skills.json` (mode 0600) can set
 `"personal": false` or add
 `"projectRoots": [{"workspace": "/absolute/physical/project", "directory": "other-skills"}]`.
 Adding a root does not grant trust. Hush does not discover `.claude/skills`
-or `.pi/skills` automatically. A persistent request includes a bounded catalog
-(up to 8 KiB of names and descriptions), not bodies, paths or selection tokens.
-Only an explicit `/skill:NAME` submission expands a body. Hush rechecks trust
-and the selected source; if it changes, pick it again instead of resending a
-stale token. Personal skill names can be listed before trust. Neither skill
-text nor instructions change tool permissions.
+or `.pi/skills` automatically. When the model can load skills, its prompt
+includes a bounded catalog (up to 8 KiB of names and descriptions), not bodies,
+paths or selection tokens. Ask for the task in plain language or name a skill
+you want to use. The model can call `load_skill({name})` to read the matching
+instructions and continue in the same turn. The tool rechecks the thread's
+workspace grant and reads only the named skill from the eligible roots.
+
+Use `/skill:NAME` to select a skill explicitly. If a staged source changes,
+pick it again instead of resending a stale token. Personal skill names can be
+listed before trust. Neither loading a skill nor selecting it with a slash
+command changes tool permissions.
 
 ## Codemode
 

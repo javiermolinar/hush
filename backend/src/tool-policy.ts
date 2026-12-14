@@ -15,6 +15,7 @@ import { isPaneLaunchEntry, paneOnlyTurn } from "./pane-intent.js";
 import { StartedThread, threadStartName, threadStartRequest } from "./thread-start.js";
 import { threadReadName } from "./thread-read.js";
 import { liveWriter, parentWriters, writerBusy } from "./subagent-writers.js";
+import { loadSkillName } from "./workspace-skills.js";
 import type { WorkspaceTrust } from "./workspace-trust.js";
 
 export const assignedToolPolicyKind = "hush.assigned-tool-policy";
@@ -71,7 +72,7 @@ function pinned({ mode, workspace }: TurnPin): Profile {
 }
 
 export function allowsTool(profile: Profile, name: string, nested: boolean) {
-  if (isPaneTool(name) || name === threadStartName || name === threadReadName)
+  if (isPaneTool(name) || name === threadStartName || name === threadReadName || name === loadSkillName)
     return profile.kind === "default" && !nested && profile.workspace !== null;
   switch (profile.kind) {
     case "disabled": return false;
@@ -258,6 +259,11 @@ export class ToolPolicy {
 
   async threadReadWorkspace(api: ToolExecutionApi, ctx: Context) {
     const decision = await this.#authorize(threadReadName, api, ctx);
+    return decision.profile?.kind === "default" ? decision.profile.workspace : undefined;
+  }
+
+  async skillWorkspace(api: ToolExecutionApi, ctx: Context) {
+    const decision = await this.#authorize(loadSkillName, api, ctx);
     return decision.profile?.kind === "default" ? decision.profile.workspace : undefined;
   }
 

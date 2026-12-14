@@ -139,6 +139,9 @@ test("managed format-1 compatibility is opt-in and preserves identity and histor
   const before = await readFile(marker);
   await assert.rejects(startBackend(options), { code: "store_profile" });
   await json(join(agentDir, "settings.json"), { allowLegacyStore: true, codemode: true });
+  const skillDir = join(agentDir, "skills", "legacy-notes");
+  await mkdir(skillDir, { recursive: true });
+  await doc(join(skillDir, "SKILL.md"), "---\nname: legacy-notes\ndescription: Read the old notes\n---\nLegacy skill body.");
 
   for (const requestId of ["legacy-2", "legacy-3"]) {
     app = await startBackend(options);
@@ -149,8 +152,13 @@ test("managed format-1 compatibility is opt-in and preserves identity and histor
     const { threads } = ok(await connection.send("ext.threadDirectory.list", { limit: 100 }));
     assert.ok(threads.some(row => row.id === id && row.title === "Retained format-1 thread"));
     assert.equal((await wait(connection, id, input.submissionId)).status, "done");
-    const next = await submit(connection, id, "continue existing thread", requestId);
+    const next = await submit(connection, id, requestId === "legacy-2" ? "/skill:legacy-notes" : "continue existing thread", requestId);
     assert.equal((await wait(connection, id, next.submissionId)).status, "done");
+    const retained = await app.harness.conversation(Number(id), context);
+    const { items } = await retained.entries({}, 30, undefined, context);
+    const messages = items.flatMap(entry => entry.model ?? []);
+    assert.doesNotMatch(JSON.stringify(messages.filter(m => m.role === "system")), /load_skill|Available skills/);
+    assert.ok(messages.some(m => m.role === "user" && JSON.stringify(m.content).includes("Legacy skill body.")));
     await app.close();
     assert.deepEqual(await readFile(marker), before);
   }

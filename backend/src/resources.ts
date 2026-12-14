@@ -8,7 +8,7 @@ import type { InstructionSource } from "../../server/src/loaded-context.js";
 import { environmentPrompt } from "./client-environment.js";
 import { readScopedText } from "./workspace-file.js";
 import { workspaceAncestors } from "./workspace-ancestors.js";
-import type { StandaloneSkills } from "./workspace-skills.js";
+import { loadSkillName, type StandaloneSkills } from "./workspace-skills.js";
 
 export type Warn = (code: "harness_report" | "closing" | "listening") => void;
 const safeEnv = Object.fromEntries(Object.entries(process.env).filter(([k, v]) =>
@@ -109,10 +109,10 @@ export class StandaloneResources {
     return sources.filter(source => includeExtended || source.legacy).map(({ kind, path }) => ({ kind, path }));
   }
 
-  async promptSections(cwd: string,
-      includeWorkspace = true, signal?: AbortSignal, workspaceAuthorized = false) {
+  async promptSections(cwd: string, includeWorkspace = true, signal?: AbortSignal,
+      { workspaceAuthorized = false, includeSkills = false } = {}) {
     const physical = includeWorkspace && !workspaceAuthorized ? await realpath(cwd).catch(() => undefined) : cwd;
-    return standalonePromptSections(this.agentDir, cwd, includeWorkspace ? physical : undefined, signal, this.catalog);
+    return standalonePromptSections(this.agentDir, cwd, includeWorkspace ? physical : undefined, signal, includeSkills ? this.catalog : undefined);
   }
 
   extension(getHarness: () => Harness | undefined, requireWorkspaceEnv = false) {
@@ -122,7 +122,10 @@ export class StandaloneResources {
       const cwd = requireWorkspaceEnv && input.env?.cwd || this.directory(input.agent.cwd);
       // Generation can continue without an env after revocation, but must not
       // read fresh workspace instructions on that path.
-      return this.promptSections(cwd, !requireWorkspaceEnv || !!input.env, ctx.abortSignal, requireWorkspaceEnv);
+      return this.promptSections(cwd, !requireWorkspaceEnv || !!input.env, ctx.abortSignal, {
+        workspaceAuthorized: requireWorkspaceEnv,
+        includeSkills: !!input.env && input.agent.tools.some(tool => tool.name === loadSkillName),
+      });
     };
     return defineExtension({
       name: "hush-standalone-prompt",

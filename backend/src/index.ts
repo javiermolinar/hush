@@ -42,7 +42,7 @@ import { paneTools } from "./pane-tools.js";
 import { threadStart, threadStartName } from "./thread-start.js";
 import { Subagents } from "./subagents.js";
 import { LoadedContext } from "./loaded-context.js";
-import { skillUnavailable, StandaloneSkills } from "./workspace-skills.js";
+import { loadSkillTool, skillUnavailable, StandaloneSkills } from "./workspace-skills.js";
 import { readStandaloneSettings, StandaloneSettingsHost, standaloneModelDefault, standaloneSettingsView } from "./standalone-settings.js";
 import type { workspaceCodemode } from "./codemode.js";
 import { managedCheckouts, ThreadWorktrees } from "./worktrees.js";
@@ -226,22 +226,28 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
       managedCheckouts(protectedDirs[1]!)) : undefined;
     const paneRouting = policy && !modelIssue ? new PaneRouting(new PaneRoutes()) : undefined;
     const prompt = resources.extension(() => h, !!trust);
-    // Keep the existing prompt extension name so persisted threads get the
-    // same request policy. Offer tools before deriving client shell hints.
-    const withWorkspaceChanges: Extension = trust ? { ...prompt, hooks: [
-      ...(policy ? [modelToolOffer(() => h!, policy, paneRouting)] : []),
-      ...prompt.hooks ?? [],
-      ...(modernStore ? [channelPrompt(() => h)] : []),
-      hook(ToolTask, {
-      // Observe even failed writes; they may have already changed files.
-      afterTool: call => {
-        if (!workspaceWriters.has(call.name)) return;
-        // Tool results don't identify all destinations. Shell commands and
-        // writes through aliases can change a different checkout.
-        gitDiff?.invalidate();
-        workspaceFiles?.invalidateSearch();
-      },
-    })] } : prompt;
+    // Keep the prompt extension name so persisted threads get the same
+    // request policy and the new loader without changing their selection.
+    const withWorkspaceChanges: Extension = trust ? {
+      ...prompt,
+      ...(policy && workspaceSkills && { tools: [loadSkillTool(workspaceSkills, policy)] }),
+      hooks: [
+        // Offer tools before deriving client shell hints.
+        ...(policy ? [modelToolOffer(() => h!, policy, paneRouting)] : []),
+        ...prompt.hooks ?? [],
+        ...(modernStore ? [channelPrompt(() => h)] : []),
+        hook(ToolTask, {
+          // Observe even failed writes; they may have already changed files.
+          afterTool: call => {
+            if (!workspaceWriters.has(call.name)) return;
+            // Tool results don't identify all destinations. Shell commands and
+            // writes through aliases can change a different checkout.
+            gitDiff?.invalidate();
+            workspaceFiles?.invalidateSearch();
+          },
+        }),
+      ],
+    } : prompt;
     if (config.dataDir && localSettings.codemode === true) {
       codemode = (await import("./codemode.js")).workspaceCodemode(wasm);
     }

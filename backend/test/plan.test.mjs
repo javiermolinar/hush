@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
@@ -459,6 +459,9 @@ test("a plan delegate can select another installed model", { timeout: 20_000 }, 
   const { boot, config } = await layout(t);
   const create = "Create a plan with a model delegate";
   const delegated = 'Plan "Model delegate", step review: Review with another model\n\nReview it.';
+  const skillDir = join(config.agentDir, "skills", "review");
+  await mkdir(skillDir, { recursive: true });
+  await writeFile(join(skillDir, "SKILL.md"), "---\nname: review\ndescription: Review a change\n---\nReview fixture body.");
   let planId;
   const provider = await planProvider(t, config.agentDir, async turn => {
     if (turn.text === create) {
@@ -468,9 +471,13 @@ test("a plan delegate can select another installed model", { timeout: 20_000 }, 
     }
     if (turn.text === delegated) {
       assert.equal(turn.model, "staged-chat", "the delegate ran on the selected model");
+      assert.ok(!turn.tools.includes("load_skill"), "the worker's tool list stays restricted");
+      assert.doesNotMatch(turn.prompt, /Available skills|call load_skill/, "the worker does not receive skill guidance");
       return "Reviewed on the second model.";
     }
     if (turn.text.startsWith("Plan run")) {
+      assert.ok(turn.tools.includes("load_skill"), "the parent can load skills");
+      assert.match(turn.prompt, /call load_skill/);
       if (!turn.results.length) return [call("subagent", { step: "review" })];
       assert.match(turn.results[0].content, /^Started subagent \d+\./);
       return "Waiting for the review.";

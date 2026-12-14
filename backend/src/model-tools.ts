@@ -1,4 +1,4 @@
-import type { Tool } from "@earendil-works/pi-ai";
+import type { Message, Tool } from "@earendil-works/pi-ai";
 import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
 import { GenerationTask, hook, type Harness } from "@earendil-works/pi-durable";
 import { threadViewPlacements, type PaneCapabilities } from "../../server/src/pane-control.js";
@@ -12,15 +12,18 @@ import { canOfferSubagent, subagentHint } from "./subagents.js";
 import { canOfferThreadStart, threadMoveHint, threadStartName } from "./thread-start.js";
 import { canOfferThreadRead, threadReadName } from "./thread-read.js";
 import { allowsTool, type ToolPolicy } from "./tool-policy.js";
+import { loadSkillHint, loadSkillName } from "./workspace-skills.js";
 
 // This filters the provider request only. Execution rechecks task, grant,
 // admission and route authority, including on wake and recovery.
-export function modelToolOffer(harness: () => Harness, policy: Pick<ToolPolicy, "prepare">, routing?: PaneRouting) {
+export function modelToolOffer(harness: () => Harness, policy: Pick<ToolPolicy, "prepare" | "confirmWorkspace">, routing?: PaneRouting) {
   return hook(GenerationTask, { async beforeRequest({ messages }, api, ctx) {
     const index = messages.findLastIndex(m => m.role === "system"), system = messages[index];
     if (system?.role !== "system") return;
+    const skillSection = messages.findLast(m => m.role === "system" && m.sections?.skills !== undefined);
+    const catalog = skillSection?.role === "system" ? skillSection.sections?.skills : undefined;
     const tools = getCurrentTools(messages);
-    if (!tools.length) return;
+    if (!tools.length) return skillSection ? { messages: withoutSkillCatalog(messages) } : undefined;
     const owner = api.conversationId, generation = api.taskId;
     const profile = await policy.prepare(owner, generation, ctx);
     const offered = new Set(tools.filter(t => allowsTool(profile, t.name, false)).map(t => t.name));
@@ -42,6 +45,11 @@ export function modelToolOffer(harness: () => Harness, policy: Pick<ToolPolicy, 
     if (!turn?.threadStart) offered.delete(threadStartName);
     if (!turn?.threadRead) offered.delete(threadReadName);
     if (!turn?.subagent) offered.delete(subagentToolName);
+    // The env built during prompt rendering can use a newer grant than the
+    // active turn's pin. Don't advertise a loader that execution would deny.
+    const offerSkills = !!catalog && offered.has(loadSkillName) && !turn?.paneOnly &&
+      profile.kind === "default" && profile.workspace !== null && await policy.confirmWorkspace(profile.workspace, ctx);
+    if (!offerSkills) offered.delete(loadSkillName);
 
     const current = turn?.binding;
     const caps = current?.route.live && current.until > Date.now() ? current.route.capabilities : undefined;
@@ -64,6 +72,7 @@ export function modelToolOffer(harness: () => Harness, policy: Pick<ToolPolicy, 
     }
     const live = caps ? panes.map(tool => ({ ...tool, description: paneDescription(tool, caps, offered) })) : panes;
     const sections = { ...system.sections,
+      ...(offerSkills && { hushSkillUse: loadSkillHint }),
       ...(offered.has(savePlanTool) && offered.has(readPlanTool) && { hushPlan: planAuthorHint }),
       ...(hasPanes || turn?.paneOnly ? { hushPaneControl: paneHint(live.length > 0) } : {}),
       ...(offered.has(threadStartName) && { hushThreadStart: threadMoveHint + (offered.has("thread_open")
@@ -71,12 +80,23 @@ export function modelToolOffer(harness: () => Harness, policy: Pick<ToolPolicy, 
       ...(offered.has(subagentToolName) && { hushSubagents: subagentHint }),
       ...(!offered.size && profile.kind === "disabled" && { hushToolPolicy: "This turn has no tool authority. Do not take further actions." }),
     };
-    return { messages: messages.with(index, { ...system, sections,
+    const request = messages.with(index, { ...system, sections,
       toolsAdded: [...system.toolsAdded?.filter(t => !removed.has(t.name)) ?? [], ...live],
       // Remove by name from the full active set, not just this system entry.
       toolsRemoved: [...system.toolsRemoved ?? [], ...Array.from(removed, name => ({ name }))],
-    }) };
+    });
+    return { messages: !offerSkills && skillSection ? withoutSkillCatalog(request) : request };
   } });
+}
+
+function withoutSkillCatalog(messages: readonly Message[]) {
+  // Some providers receive positional system messages rather than just the
+  // replayed prompt. A final null doesn't hide the earlier catalog from them.
+  return messages.map(message => {
+    if (message.role !== "system" || message.sections?.skills === undefined) return message;
+    const { skills: _, ...sections } = message.sections;
+    return { ...message, sections };
+  });
 }
 
 // Tool choice lives in the declarations; this section keeps only the rule
