@@ -9,7 +9,7 @@ import type { AuthOperationOptions, Credential, CredentialStore, OAuthCredential
 import { authProvider, authProviders, defaultAuthProvider } from "./auth-providers.js";
 import { configValue } from "./config-value.js";
 import { readProfileJSON } from "./profile-json.js";
-import { prepareAuthFile, privateFile } from "./profile.js";
+import { prepareAuthFile, privateFile, type ProfileWrites } from "./profile.js";
 import { replaceStoreJSON } from "./store-files.js";
 
 const maxCredentialBytes = 64 * 1024; // private pipe and platform helper bound
@@ -227,24 +227,7 @@ function storedCredential(file: Record<string, unknown>, id: string): Credential
       typeof record.expires === "number" && Number.isFinite(record.expires)) return record as Credential;
 }
 
-// Model auth can return on cancellation while a previously started refresh
-// persists the rotated token. Drain writes before dropping the daemon lock.
-export class CredentialWrites {
-  readonly #pending = new Set<Promise<unknown>>();
-
-  track<T>(work: Promise<T>): Promise<T> {
-    this.#pending.add(work);
-    const done = () => { this.#pending.delete(work); };
-    void work.then(done, done);
-    return work;
-  }
-
-  async settle() {
-    while (this.#pending.size) await Promise.allSettled(this.#pending);
-  }
-}
-
-function trackedStore(store: CredentialStore, writes: CredentialWrites): CredentialStore {
+function trackedStore(store: CredentialStore, writes: ProfileWrites): CredentialStore {
   return {
     read: store.read.bind(store), list: store.list.bind(store),
     modify: (...args) => writes.track(store.modify(...args)),
@@ -392,7 +375,7 @@ function readOnly(read: CredentialStore["read"]): CredentialStore {
   };
 }
 
-export async function hushCredentialStore(dir: string, options: { createFile: boolean; readOnly?: boolean; writes?: CredentialWrites }):
+export async function hushCredentialStore(dir: string, options: { createFile: boolean; readOnly?: boolean; writes?: ProfileWrites }):
     Promise<{ credentials: CredentialStore; keyring?: ProfileKeyring }> {
   const tracked = (store: CredentialStore) => options.writes ? trackedStore(store, options.writes) : store;
   const mode = await selection(dir);

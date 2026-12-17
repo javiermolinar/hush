@@ -31,8 +31,10 @@ export async function readStandaloneSettings(agentDir: string): Promise<Record<s
   return value as Record<string, unknown>;
 }
 
+type SelectionSource = "saved" | "requested";
+
 // Pi-compatible global keys; existing threads retain their committed model.
-export function standaloneModelDefault(settings: Record<string, unknown>, runtime: Models) {
+export function standaloneModelDefault(settings: Record<string, unknown>, runtime: Models, source: SelectionSource = "saved") {
   const provider = settings.defaultProvider, modelId = settings.defaultModel;
   const thinking = settings.defaultThinkingLevel;
   if ((provider !== undefined && !publicCatalogText(provider)) ||
@@ -42,16 +44,21 @@ export function standaloneModelDefault(settings: Record<string, unknown>, runtim
   }
   if ((provider === undefined) !== (modelId === undefined)) throw new BackendError("configuration");
   const model = provider === undefined ? hushDefaultModel : { provider: provider as string, modelId: modelId as string };
-  const physical = runtime.getModel(model.provider, model.modelId);
-  if (!physical || thinking !== undefined &&
-      !getSupportedThinkingLevels(physical).includes(thinking as ModelThinkingLevel)) {
-    throw new BackendError("configuration");
+  const thinkingLevel = (thinking ?? "off") as ModelThinkingLevel;
+  // OpenRouter discovery is cached, not part of the installed bundle. A saved
+  // choice can disappear or lose a tier without invalidating the profile.
+  const mayBeUnavailable = source === "saved" && model.provider === "openrouter";
+  if (!mayBeUnavailable) {
+    const physical = runtime.getModel(model.provider, model.modelId);
+    if (!physical || (source === "requested" || thinking !== undefined) && !getSupportedThinkingLevels(physical).includes(thinkingLevel)) {
+      throw new BackendError("configuration");
+    }
   }
-  return { model, thinkingLevel: (thinking ?? "off") as ModelThinkingLevel };
+  return { model, thinkingLevel };
 }
 
-export function standaloneSettingsView(settings: Record<string, unknown>, runtime: Models): SettingsView {
-  const selected = standaloneModelDefault(settings, runtime);
+export function standaloneSettingsView(settings: Record<string, unknown>, runtime: Models, source?: SelectionSource): SettingsView {
+  const selected = standaloneModelDefault(settings, runtime, source);
   const display = settings.display;
   if (display !== undefined && (!display || typeof display !== "object" || Array.isArray(display))) {
     throw new BackendError("configuration");
@@ -90,8 +97,10 @@ export class StandaloneSettingsHost {
     if (change.reasoning !== undefined) {
       next.display = { ...(this.settings.display as Record<string, unknown> | undefined), reasoning: change.reasoning };
     }
-    try { standaloneSettingsView(next, this.runtime); }
-    catch {
+    let view: SettingsView;
+    try {
+      view = standaloneSettingsView(next, this.runtime, change.model || change.thinkingLevel !== undefined ? "requested" : "saved");
+    } catch {
       const error = new WireError("invalid_request");
       error.message = "Selected model or thinking level is unavailable.";
       throw error;
@@ -101,6 +110,6 @@ export class StandaloneSettingsHost {
     if (!await privateFile(path)) throw new BackendError("configuration");
     this.settings = next;
     this.changed(next);
-    return standaloneSettingsView(next, this.runtime);
+    return view;
   }
 }

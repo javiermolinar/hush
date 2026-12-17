@@ -10,6 +10,23 @@ import { readStoreJSON, replaceStoreJSON, statStorePath as stat, syncPath } from
 
 export const hushDefaultModel = { provider: "openai-codex", modelId: "gpt-6-sol" };
 
+// Pi AI can return on cancellation while a started credential or catalog
+// write is still settling. Drain those writes before releasing backend ownership.
+export class ProfileWrites {
+  readonly #pending = new Set<Promise<unknown>>();
+
+  track<T>(work: Promise<T>): Promise<T> {
+    this.#pending.add(work);
+    const done = () => { this.#pending.delete(work); };
+    void work.then(done, done);
+    return work;
+  }
+
+  async settle() {
+    while (this.#pending.size) await Promise.allSettled(this.#pending);
+  }
+}
+
 export async function privateDirectory(path: string, create: boolean, optional = false) {
   if (create) await mkdir(path, { mode: 0o700, recursive: true });
   const info = await lstat(path).catch((err: NodeJS.ErrnoException) => {

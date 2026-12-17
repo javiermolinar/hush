@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
 import { createModels, InMemoryCredentialStore, type Models } from "@earendil-works/pi-ai";
 import {
-  createRegistry, Harness, hook, LiveDoc, MemoryStorage, ROOT_CONVERSATION_ID, ToolTask, type AgentChange, type Conversation,
+  AgentDoc, createRegistry, Harness, hook, LiveDoc, MemoryStorage, ROOT_CONVERSATION_ID, ToolTask, type AgentChange, type Conversation,
   type ConversationId, type Extension, type HarnessSettings,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -18,11 +18,12 @@ import { WireError } from "../../server/src/wire.js";
 import { subagentToolName } from "../../server/src/subagents.js";
 import { runAuthCommand } from "./auth.js";
 import { registerBundledOAuthFlows } from "./auth-providers.js";
-import { CredentialWrites, credentialAdvice, credentialConfigurationFailed, hushCredentialStore } from "./credentials.js";
-import { nativeModelCatalog, nativeSelectionValidator } from "./model-catalog.js";
+import { credentialAdvice, credentialConfigurationFailed, hushCredentialStore } from "./credentials.js";
+import { nativeModelCatalog, nativeSelectionValidator, requireInstalledSelection } from "./model-catalog.js";
 import { delegateGit } from "./delegate-git.js";
 import { ModelOverlayError } from "./model-overlays.js";
 import { createHushModels } from "./models.js";
+import { openRouterModelsStore, startOpenRouterRefresh } from "./openrouter-catalog.js";
 import { IntroReports } from "./intro.js";
 import { ThreadDirectory } from "./thread-directory.js";
 import { generatePlanWorktreeName, threadTitleGenerator } from "./thread-title-model.js";
@@ -51,7 +52,7 @@ import { ImageFitter } from "./images.js";
 import { WasmAssets } from "./wasm-assets.js";
 import { BackendError, parseConfig, type BackendConfig } from "./config.js";
 import { fauxModel, fauxTools, makeFaux } from "./faux.js";
-import { checkStoreProfile, hushDefaultModel, initializeStore, privateDirectory, privateFile } from "./profile.js";
+import { checkStoreProfile, hushDefaultModel, initializeStore, privateDirectory, privateFile, ProfileWrites } from "./profile.js";
 import { activeCutover, allowManagedOpen, managedRuntime, managedWriter, runStoreCommand } from "./cutover.js";
 import { dataLock } from "./store-lock.js";
 import { checkSupervisor, claimSupervisor } from "./supervisor.js";
@@ -83,11 +84,12 @@ const hushSettings: HarnessSettings = {
 export async function loadModels(config: BackendConfig) {
   await registerBundledOAuthFlows();
   await privateDirectory(config.agentDir, !config.ephemeral, config.ephemeral);
-  const writes = new CredentialWrites();
+  const writes = new ProfileWrites();
   const credentials = config.faux ? new InMemoryCredentialStore() : (await hushCredentialStore(config.agentDir, {
     createFile: !config.ephemeral, readOnly: config.ephemeral, writes,
   })).credentials;
-  const runtime = await createHushModels(credentials, join(config.agentDir, "models.json"));
+  const openRouterStore = config.faux ? undefined : openRouterModelsStore(join(config.agentDir, "openrouter-models.json"), writes);
+  const runtime = await createHushModels(credentials, join(config.agentDir, "models.json"), openRouterStore);
   if (config.faux) runtime.setProvider(makeFaux(config.ephemeral));
   return { runtime, writes };
 }
@@ -139,6 +141,7 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
   let codemode: Awaited<ReturnType<typeof workspaceCodemode>> | undefined;
   let h: Harness | undefined, server: ReturnType<typeof createCoreServer> | undefined;
   let hushModels: Awaited<ReturnType<typeof loadModels>> | undefined;
+  let stopModelRefresh: ReturnType<typeof startOpenRouterRefresh>;
   let timer: NodeJS.Timeout | undefined;
   let closing: Promise<void> | undefined;
   const stopped = Promise.withResolvers<void>();
@@ -147,6 +150,7 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
     clearInterval(timer);
     warn("closing");
     const tasks = [
+      () => stopModelRefresh?.(),
       () => intro?.close(),
       // Publish this boot's cache before the socket disappears so a CLI
       // restart can use it immediately. No-op when Node caching is disabled.
@@ -318,8 +322,16 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
       throw error;
     } : undefined;
     const validateSelection = nativeSelectionValidator(runtime, requireModel);
+    const checkAdmission: NativeHost["checkAdmission"] = config.faux || modelIssue ? planAdmission : async (tx, id, operation) => {
+      await planAdmission?.(tx, id, operation);
+      if (operation === "configure" || operation === "reset") return;
+      const { model, thinkingLevel } = await tx.doc(AgentDoc, id);
+      // A cached selection can disappear while history and settings remain usable.
+      // Guard the effective selection in the same commit, without resolving auth.
+      if (model?.provider === "openrouter") requireInstalledSelection(runtime, model, thinkingLevel ?? "off");
+    };
     const host: NativeHost = {
-      defaults, requireModel, checkAdmission: planAdmission, validateSelection,
+      defaults, requireModel, checkAdmission, validateSelection,
       submitContinue: policy ? submitPaneAwareContinue : undefined,
       privateConversation: policy && ((id, ctx) => h!.commit(async tx => {
         const child = await tx.conversation(id), owner = child?.owner;
@@ -421,7 +433,7 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
         .filter(tool => tool.name !== subagentToolName &&
           !isPaneTool(tool.name) && tool.name !== threadStartName && !tool.deferred && (tool.callers === undefined || tool.callers.includes("model")));
       intro = new IntroReports(harness, root, resources, runtime, startedAtMs, () => ({ ...defaultModel(), tools }),
-        host.prepare!, host.requireModel, planAdmission, host.submitContinue);
+        host.prepare!, host.requireModel, host.checkAdmission, host.submitContinue);
     }
     if (worktrees) {
       const title = !modelIssue && config.threadTitleModel
@@ -466,6 +478,9 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
         onWarn: label => log(label),
         adapters: options?.channelAdapters,
       });
+    }
+    if (!closing && !config.ephemeral && !config.faux && !modelIssue) {
+      stopModelRefresh = startOpenRouterRefresh(runtime, log);
     }
     if (config.supervisor && !config.faux && !modelIssue) {
       const { provider } = nativeDefault();

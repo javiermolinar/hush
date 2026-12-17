@@ -203,6 +203,9 @@ export async function loadModelOverlays(models: MutableModels, path: string) {
         const override = overrides.get(modelId);
         const added = custom.get(modelId);
         if (!added && !override && !configuredBaseUrl && !configuredHeaders && !config.compat) continue;
+        // Metadata-only OpenRouter overrides apply once discovery supplies a
+        // model. A cold or lost cache must not invalidate the profile.
+        if (!original && !added && !override?.api && id === "openrouter" && builtin?.refreshModels) continue;
         const model = { ...original, ...added, ...override };
         const api = override?.api ?? (added ? added.api ?? config.api : undefined) ?? original?.api;
         const url = override?.baseUrl ?? added?.baseUrl ?? configuredBaseUrl ?? original?.baseUrl ?? baseUrl;

@@ -14,7 +14,8 @@ The resulting Unix socket is `<data-dir>/hush.sock` (mode 0600). The directory m
 the backend host; `--data-dir` defaults to `~/.hush/runtime/`. The profile may hold
 `credential-store`, `auth.json` and `models.json`; the files must be private and owned by the user.
 Hush uses Pi AI's built-in model catalog and OAuth flows with its own credential files.
-It does not install Pi, read Pi resources or load project-local `.hush/` settings.
+It discovers additional OpenRouter chat models as described below. It does not
+install Pi, read Pi resources or load project-local `.hush/` settings.
 Hush does not read or migrate Pi stores or session files.
 A manually started process prints one JSON ready record to stdout. The Go CLI can instead start a detached backend for
 its default socket, with an internal startup pipe and no stdout/stderr inheritance. It waits for a compatible `hello`.
@@ -152,6 +153,24 @@ terminal; manually pasted codes and redirect URLs are not echoed. Cancel before
 the provider exchange commits to keep the previous login. Logout removes the
 selected Hush credential locally; it does not revoke the provider session or
 remove separately configured alternatives. Status does not validate tokens with the provider.
+
+### OpenRouter catalog refresh
+
+For the standard OpenRouter endpoint, a persistent backend with OpenRouter credentials
+checks the public Pi model catalog in the background at startup and every four hours.
+After a failed check it retries in five minutes. Hush sends the credential only to
+OpenRouter to check which models the account can use. New chat models appear when
+you reopen or search `/model`.
+
+Discovery adds entries rather than removing installed models. Local `models.json`
+overrides apply once their model is known. The private `~/.hush/openrouter-models.json` cache stores
+public model metadata, not account-specific prices or limits. If the cache is lost,
+Hush retains saved OpenRouter selections and lets you browse history or select
+another model. It rejects work with an unavailable selection instead of switching models.
+
+Set `HUSH_MODEL_CATALOG_OFFLINE=1` in the backend environment to disable only the
+catalog network requests. A provider-level OpenRouter proxy is not probed and does
+not use this cache. `--no-session` may read the cache but never refreshes it.
 
 ### Choose the store
 

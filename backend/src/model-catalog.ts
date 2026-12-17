@@ -79,16 +79,20 @@ export function nativeModelCatalog(h: Harness, runtime: Models,
     draft: (query, signal) => list(undefined, signal, query) };
 }
 
+export function requireInstalledSelection(runtime: Models, ref: ModelRef | undefined, level: string) {
+  const model = ref && runtime.getModel(ref.provider, ref.modelId);
+  if (!model || !getSupportedThinkingLevels(model).some(tier => tier === level)) {
+    const error = new WireError("invalid_request");
+    error.message = model ? "Thinking level is not supported by the selected model. Reopen /thinking or /model." :
+      "Selected model is not installed. Select an available model with /model.";
+    throw error;
+  }
+}
+
 export function nativeSelectionValidator(runtime: Models, requireModel: NativeHost["requireModel"]):
     NonNullable<NativeHost["validateSelection"]> {
   return async (ref, level) => {
-    const model = ref && runtime.getModel(ref.provider, ref.modelId);
-    if (!model || !getSupportedThinkingLevels(model).some(tier => tier === level)) {
-      const error = new WireError("invalid_request");
-      error.message = model ? "Thinking level is not supported by the selected model. Reopen /thinking or /model." :
-        "Selected model is not installed. Select an available model with /model.";
-      throw error;
-    }
+    requireInstalledSelection(runtime, ref, level);
     await requireModel?.(ref);
   };
 }

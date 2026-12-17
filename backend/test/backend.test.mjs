@@ -178,7 +178,7 @@ test("managed format-1 compatibility is opt-in and preserves identity and histor
 test("native catalog search finds OpenRouter beyond the first 64 models with only an env key", { timeout: 10_000 }, async t => {
   const { dir, config } = await layout(t);
   await boot(t, dir, { ...config, faux: false }, { env: {
-    ANTHROPIC_API_KEY: fixtureToken, OPENAI_API_KEY: fixtureToken, OPENROUTER_API_KEY: fixtureToken,
+    ANTHROPIC_API_KEY: fixtureToken, OPENAI_API_KEY: fixtureToken, OPENROUTER_API_KEY: fixtureToken, HUSH_MODEL_CATALOG_OFFLINE: "1",
   } });
   const connection = await dial(config.socket);
   t.after(() => connection.close());
