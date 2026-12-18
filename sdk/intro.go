@@ -231,7 +231,7 @@ func (c *Client) WatchIntro(ctx context.Context, scope IntroScope) <-chan IntroU
 				return
 			}
 			publish(IntroUpdate{Err: err})
-			if !retryableTransport(err) {
+			if !retryableWatch(err) {
 				return
 			}
 			if ready {

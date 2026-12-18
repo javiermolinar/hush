@@ -105,10 +105,11 @@ contrast fallbacks and fills.
 
 Run `hush restart` to shut down the local backend and wait for its replacement.
 If it isn’t running, this starts it. `hush restart --open` also opens the TUI;
-add `--thread ID` to reopen a specific thread. Restart disconnects existing
-clients but keeps stored threads and history. Explicit sockets (`--socket` or
-`HUSH_SOCKET`) are attach-only. For an installed user service, use
-`hush service restart` instead.
+add `--thread ID` to reopen a specific thread. Restart keeps stored threads and
+history. Open TUIs retry while the server is down and reconnect after verifying
+the same store. Panes pinned to a single backend instance must be reopened.
+Explicit sockets (`--socket` or `HUSH_SOCKET`) are attach-only. For an installed
+user service, use `hush service restart` instead.
 
 ## Keep the backend running after exit
 

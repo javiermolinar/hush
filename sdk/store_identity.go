@@ -94,11 +94,13 @@ func (c *Client) untrack(s *session) {
 
 func retryableTransport(err error) bool {
 	var transport *TransportError
+	return errors.As(err, &transport) && !terminalConnectionError(err) && !errors.Is(err, context.DeadlineExceeded)
+}
+
+func terminalConnectionError(err error) bool {
 	var server *ServerError
-	return errors.As(err, &transport) && !errors.As(err, &server) &&
-		!errors.Is(err, ErrStoreChanged) && !errors.Is(err, ErrStoreIncompatible) &&
-		!errors.Is(err, ErrProtocol) && !errors.Is(err, ErrClosed) &&
-		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+	return errors.As(err, &server) || errors.Is(err, ErrStoreChanged) || errors.Is(err, ErrStoreIncompatible) ||
+		errors.Is(err, ErrProtocol) || errors.Is(err, ErrClosed) || errors.Is(err, context.Canceled)
 }
 
 func storeEnvelope(f map[string]any, method string, version uint64, success bool) error {

@@ -284,7 +284,7 @@ func (c *Client) WatchThreadDirectory(ctx context.Context, ids []ID) <-chan Thre
 				return
 			}
 			publish(ThreadDirectoryUpdate{Err: err})
-			if !retryableTransport(err) {
+			if !retryableWatch(err) {
 				return
 			}
 			if ready {

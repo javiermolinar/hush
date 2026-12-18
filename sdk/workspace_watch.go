@@ -2,7 +2,6 @@ package sdk
 
 import (
 	"context"
-	"errors"
 	"regexp"
 	"slices"
 	"time"
@@ -15,7 +14,7 @@ type workspaceWatch struct {
 	version            uint64
 	base               string
 	baseVersions       []uint64
-	baselineTimeout    time.Duration // nonzero allows retrying a timed-out passive baseline
+	baselineTimeout    time.Duration // overrides the default baseline timeout
 	params             map[string]any
 }
 
@@ -47,7 +46,7 @@ func watchWorkspace[T any](ctx context.Context, c *Client, w workspaceWatch,
 				return
 			}
 			publish(failure(err))
-			if !retryableTransport(err) && !IsCode(err, "limit") && !(w.baselineTimeout > 0 && !ready && errors.Is(err, context.DeadlineExceeded)) {
+			if !retryableWatch(err) && !IsCode(err, "limit") {
 				return
 			}
 			if ready {

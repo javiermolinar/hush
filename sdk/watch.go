@@ -13,8 +13,9 @@ type StateUpdate struct {
 
 // Watch opens an independent connection so mutations and other watches are not
 // held by this feed. It publishes latest snapshots, not an event log. On a lost
-// feed it reconnects with bounded backoff and installs an entirely new snapshot.
-// Cancel the previous Watch when switching threads; use Transcript separately.
+// feed or a timed-out reconnect attempt it retries with bounded backoff and
+// installs an entirely new snapshot. Cancel the previous Watch when switching
+// threads; use Transcript separately.
 func (c *Client) Watch(ctx context.Context, thread ID, window Window) <-chan StateUpdate {
 	out := make(chan StateUpdate, 1)
 	go c.watch(ctx, out, thread, window)
@@ -45,7 +46,7 @@ func (c *Client) watch(ctx context.Context, out chan StateUpdate, thread ID, win
 			return
 		}
 		latest(out, StateUpdate{Err: err})
-		if !retryableTransport(err) && !errors.Is(err, ErrStale) {
+		if !retryableWatch(err) && !errors.Is(err, ErrStale) {
 			return
 		}
 		if snapped {
@@ -55,6 +56,15 @@ func (c *Client) watch(ctx context.Context, out chan StateUpdate, thread ID, win
 			return
 		}
 	}
+}
+
+// A read-only watch may retry a timed-out attempt. Its loop checks the watch
+// lifetime separately so a caller deadline or cancellation still ends it.
+func retryableWatch(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return !terminalConnectionError(err)
+	}
+	return retryableTransport(err)
 }
 
 func (c *Client) watchOnce(life context.Context, out chan StateUpdate, thread ID, window Window) (bool, error) {

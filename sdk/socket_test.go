@@ -238,6 +238,19 @@ func TestTransportRetriesOnlySameKeyAndSeparatesWaits(t *testing.T) {
 	}
 }
 
+func TestSubmitDoesNotRetryTransportDeadline(t *testing.T) {
+	dials := 0
+	c := NewClient("fixture", ClientOptions{DialUnix: func(context.Context, string) (net.Conn, error) {
+		dials++
+		return nil, context.DeadlineExceeded
+	}})
+	defer c.Close()
+	_, err := c.Submit(t.Context(), Input{ThreadID: "1", RequestID: "key", Text: "hello"})
+	if !errors.Is(err, context.DeadlineExceeded) || dials != 1 {
+		t.Fatalf("submit crossed a deadline: %v (%d dials)", err, dials)
+	}
+}
+
 func entry(i int) Entry {
 	return Entry{ID: ID(strconv.Itoa(i + 100)), ThreadID: "1", Kind: "fixture", Messages: []Message{}}
 }
