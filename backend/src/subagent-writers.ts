@@ -1,9 +1,10 @@
 import type { ConversationId, TaskId, Tx } from "@earendil-works/pi-durable";
 import { withinDirectory } from "./execution-workspace.js";
+import { isMcpTool } from "./mcp-tools.js";
 
 export const subagentWorkerKind = "hush.subagent";
 // The parent's tools that can change its checkout.
-export const parentWriters = new Set(["bash", "edit", "write"]);
+export const isParentWriter = (name: string) => name === "bash" || name === "edit" || name === "write" || isMcpTool(name);
 
 // Two checkouts conflict when one contains the other: a worker in a granted
 // subdirectory and one at the repository root edit the same files.

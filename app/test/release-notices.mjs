@@ -38,9 +38,10 @@ assert.deepEqual(readdirSync(join(notices, 'texts')).sort(), [...texts].sort().m
 const indexed = new Set(rows.map(([name, version]) => `${name}@${version}`));
 const lock = read('package-lock.json');
 const lockHash = sha(lock);
-assert.equal(lockHash, 'f3663155d63c5a355efed99d13fe3ef6504fc5c696c6b39c0c07a44c04197d8f', 'refresh attribution for a changed npm lock');
+assert.equal(lockHash, '17f134c27742e3109873983084d2038fc150b2742332de21f2f1c09c784b34d9', 'refresh attribution for a changed npm lock');
 const pkgs = JSON.parse(lock).packages;
-const piOnly = /(?:^|\/)node_modules\/(?:@earendil-works\/pi-(?:coding-agent|tui|mcp)|@modelcontextprotocol\/sdk)(?:\/|$)/;
+// pi-mcp is the standalone transport client. Neither the Pi CLI nor the MCP SDK ships with Hush.
+const piOnly = /(?:^|\/)node_modules\/(?:@earendil-works\/pi-(?:coding-agent|tui)|@modelcontextprotocol\/sdk)(?:\/|$)/;
 assert.ok(!Object.keys(pkgs).some(path => piOnly.test(path)), 'Pi CLI dependencies present in the lockfile');
 const input = JSON.parse(read('dist/hush-backend-inputs.json'));
 assert.equal(input.npmLockSha256, lockHash, 'bundle metadata is out of sync with package-lock.json');

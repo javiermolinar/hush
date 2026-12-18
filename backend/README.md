@@ -39,7 +39,7 @@ Flags include `--cwd`, `--data-dir`, `--model provider/id`,
 `--idle-ms`, and `--faux` (local scripted test model). `--config <file>` reads a JSON
 object with the same option names without leading dashes; explicit flags win.
 See [Agent tools](../docs/agent-tools.md) for available tools, workspace trust,
-Codemode, prompt sources and skills. See [Thread model](../docs/thread-model.md)
+[MCP server configuration](../docs/agent-tools.md#mcp-servers), Codemode, prompt sources and skills. See [Thread model](../docs/thread-model.md)
 for titles, managed worktrees, schedules and checkpoints.
 
 ## Pi Durable references

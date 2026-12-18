@@ -38,6 +38,7 @@ export async function planProvider(t, agentDir, answer, { alternate = false, usa
         prompt: body.messages.filter(msg => msg.role === "system" || msg.role === "developer").map(msg => msg.content).join("\n") };
       requests.push(turn);
       const response = await answer(turn);
+      if (response instanceof Response) return res.writeHead(response.status).end(await response.text());
       res.writeHead(200, { "content-type": "text/event-stream" });
       const send = (delta, finish_reason) => res.write("data: " + JSON.stringify({ id: "plan-fixture-provider", object: "chat.completion.chunk",
         created: 1, model: body.model, choices: [{ index: 0, delta, finish_reason }] }) + "\n\n");

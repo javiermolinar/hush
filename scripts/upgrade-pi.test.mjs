@@ -10,6 +10,7 @@ const target = "2.3.4";
 const ai = "@earendil-works/pi-ai";
 const chord = "@earendil-works/chord";
 const durable = "@earendil-works/pi-durable";
+const mcp = "@earendil-works/pi-mcp";
 const images = "@earendil-works/pi-images";
 const imagesVersion = "0.1.1";
 const telemetry = "@earendil-works/pi-telemetry";
@@ -32,14 +33,14 @@ function fixture(t, telemetryVersion = target) {
   for (const workspace of workspaces) {
     const name = `@hush/${workspace}`;
     const pkg = { name, version: "0.0.0", dependencies: {
-      ...(workspace === "backend" ? { [chord]: old, [ai]: old, yaml: "2.9.0" } : {}), [durable]: old,
+      ...(workspace === "backend" ? { [chord]: old, [ai]: old, [mcp]: old, yaml: "2.9.0" } : {}), [durable]: old,
     } };
     json(`${workspace}/package.json`, pkg);
     packages[workspace] = pkg;
     packages[`node_modules/${name}`] = { resolved: workspace, link: true };
   }
   // Seed the target records to exercise npm's workspace resolution offline.
-  for (const [name, version] of [[ai, target], [chord, target], [durable, target], [telemetry, telemetryVersion],
+  for (const [name, version] of [[ai, target], [chord, target], [durable, target], [mcp, target], [telemetry, telemetryVersion],
     [images, imagesVersion], ["yaml", "2.9.0"]]) {
     packages[`node_modules/${name}`] = { version,
       resolved: `https://registry.npmjs.org/${name}/-/${name.split("/").at(-1)}-${version}.tgz` };
@@ -68,7 +69,7 @@ test("pi:upgrade aligns both workspaces, locks the target, and refreshes the Dur
   const result = run(`v${target}`);
   assert.equal(result.status, 0, result.stderr);
   const { packages } = JSON.parse(read("package-lock.json"));
-  const backend = { [chord]: target, [ai]: target, [durable]: target, yaml: "2.9.0" };
+  const backend = { [chord]: target, [ai]: target, [mcp]: target, [durable]: target, yaml: "2.9.0" };
   const server = { [durable]: target };
   assert.deepEqual(JSON.parse(read("backend/package.json")).dependencies, backend);
   assert.deepEqual(JSON.parse(read("server/package.json")).dependencies, server);

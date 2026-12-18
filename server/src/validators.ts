@@ -13,6 +13,8 @@ function refs<const N extends string, const S extends { $id: string; $defs: obje
 
 const { window: stateWindow } = core.$defs.state.properties;
 const shapes = {
+  // Validate MCP schemas as data; never generate Ajv code from a server's input.
+  jsonSchema2020: { $ref: "https://json-schema.org/draft/2020-12/schema" },
   ...refs(core, { requestShape: "request", successShape: "success", patchShape: "patch", stateShape: "state", entryShape: "entry", streamingShape: "streaming" }),
   // Entries are verified when projected. Validate everything else on each feed.
   stateEnvelopeShape: {
@@ -48,6 +50,7 @@ function validator(name: keyof typeof shapes) {
   return (value: unknown) => (compiled ??= (config ??= configureValidators()).ajv.getSchema(name)!)(value) === true;
 }
 
+export const jsonSchema2020 = validator("jsonSchema2020");
 export const requestShape = validator("requestShape"), successShape = validator("successShape"), patchShape = validator("patchShape"),
   stateShape = validator("stateShape"), entryShape = validator("entryShape"), streamingShape = validator("streamingShape"), stateEnvelopeShape = validator("stateEnvelopeShape"),
   imageSubmit = validator("imageSubmit"), imageGet = validator("imageGet"), imageSuccess = validator("imageSuccess"),

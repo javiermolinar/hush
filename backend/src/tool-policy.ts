@@ -14,7 +14,8 @@ import { isPaneTool } from "./pane-contract.js";
 import { isPaneLaunchEntry, paneOnlyTurn } from "./pane-intent.js";
 import { StartedThread, threadStartName, threadStartRequest } from "./thread-start.js";
 import { threadReadName } from "./thread-read.js";
-import { liveWriter, parentWriters, writerBusy } from "./subagent-writers.js";
+import { isParentWriter, liveWriter, writerBusy } from "./subagent-writers.js";
+import { isMcpTool, matchesMcpOffer } from "./mcp-tools.js";
 import { loadSkillName } from "./workspace-skills.js";
 import type { WorkspaceTrust } from "./workspace-trust.js";
 
@@ -72,7 +73,7 @@ function pinned({ mode, workspace }: TurnPin): Profile {
 }
 
 export function allowsTool(profile: Profile, name: string, nested: boolean) {
-  if (isPaneTool(name) || name === threadStartName || name === threadReadName || name === loadSkillName)
+  if (isPaneTool(name) || isMcpTool(name) || name === threadStartName || name === threadReadName || name === loadSkillName)
     return profile.kind === "default" && !nested && profile.workspace !== null;
   switch (profile.kind) {
     case "disabled": return false;
@@ -347,15 +348,20 @@ export class ToolPolicy {
       // writers there are refused rather than queued, so it can end its turn
       // and let the merge wait. This orders Hush's tools, not what a shell
       // command does elsewhere.
-      if (profile.kind === "default" && profile.workspace && parentWriters.has(name)) {
+      if (profile.kind === "default" && profile.workspace && isParentWriter(name)) {
         const root = profile.workspace.root;
-        const writer = await api.commit(tx => liveWriter(tx, api.conversationId, root), ctx);
-        if (writer !== undefined) return failure(writerBusy(writer));
+        const blocked = await api.commit(async tx => {
+          if (isMcpTool(name) && !await matchesMcpOffer(tx, api.taskId, tool))
+            return "MCP declaration changed or unavailable. Use mcp_search to reload before calling it.";
+          const writer = await liveWriter(tx, api.conversationId, root);
+          if (writer !== undefined) return writerBusy(writer);
+        }, ctx);
+        if (blocked) return failure(blocked);
       }
       const output = await tool.execute(args, api, ctx);
-      if (name === "codemode") {
-        // Codemode can deliver committed nested results from its replay
-        // journal without dispatching that inner tool again.
+      if (name === "codemode" || isMcpTool(name)) {
+        // Recheck before releasing external results or replayed Codemode
+        // results that did not need to dispatch an inner tool again.
         const current = await this.#authorize(name, api, ctx);
         if (current.denied !== undefined) return failure(current.denied);
       }

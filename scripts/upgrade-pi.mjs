@@ -18,6 +18,7 @@ const releasePackages = new Set([
   "@earendil-works/pi-ai",
   "@earendil-works/pi-codemode",
   "@earendil-works/pi-durable",
+  "@earendil-works/pi-mcp",
   "@earendil-works/pi-schema",
   "@earendil-works/pi-telemetry",
 ]);

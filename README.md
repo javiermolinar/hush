@@ -23,6 +23,7 @@ workspace for tools, `@` file browsing, and Git. You can choose **Not now** and
 change your mind with `/trust`.
 Type `/login` to choose an [OAuth provider](backend/README.md#host-local-provider-login), then use `/model` to select a model. The binary embeds the backend. You need Node.js 22.19.0 or newer, but not a separate Pi installation.
 [Codemode](docs/agent-tools.md#codemode) is an optional host setting for batching workspace reads.
+Configure [MCP servers](docs/agent-tools.md#mcp-servers) in `~/.hush/mcp.json` on the backend host.
 
 For a [release candidate](CONTRIBUTING.md#release-candidates), use the GitHub Actions
 workflow or run `mise run release` locally with [Mise](https://mise.jdx.dev/) and Python 3.

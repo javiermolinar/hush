@@ -16,6 +16,7 @@ See [Thread model](thread-model.md) for ownership and [TUI](tui.md) for controls
 | `thread_start` | Backend tool for a separate ownerless thread. Can admit work without any open view. |
 | `thread_read` | Backend tool that pages another thread's public chat in a workspace this thread's grant covers. |
 | `load_skill` | Reads one skill's instructions by name from the current thread's skill roots. |
+| `mcp_search`, `mcp__SERVER__TOOL` | Discover and call tools from [configured MCP servers](#mcp-servers) on the backend host. |
 | `codemode` | Opt-in backend JavaScript worker. It can call `inspect_file`, which is not a direct model tool. |
 | `pane_open`, `pane_list`, `pane_focus`, `pane_read`, `thread_open` | Backend calls dispatched to the submitting TUI on an eligible live route. |
 
@@ -148,7 +149,7 @@ Files are reread for the next provider request, deduplicated by path and limited
 to 64 KiB of UTF-8 each and 256 KiB for workspace text. Hush skips missing,
 invalid, unreadable and linked sources. These instructions go to the provider,
 not into chat as a user message. There is no full override, project `.hush/`
-settings, Pi resource discovery, hook or MCP import. The
+settings, Pi resource discovery, hooks or import of other clients' MCP settings. The
 [loaded context inspector](../protocol/v1/loaded-context.md) lists sources, not contents.
 
 Skills are text files `NAME/SKILL.md` with a matching name, description and
@@ -175,6 +176,80 @@ Use `/skill:NAME` to select a skill explicitly. If a staged source changes,
 pick it again instead of resending a stale token. Personal skill names can be
 listed before trust. Neither loading a skill nor selecting it with a slash
 command changes tool permissions.
+
+## MCP servers
+
+Create a private `~/.hush/mcp.json` on the **backend host**. Use only servers you
+trust. A local command runs as the backend user; remote servers receive the
+arguments of calls to them. Connections and server-side state are shared across
+trusted workspaces on this backend, not isolated per thread. Server names,
+configured descriptions, loaded tool schemas, arguments and results can reach
+the model provider and conversation history. Keep secrets out of those fields.
+
+```json
+{
+  "mcpServers": {
+    "docs": {
+      "url": "https://docs.example.com/mcp",
+      "headers": { "Authorization": "Bearer ${DOCS_TOKEN}" },
+      "description": "Search internal documentation"
+    },
+    "local": {
+      "command": "/absolute/path/to/server",
+      "args": ["--stdio"],
+      "env": { "API_KEY": "$LOCAL_API_KEY" },
+      "enabled": false
+    }
+  }
+}
+```
+
+Replace the examples with your own servers. Set `chmod 600 ~/.hush/mcp.json`
+and run `hush restart` (`hush service restart` for a supervised backend).
+In a trusted workspace, ask e.g. “List the tools on the docs MCP server.”
+No server starts or connects at backend startup. `mcp_search` connects to one
+server on demand and loads up to eight matching tools at a time. The model can
+search by task or browse by `offset`, then call the tools directly. A server's
+`notifications/tools/list_changed` invalidates its cached tools. The next search
+lists them again. Searches also refresh a list older than one minute or after
+an HTTP or JSON-RPC error. Ask the model to search with `refresh: true` to
+force a fresh list. Hush doesn't open a separate HTTP GET stream. If a tool's
+description or schema changes before a pending call runs, Hush refuses the
+call rather than invoke the replacement.
+
+Each thread keeps up to 16 loaded tools. MCP declarations, including search,
+are limited to 48 KiB or an estimated eighth of the model's context window,
+whichever is smaller. Large pages return the next offset. Hush skips tools
+with invalid schemas or schemas over 32 KiB. After a model request fails,
+Retry or a new input clears the loaded MCP tools so the model can search again.
+Search again to reconnect after a timeout, disconnect or backend restart.
+Remove a server or set `enabled: false` and restart to disable it.
+
+- Use `command` for stdio (an executable, no shell). `args` are literal. The
+  working directory defaults to the backend user's home, not the current
+  project. Set an absolute `cwd` to change it. The child gets the same limited
+  environment as Hush's shell tool plus the configured `env`.
+- Use `url` for Streamable HTTP. Prefer HTTPS. Redirects, legacy SSE and
+  interactive MCP OAuth are not supported. Use `headers` for authentication.
+- `env` and `headers` accept literals and `$VAR` or `${VAR}` substitutions from
+  the backend environment, which may differ from your shell, especially for
+  services. `$$` escapes a dollar sign. No `!command` substitution.
+- `timeout` is in seconds for discovery or a call (default 60, maximum 600).
+  A timeout does not guarantee that the server cancelled the operation. Hush
+  does not replay interrupted MCP calls. Results are text, with JSON fallback
+  for structured-only results, limited to 20 KiB or 500 lines.
+- The file must be owner-only, unlinked (no symbolic or hard links), and at
+  most 256 KiB with up to 32 entries. Use short server names (up to 40 letters,
+  digits, `_` or `-`). Avoid duplicate names after mapping `-` to `_`, consecutive
+  separators and trailing separators. Tool names for servers with either separator
+  include a hash of the original names so renaming a server won't redirect saved
+  selections. Invalid settings or missing variables disable MCP and record
+  `mcp_config_invalid` in `hush.log` without logging values. Fix the file and restart.
+
+Hush does not discover project-local, Pi or client-forwarded servers. MCP is
+unavailable in `--no-session`, `--faux`, read-only and legacy stores, to
+subagents, and inside Codemode. Like shell commands, MCP calls can write and
+are blocked while a writable subagent owns the checkout.
 
 ## Codemode
 

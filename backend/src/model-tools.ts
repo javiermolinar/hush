@@ -1,10 +1,11 @@
 import type { Message, Tool } from "@earendil-works/pi-ai";
 import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
-import { GenerationTask, hook, type Harness } from "@earendil-works/pi-durable";
+import { AgentDoc, GenerationTask, hook, type Harness } from "@earendil-works/pi-durable";
 import { threadViewPlacements, type PaneCapabilities } from "../../server/src/pane-control.js";
 import { subagentToolName } from "../../server/src/subagents.js";
 import { isPaneTool, paneToolParameters } from "./pane-contract.js";
 import { paneOnlyTurn } from "./pane-intent.js";
+import { isMcpTool, mcpFingerprint, mcpOfferMemo, mcpSelection, searchName } from "./mcp-tools.js";
 import type { PaneRouting } from "./pane-routing.js";
 import { planAuthorHint, readPlanTool, reportPlanTool, savePlanTool } from "./plan-author.js";
 import { inPlanRun } from "./plan.js";
@@ -23,17 +24,20 @@ export function modelToolOffer(harness: () => Harness, policy: Pick<ToolPolicy, 
     const skillSection = messages.findLast(m => m.role === "system" && m.sections?.skills !== undefined);
     const catalog = skillSection?.role === "system" ? skillSection.sections?.skills : undefined;
     const tools = getCurrentTools(messages);
-    if (!tools.length) return skillSection ? { messages: withoutSkillCatalog(messages) } : undefined;
+    if (!tools.length) return { messages: filterHistory(messages, false, new Set()) };
     const owner = api.conversationId, generation = api.taskId;
     const profile = await policy.prepare(owner, generation, ctx);
     const offered = new Set(tools.filter(t => allowsTool(profile, t.name, false)).map(t => t.name));
+    const mcp = tools.filter(t => isMcpTool(t.name) && offered.has(t.name));
     const hasPanes = tools.some(t => isPaneTool(t.name));
     const turn = profile.kind === "default" ? await harness().commit(async tx => {
       // A pane-only input (including an inputless Continue) denies backend
       // tools even when there are no pane declarations or no live route.
       const paneOnly = await paneOnlyTurn(tx, owner);
+      const model = mcp.length ? (await tx.doc(AgentDoc, owner)).model : undefined;
       return {
         paneOnly,
+        model: model && { ...model },
         planReport: !paneOnly && offered.has(reportPlanTool) && await inPlanRun(tx, owner),
         threadStart: !paneOnly && offered.has(threadStartName) && await canOfferThreadStart(tx, owner, generation),
         threadRead: !paneOnly && offered.has(threadReadName) && await canOfferThreadRead(tx, owner, generation),
@@ -47,8 +51,23 @@ export function modelToolOffer(harness: () => Harness, policy: Pick<ToolPolicy, 
     if (!turn?.subagent) offered.delete(subagentToolName);
     // The env built during prompt rendering can use a newer grant than the
     // active turn's pin. Don't advertise a loader that execution would deny.
-    const offerSkills = !!catalog && offered.has(loadSkillName) && !turn?.paneOnly &&
+    const confirmed = (mcp.length > 0 || !!catalog && offered.has(loadSkillName)) && !turn?.paneOnly &&
       profile.kind === "default" && profile.workspace !== null && await policy.confirmWorkspace(profile.workspace, ctx);
+    // A resumed request, refreshed schema or model switch can invalidate the
+    // budget used at discovery. Limit the actual declarations in the transcript.
+    if (mcp.length) {
+      const selection = confirmed && mcpSelection(api.models, turn?.model, mcp.find(t => t.name === searchName),
+        mcp.filter(t => t.name !== searchName));
+      const declarations = mcp.filter(t => selection && (t.name === searchName ? selection.loader : selection.keep.includes(t.name)));
+      const hashes = Object.fromEntries(declarations.map(t => [t.name, mcpFingerprint(t)]));
+      // A retry of this generation keeps its first durable offer. Never
+      // advertise a changed declaration that execution would refuse.
+      const pinned = declarations.length ? await api.memo(mcpOfferMemo, hashes, ctx) : {};
+      for (const { name } of mcp) {
+        if (!hashes[name] || pinned[name] !== hashes[name]) offered.delete(name);
+      }
+    }
+    const offerSkills = confirmed && !!catalog && offered.has(loadSkillName);
     if (!offerSkills) offered.delete(loadSkillName);
 
     const current = turn?.binding;
@@ -85,17 +104,26 @@ export function modelToolOffer(harness: () => Harness, policy: Pick<ToolPolicy, 
       // Remove by name from the full active set, not just this system entry.
       toolsRemoved: [...system.toolsRemoved ?? [], ...Array.from(removed, name => ({ name }))],
     });
-    return { messages: !offerSkills && skillSection ? withoutSkillCatalog(request) : request };
+    const activeMcp = new Set(tools.filter(t => isMcpTool(t.name) && offered.has(t.name)));
+    return { messages: filterHistory(request, offerSkills, activeMcp) };
   } });
 }
 
-function withoutSkillCatalog(messages: readonly Message[]) {
-  // Some providers receive positional system messages rather than just the
-  // replayed prompt. A final null doesn't hide the earlier catalog from them.
+// Positional providers keep earlier declarations even after a removal. Keep
+// only the current, authorized MCP declarations (getCurrentTools returns the
+// original objects), without rewriting the durable transcript.
+function filterHistory(messages: readonly Message[], offerSkills: boolean, activeMcp: Set<Tool>) {
   return messages.map(message => {
-    if (message.role !== "system" || message.sections?.skills === undefined) return message;
-    const { skills: _, ...sections } = message.sections;
-    return { ...message, sections };
+    if (message.role !== "system") return message;
+    if (!offerSkills && message.sections?.skills !== undefined) {
+      const { skills: _, ...sections } = message.sections;
+      message = { ...message, sections };
+    }
+    if (!message.toolsAdded?.some(t => isMcpTool(t.name)) && !message.toolsRemoved?.some(t => isMcpTool(t.name))) return message;
+    return { ...message,
+      toolsAdded: message.toolsAdded?.filter(t => !isMcpTool(t.name) || activeMcp.has(t)),
+      toolsRemoved: message.toolsRemoved?.filter(t => !isMcpTool(t.name)),
+    };
   });
 }
 

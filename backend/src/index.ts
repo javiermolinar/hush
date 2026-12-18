@@ -35,6 +35,9 @@ import { checkPlanContinue, Plans } from "./plan.js";
 import { retiredTasks } from "./retired-tasks.js";
 import { planAuthor } from "./plan-author.js";
 import { modelToolOffer } from "./model-tools.js";
+import { readMcpServers } from "./mcp-config.js";
+import { workspaceMcp } from "./mcp.js";
+import { isParentWriter } from "./subagent-writers.js";
 import { ToolPolicy } from "./tool-policy.js";
 import { PaneRouting } from "./pane-routing.js";
 import { submitPaneAwareContinue } from "./pane-intent.js";
@@ -66,7 +69,6 @@ import { MetricsQueryService } from "./metrics-query.js";
 import { channelPrompt, startChannelRuntime, type ChannelAdapter, type ChannelRuntime } from "./channels/index.js";
 
 const codingOrder = ["read", "bash", "edit", "write"];
-const workspaceWriters = new Set(["write", "edit", "bash", "pane_open"]);
 const coding: Extension = { ...CodingTools, tools: [...(CodingTools.tools ?? [])]
   .sort((a, b) => codingOrder.indexOf(a.name) - codingOrder.indexOf(b.name))
   .map(tool => tool.name === "edit" ? { ...tool, description: "Replace exact text in one file. Keep replacements small." } : tool),
@@ -138,6 +140,7 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
   let metricsStore: MetricsStore | undefined;
   let metrics: MetricsCollector | undefined;
   let channels: ChannelRuntime | undefined;
+  let mcp: ReturnType<typeof workspaceMcp> | undefined;
   let codemode: Awaited<ReturnType<typeof workspaceCodemode>> | undefined;
   let h: Harness | undefined, server: ReturnType<typeof createCoreServer> | undefined;
   let hushModels: Awaited<ReturnType<typeof loadModels>> | undefined;
@@ -164,6 +167,7 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
       () => threadDirectory?.close(),
       () => stopSubagentWatch?.(),
       () => h?.close(context),
+      () => mcp?.close(),
       () => metrics?.close(),
       () => codemode?.sandbox.close(),
       () => wasm?.close(),
@@ -243,7 +247,7 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
         hook(ToolTask, {
           // Observe even failed writes; they may have already changed files.
           afterTool: call => {
-            if (!workspaceWriters.has(call.name)) return;
+            if (!isParentWriter(call.name) && call.name !== "pane_open") return;
             // Tool results don't identify all destinations. Shell commands and
             // writes through aliases can change a different checkout.
             gitDiff?.invalidate();
@@ -262,6 +266,13 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
     if (!config.ephemeral) {
       if (codemode) base.push(protect(codemode.extension));
       if (config.faux) base.push(protect(fauxTools));
+      if (policy && !config.faux && !modelIssue) {
+        const servers = await readMcpServers(config.agentDir).catch(() => { log("mcp_config_invalid"); return []; });
+        if (servers.length) {
+          mcp = workspaceMcp(servers, registry, policy);
+          base.push(mcp.extension);
+        }
+      }
       if (policy) base.push(protect(planAuthor(cwd => resources.directory(cwd))));
       if (paneRouting && policy) base.push(paneTools(paneRouting, policy));
       if (policy && trust && !modelIssue) {
@@ -325,7 +336,13 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
     const checkAdmission: NativeHost["checkAdmission"] = config.faux || modelIssue ? planAdmission : async (tx, id, operation) => {
       await planAdmission?.(tx, id, operation);
       if (operation === "configure" || operation === "reset") return;
-      const { model, thinkingLevel } = await tx.doc(AgentDoc, id);
+      const agent = await tx.doc(AgentDoc, id);
+      const { model, thinkingLevel, modelTools } = agent;
+      // Trim persisted MCP declarations before Durable estimates compaction.
+      // After a provider rejection, let Retry proceed with just the loader.
+      if (mcp && operation !== "compact" && !Array.isArray(modelTools) && modelTools?.add?.some(name => name.startsWith("mcp__"))) {
+        mcp.select(agent, runtime, [], (await tx.doc(LiveDoc, id)).runFailure?.reason === "model_error");
+      }
       // A cached selection can disappear while history and settings remain usable.
       // Guard the effective selection in the same commit, without resolving auth.
       if (model?.provider === "openrouter") requireInstalledSelection(runtime, model, thinkingLevel ?? "off");

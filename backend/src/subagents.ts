@@ -17,7 +17,7 @@ import { bindExecutionWorkspace, delegateDirectory, requireExecutionWorkspace, r
   type ExecutionWorkspace } from "./execution-workspace.js";
 import { admitToolProfile, type ToolPolicy } from "./tool-policy.js";
 import { ChangePulse, WorkspaceRevisions } from "./workspace-changes.js";
-import { overlapping, parentWriters, subagentWorkerKind } from "./subagent-writers.js";
+import { isParentWriter, overlapping, subagentWorkerKind } from "./subagent-writers.js";
 import type { WorkspaceTrust } from "./workspace-trust.js";
 import { existingWorktree } from "./worktrees.js";
 
@@ -436,7 +436,7 @@ export class Subagents implements SubagentsHost {
           }
           if (overlapping(input.source.root, input.workspace.root)) {
             for (const slot of (await tx.doc(LiveDoc, owner)).tools ?? []) {
-              if (slot.taskId !== undefined && slot.status !== "done" && parentWriters.has(slot.name)) waiting.push(slot.taskId);
+              if (slot.taskId !== undefined && slot.status !== "done" && isParentWriter(slot.name)) waiting.push(slot.taskId);
             }
           }
           return waiting;

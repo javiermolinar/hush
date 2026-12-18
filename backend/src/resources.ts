@@ -11,7 +11,7 @@ import { workspaceAncestors } from "./workspace-ancestors.js";
 import { loadSkillName, type StandaloneSkills } from "./workspace-skills.js";
 
 export type Warn = (code: "harness_report" | "closing" | "listening") => void;
-const safeEnv = Object.fromEntries(Object.entries(process.env).filter(([k, v]) =>
+export const safeEnv = Object.fromEntries(Object.entries(process.env).filter(([k, v]) =>
   v !== undefined && /^(PATH|HOME|LANG|LC_[A-Z_]+|TMPDIR|TERM|USER|LOGNAME|SHELL)$/.test(k))) as Record<string, string>;
 
 // Inlined by backend/bundle.mjs; no runtime prompt asset is needed.
