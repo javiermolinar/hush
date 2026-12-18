@@ -52,6 +52,20 @@ func TestParsePrivateAndDeferredFlagsBeforeWork(t *testing.T) {
 	}
 }
 
+func TestACPCommandDoesNotBecomeAPrompt(t *testing.T) {
+	for _, args := range [][]string{{"acp", "--print"}, {"acp", "-p"}, {"acp", "--mode", "text"}, {"acp", "--mode=print"}, {"acp", "--mode=protocol"}} {
+		if _, err := parse(args); err == nil {
+			t.Errorf("unexpectedly accepted %v", args)
+		}
+	}
+	for _, flag := range []string{"--", "--print", "--mode=text"} {
+		o, err := parse([]string{flag, "acp"})
+		if err != nil || o.command != printAnswer || strings.Join(o.prompt, " ") != "acp" {
+			t.Errorf("%s acp: expected literal prompt, got %+v, %v", flag, o, err)
+		}
+	}
+}
+
 func TestInteractiveRouting(t *testing.T) {
 	for _, tc := range []struct {
 		args   []string

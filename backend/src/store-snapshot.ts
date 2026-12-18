@@ -31,6 +31,7 @@ const tools = new Set(["read", "bash", "edit", "write"]);
 // This wider set is for in-place compatibility only, never for pinned cutover.
 const standaloneDocuments: Readonly<Record<string, number>> = {
   ...documents,
+  "hush.acp.prompts": 1,
   "hush.checkpoints": 1, "hush.known-effects": 1, "hush.rewind": 1, "hush.schedule-index": 1, "hush.schedule": 1,
   "pi.codemode.run": 1, "pi.codemode.journal": 1, "pi.codemode.store": 1,
 };

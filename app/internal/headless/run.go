@@ -82,6 +82,13 @@ func Run(ctx context.Context, args []string, in, out, stderr *os.File,
 	}
 	target := backendstart.Options{Socket: o.socket, Bundle: o.bundle,
 		RequireWorkTrust: o.command == printAnswer || o.command == scheduleCommand}
+	if o.command == acpCommand {
+		conn, err := backendstart.DialACP(ctx, target)
+		if err != nil {
+			return report(err)
+		}
+		return report(relayConn(ctx, conn, in, out))
+	}
 	if o.command == rawProtocol {
 		target.AttachOnly = true
 		socket, err := backendstart.Resolve(ctx, target)

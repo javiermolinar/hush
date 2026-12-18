@@ -199,6 +199,13 @@ function projectFullView(view: ConversationView) {
 
 export type ProjectedView = ReturnType<typeof projectFullView>;
 
+// ACP and other host-facing adapters share the native public-entry projection.
+// Never expose EntryRecord.model directly: assistant/provider errors may carry
+// request details and internal entry kinds need the same redaction as native.
+export function projectPublicEntry(entry: EntryRecord): ProjectedEntry {
+  return projectWindowEntry(entry);
+}
+
 export function projectView(view: ConversationView, previous?: { view: ConversationView; state: ProjectedView }): ProjectedView {
   if (previous && isGenerationOnlyChange(previous.view, view)) {
     const prevGen = (previous.view.docs as Builtins)["pi.live"]?.generation;
@@ -350,7 +357,8 @@ export class DurableAdapter {
   readonly #cursors = new Cursors();
   readonly #listCursors = new SealedCursors();
 
-  constructor(private readonly harness: Harness, private readonly host?: NativeHost) {}
+  constructor(private readonly harness: Harness, private readonly host?: NativeHost,
+      private readonly guardInput?: (threadId: ConversationId) => void) {}
 
   context(signal: AbortSignal) { return withAbortSignal(signal, BACKGROUND_CONTEXT); }
 
@@ -458,7 +466,7 @@ export class DurableAdapter {
       }
       case "thread.configure": {
         const { compactionEnabled, ...change } = request.params.change;
-        const validate = catalog && this.host?.validateSelection;
+        const validate = catalog && this.host?.validateSelection?.bind(this.host);
         const check = change.model != null || change.thinkingLevel != null ? validate : undefined;
         const before = check ? await this.harness.snapshot(AgentDoc, conv.id, ctx) : undefined;
         if (check) {
@@ -488,7 +496,7 @@ export class DurableAdapter {
       case "thread.wait": return { wait: conv.waitForIdle(ctx).then(() => ({})) };
       case "thread.compact": {
         const check = this.host?.checkAdmission;
-        if (check) await conv.commit(tx => check(tx, conv.id, "compact"), ctx);
+        if (check) await conv.commit(tx => check.call(this.host, tx, conv.id, "compact"), ctx);
         return { result: { taskId: id(await conv.compact(request.params.instructions, ctx)) } };
       }
       case "thread.reset": {
@@ -497,7 +505,7 @@ export class DurableAdapter {
         else {
           const { handoff } = request.params;
           await conv.commit(async tx => {
-            await check(tx, conv.id, "reset");
+            await check.call(this.host, tx, conv.id, "reset");
             return conv.admit(tx, { type: "write", entry: { kind: ResetEntry.kind, head: "self",
               ...(handoff === undefined ? {} : { model: [{ role: "user" as const, content: handoff, timestamp: Date.now() }] }),
             } });
@@ -510,7 +518,7 @@ export class DurableAdapter {
         const { requestId, text, whenBusy } = request.params;
         const draft = { type: "input", content: text, requestId, whenBusy } as const;
         if (skillToken && !this.host?.prepare) throw new WireError("unsupported_capability", "workspaceSkills");
-        if (!this.host?.prepare && !this.host?.checkAdmission && !pane)
+        if (!this.guardInput && !this.host?.prepare && !this.host?.checkAdmission && !pane)
           return { result: { submissionId: id((await conv.submit({ ...draft, entry: inputEntry(environment) }, ctx)).id) } };
         // Return the saved receipt before loading resources or running host admission hooks.
         const previous = await conv.commit(tx => tx.submissionByRequest(conv.id, requestId), ctx);
@@ -523,6 +531,7 @@ export class DurableAdapter {
         const submission = await conv.commit(async tx => {
           const raced = await tx.submissionByRequest(conv.id, requestId);
           if (raced) return raced.id;
+          this.guardInput?.(conv.id);
           await this.host?.checkAdmission?.(tx, conv.id, "input");
           if (prepared?.verify) prepared.verify(await tx.doc(AgentDoc, conv.id));
           if (prepared?.agent) await configure(tx, conv.id, prepared.agent);
@@ -600,6 +609,7 @@ export class DurableAdapter {
     const submission = await conv.commit(async tx => {
       const previous = await tx.submissionByRequest(conv.id, requestId);
       if (previous) return previous.id;
+      this.guardInput?.(conv.id);
       await this.host?.checkAdmission?.(tx, conv.id, "input");
       const current = await tx.doc(AgentDoc, conv.id);
       prepared?.verify?.(current);
@@ -618,7 +628,7 @@ export class DurableAdapter {
   async #prepare(conv: Conversation, ctx: Context, text?: string, skillToken?: string) {
     const doc = await this.harness.snapshot(AgentDoc, conv.id, ctx);
     const prepared = await this.host!.prepare!({ threadId: id(conv.id), cwd: doc?.cwd, text, skillToken }, ctx);
-    const model = await checkPreparedModel(this.host?.requireModel, doc?.model, prepared.agent);
+    const model = await checkPreparedModel(this.host?.requireModel?.bind(this.host), doc?.model, prepared.agent);
     const verify = (model || prepared.confirm) ? (current: AgentState) => {
       if (prepared.confirm && current.cwd !== doc?.cwd) throw new WireError("busy");
       model?.(current.model);
@@ -630,6 +640,17 @@ export class DurableAdapter {
     const conv = await this.harness.conversation(threadID(id), ctx);
     if (!conv || await this.host?.privateConversation?.(conv.id, ctx)) throw notFound();
     return conv;
+  }
+
+  async historyPage(threadId: string, range: Params["history"]["range"], limit: number, ctx: Context) {
+    return this.#history(await this.#get(threadId, ctx), { threadId, range, limit }, ctx);
+  }
+
+  async submitText(threadId: string, text: string, requestId: string, ctx: Context) {
+    const result = await this.admit({ type: "request", id: "acp", method: "submit",
+      params: { threadId, text, requestId, whenBusy: "steer" } }, ctx);
+    if (!("result" in result)) throw new WireError("internal");
+    return result.result as { submissionId: string };
   }
 
   async #history(conv: Conversation, { threadId, range: input, limit }: Params["history"], ctx: Context) {

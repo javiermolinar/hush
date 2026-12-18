@@ -14,10 +14,13 @@ func relay(ctx context.Context, path string, in io.Reader, out io.Writer) error 
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	return relayConn(ctx, conn.(*net.UnixConn), in, out)
+}
+
+func relayConn(ctx context.Context, unix *net.UnixConn, in io.Reader, out io.Writer) error {
+	defer unix.Close()
+	stop := context.AfterFunc(ctx, func() { _ = unix.Close() })
 	defer stop()
-	unix := conn.(*net.UnixConn)
 	upload := make(chan error, 1)
 	go func() {
 		_, err := io.Copy(unix, in)
@@ -29,7 +32,7 @@ func relay(ctx context.Context, path string, in io.Reader, out io.Writer) error 
 			_ = unix.Close()
 		}
 	}()
-	_, err = io.Copy(out, unix)
+	_, err := io.Copy(out, unix)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

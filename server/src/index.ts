@@ -23,6 +23,8 @@ export type {
   MetricsSeriesQuery, MetricsSeriesResult, MetricsSummaryQuery, MetricsSummaryResult, MetricsTokens,
   MetricsTurnScope,
 } from "./metrics.js";
+import { AcpConnection, AcpService, type AcpHost } from "./acp.js";
+export type { AcpHost } from "./acp.js";
 import { runtimeVersion, type RuntimeHost } from "./runtime.js";
 import { checkSettings, parseSettingsChange, settingsVersion, type SettingsHost } from "./settings.js";
 import { parseSchedule, schedulesVersion, type SchedulesHost } from "./scheduling.js";
@@ -68,6 +70,8 @@ export type HostCapabilities = Readonly<{
   workspaceFiles?: WorkspaceFilesHost;
   workspaceSkills?: WorkspaceSkillsHost;
   metrics?: MetricsHost;
+  /** Backend-owned ACP over this same private socket; off for a bare host. */
+  acp?: AcpHost;
 }>;
 
 export interface ServerOptions {
@@ -243,10 +247,12 @@ class Peer {
   #introPending = false;
   #feed?: Feed;
   #waiting = 0;
+  #acp?: AcpConnection;
 
   constructor(private readonly socket: Socket, private readonly adapter: DurableAdapter, private readonly epoch: string,
       private readonly pendingObservations: number, private readonly capabilities: HostCapabilities | undefined,
-      private readonly readOnlyReason?: string, private readonly paneSocket?: PaneFileIdentity) {
+      private readonly readOnlyReason?: string, private readonly paneSocket?: PaneFileIdentity,
+      private readonly acpService?: AcpService) {
     this.#context = adapter.context(this.#abort.signal);
     socket.on("error", () => socket.destroy());
     socket.on("end", () => this.#paneRoute?.close());
@@ -254,6 +260,7 @@ class Peer {
       this.#abort.abort();
       this.#paneRoute?.close();
       this.#feed?.close();
+      this.#acp?.close();
       this.#seen.clear();
     });
     socket.on("drain", () => this.#feed?.drain());
@@ -262,6 +269,7 @@ class Peer {
   async run() {
     let pending: Buffer | undefined;
     let length = 0;
+    let first = true;
     try {
       for await (const chunk of this.socket as AsyncIterable<Buffer>) {
         for (let offset = 0; offset < chunk.length;) {
@@ -288,7 +296,21 @@ class Peer {
           if (line.at(-1) === 13) line = line.subarray(0, -1);
           if (line.length > MAX_RECORD) throw new WireError("limit");
           offset = newline + 1;
-          await this.#request(parseRecord(line));
+          let raw: unknown;
+          try { raw = parseRecord(line); }
+          catch (error) {
+            if (this.#acp) { this.#acp.parseError(); continue; }
+            throw error;
+          }
+          // Native and ACP envelopes are disjoint. Select once from the first
+          // bounded frame, then never mix protocols on this connection.
+          if (first && object(raw) && raw.jsonrpc === "2.0") {
+            if (!this.acpService) throw new WireError("unsupported_capability", "acp");
+            this.#acp = new AcpConnection(this.acpService, this.socket);
+          }
+          first = false;
+          if (this.#acp) this.#acp.accept(raw);
+          else await this.#request(raw);
         }
       }
       // EOF is a connection boundary: cancel passive waits and free the observation.
@@ -667,6 +689,8 @@ class Peer {
         if (this.#version) throw new WireError("already_negotiated");
         if (!req.params.versions.includes(1)) throw new WireError("unsupported_version");
         const capabilities: Record<string, number> = {};
+        // Discovery only: ACP initialize uses JSON-RPC on a separate connection.
+        if (this.capabilities?.acp && req.params.capabilities?.acp?.includes(1)) capabilities.acp = 1;
         const subagentOffer = req.params.capabilities?.subagents;
         const subagentVersion = subagentOffer?.includes(subagentOverviewVersion) ? subagentOverviewVersion
           : subagentOffer?.includes(subagentsVersion) ? subagentsVersion : undefined;
@@ -872,7 +896,12 @@ export function createCoreServer(harness: Harness, options: ServerOptions = {}) 
   if (identity !== undefined && !validStoreIdentity(identity)) throw new TypeError("Invalid store identity");
   const capabilities = identity === undefined ? options.capabilities :
     { ...options.capabilities, storeIdentity: Object.freeze({ ...identity }) };
-  const adapter = new DurableAdapter(harness, options.host);
+  const acp = capabilities?.acp;
+  const adapter = new DurableAdapter(harness, options.host, acp && (id => acp.admission.check(id, "input")));
+  if (acp && (!identity || acp.identity.storeId !== identity.storeId || acp.identity.generation !== identity.generation ||
+      !capabilities?.threadDirectory?.management || !capabilities.hushProfile || !capabilities.workspaceWorkTrust))
+    throw new TypeError("ACP requires the standalone store, trust and thread directory");
+  const acpService = acp ? new AcpService(harness, adapter, acp) : undefined;
   const peers = new Set<Socket>();
   const maxConnections = options.maxConnections ?? 512;
   const pendingObservations = options.pendingObservations ?? 64;
@@ -886,7 +915,7 @@ export function createCoreServer(harness: Harness, options: ServerOptions = {}) 
     if (closing || peers.size >= maxConnections) { socket.destroy(); return; }
     peers.add(socket);
     socket.once("close", () => { peers.delete(socket); changed(); });
-    const peer = new Peer(socket, adapter, epoch, pendingObservations, capabilities, options.readOnlyReason, paneSocket);
+    const peer = new Peer(socket, adapter, epoch, pendingObservations, capabilities, options.readOnlyReason, paneSocket, acpService);
     changed();
     void peer.run();
   });
@@ -916,6 +945,7 @@ export function createCoreServer(harness: Harness, options: ServerOptions = {}) 
       return closing ??= new Promise((resolve, reject) => {
         for (const socket of peers) socket.destroy();
         listener.close(error => {
+          acpService?.close();
           if (error && (error as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING") reject(error);
           else resolve();
         });

@@ -130,6 +130,11 @@ on ambiguous mutation loss. An unnegotiated legacy `thread.abort` provides
 no per-input evidence. Neither queue snapshots nor `unanswered:aborted`
 with an `entryId` are authority to re-draft an input.
 
+## ACP discovery
+
+[`acp:1`](acp.md) optionally advertises ACP v1 support on a separate connection
+without adding native methods or changing the frozen core.
+
 ## Verify
 
 From the repository root after `npm ci --ignore-scripts`, run `npm run protocol:check`. It validates the core JSON Schema and golden streams with a fixture-only replayer, plus a thin public-Harness producer. The producer projects native view observations, verifies convergence against a fresh view, pages actual history, and tests same-key admission through a SQLite reopen. It is not a socket server, SDK or release test. The goldens pin wire recovery. A subprocess fixture also kills and reopens an actual local Harness mid-tool to verify persisted native recovery without replaying an unsafe call. Full socket/process lifecycle and real slow readers remain server-milestone checks.

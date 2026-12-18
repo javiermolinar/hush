@@ -13,6 +13,7 @@ import {
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { createCoreServer, type NativeHost } from "../../server/src/index.js";
+import { AcpAdmissionControl } from "../../server/src/acp.js";
 import { PaneRoutes } from "../../server/src/pane-control.js";
 import { WireError } from "../../server/src/wire.js";
 import { subagentToolName } from "../../server/src/subagents.js";
@@ -49,7 +50,7 @@ import { LoadedContext } from "./loaded-context.js";
 import { loadSkillTool, skillUnavailable, StandaloneSkills } from "./workspace-skills.js";
 import { readStandaloneSettings, StandaloneSettingsHost, standaloneModelDefault, standaloneSettingsView } from "./standalone-settings.js";
 import type { workspaceCodemode } from "./codemode.js";
-import { managedCheckouts, ThreadWorktrees } from "./worktrees.js";
+import { existingDirectory, managedCheckouts, ThreadWorktrees } from "./worktrees.js";
 import { runWorkspaceTrustCommand, workspaceDirectoryIdentity, WorkspaceTrust } from "./workspace-trust.js";
 import { ImageFitter } from "./images.js";
 import { WasmAssets } from "./wasm-assets.js";
@@ -347,8 +348,13 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
       // Guard the effective selection in the same commit, without resolving auth.
       if (model?.provider === "openrouter") requireInstalledSelection(runtime, model, thinkingLevel ?? "off");
     };
+    const acpAdmission = new AcpAdmissionControl();
+    const guardedAdmission: NativeHost["checkAdmission"] = async (tx, id, operation) => {
+      acpAdmission.check(id, operation);
+      await checkAdmission?.(tx, id, operation);
+    };
     const host: NativeHost = {
-      defaults, requireModel, checkAdmission, validateSelection,
+      defaults, requireModel, checkAdmission: guardedAdmission, validateSelection,
       submitContinue: policy ? submitPaneAwareContinue : undefined,
       privateConversation: policy && ((id, ctx) => h!.commit(async tx => {
         const child = await tx.conversation(id), owner = child?.owner;
@@ -476,6 +482,8 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
       plan: plans, subagents, metrics: metricsQuery,
       gitDiff, workspaceFiles, workspaceSkills, loadedContext, hushProfile: 1, nativeStop: modelIssue ? undefined : 1,
       workspaceWorkTrust: trust ? 1 : undefined, settings: settingsHost, clientEnvironment: 1, paneControl: paneRouting?.routes, modelCatalog, storeIdentity,
+      acp: config.dataDir && trust && threadDirectory ? { admission: acpAdmission, directory: threadDirectory, identity: storeIdentity,
+        canonicalDirectory: existingDirectory, onWarn: code => log(code) } : undefined,
       runtime: { stop: () => { void close().catch(() => {}); } } } });
     await server.listen(config.socket);
     await chmod(config.socket, 0o600);

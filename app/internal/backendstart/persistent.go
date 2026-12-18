@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -68,14 +69,60 @@ func (t target) clientOptions(opts sdk.ClientOptions) sdk.ClientOptions {
 // for a compatible hello before returning. An explicit socket (including
 // HUSH_SOCKET) is attach-only; its caller performs the application's handshake.
 func Resolve(ctx context.Context, opts Options) (string, error) {
-	t, err := resolveTarget(opts)
-	if err == nil && t.agent != "" && !opts.AttachOnly {
-		err = t.ensure(ctx, opts.Bundle)
-	}
+	t, err := resolve(ctx, opts)
 	if err != nil {
 		return "", err
 	}
 	return t.socket, nil
+}
+
+func resolve(ctx context.Context, opts Options) (target, error) {
+	t, err := resolveTarget(opts)
+	if err == nil && t.agent != "" && !opts.AttachOnly {
+		err = t.ensure(ctx, opts.Bundle)
+	}
+	return t, err
+}
+
+// DialACP verifies the native capabilities, then returns an already connected
+// stream to the same listener. Never restart or re-resolve after the probe.
+func DialACP(ctx context.Context, opts Options) (*net.UnixConn, error) {
+	t, err := resolve(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	before, err := os.Stat(t.socket)
+	if err != nil {
+		return nil, err
+	}
+	if before.Mode()&os.ModeSocket == 0 {
+		return nil, fmt.Errorf("backend path is not a Unix socket: %s", t.socket)
+	}
+	required := map[string]uint64{"acp": 1}
+	if t.agent != "" {
+		required["workspaceWorkTrust"] = 1
+	}
+	probe := sdk.NewClient(t.socket, t.clientOptions(sdk.ClientOptions{RequiredCapabilities: required}))
+	defer probe.Close()
+	// Cold start has its own budget. This deadline covers only the handshake
+	// and handoff, never the lifetime of the relay.
+	bounded, cancel := context.WithTimeout(ctx, helloTimeout)
+	defer cancel()
+	if _, err := probe.Hello(bounded); err != nil {
+		return nil, err
+	}
+	conn, err := (&net.Dialer{}).DialContext(bounded, "unix", t.socket)
+	if err != nil {
+		return nil, err
+	}
+	// Check after dialing, before sending any bytes, so a replacement between
+	// hello and connect cannot receive the client's first ACP frame.
+	after, err := os.Stat(t.socket)
+	if err != nil || !os.SameFile(before, after) || !before.ModTime().Equal(after.ModTime()) {
+		conn.Close()
+		return nil, errors.New("backend socket changed during ACP negotiation")
+	}
+	return conn.(*net.UnixConn), nil
 }
 
 func (t target) needsStart(ctx context.Context) (bool, error) {

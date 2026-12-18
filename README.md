@@ -62,6 +62,9 @@ In the TUI, use `/threads` (`Ctrl+X S`) to browse the launch workspace and
 without stopping its run. See [work views](docs/tui.md#work-views) for Git review
 and plans, and [workspace paths](docs/tui.md#workspace-paths) for `@` completion.
 
+Use `hush acp` to continue the same thread from an ACP client. See
+[ACP setup and limits](docs/acp.md).
+
 ## Open terminal panes
 
 In a verified local Rex or cmux terminal, ask in chat. No slash command is required:

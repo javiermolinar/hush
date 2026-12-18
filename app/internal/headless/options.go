@@ -22,6 +22,7 @@ const usage = `Usage:
   hush --no-wait [--json] [--thread ID] [--request-id KEY] [PROMPT...]
   hush --no-session [--backend BUNDLE] [PROMPT...]
   hush status [--thread ID] [--json]
+  hush acp [--backend BUNDLE | --socket PATH]
   hush service install [--backend BUNDLE]
   hush service status [--json]
   hush service pause|resume|restart|uninstall
@@ -82,6 +83,7 @@ const (
 	scheduleCommand
 	checkpointCommand
 	metricsCommand
+	acpCommand
 	localService
 )
 
@@ -313,6 +315,11 @@ func parse(args []string) (options, error) {
 	if o.metrics.haveFlags(f) {
 		return o, errors.New("--since, --workspace, --by, --call-kind, --turns and --bucket are for metrics")
 	}
+	// A trailing output flag must not turn the relay command into a prompt.
+	// Explicit prompts such as `hush --print acp` still work.
+	if len(args) > 0 && args[0] == "acp" && (f.Changed("print") || f.Changed("mode")) {
+		return o, errors.New("acp accepts only a backend or socket selection")
+	}
 	switch mode {
 	case "":
 	case "print":
@@ -330,6 +337,8 @@ func parse(args []string) (options, error) {
 		switch rest[0] {
 		case "status":
 			o.command, rest = backendStatus, rest[1:]
+		case "acp":
+			o.command, rest = acpCommand, rest[1:]
 		case "stop":
 			o.command, rest = stopBackend, rest[1:]
 		case "restart":
@@ -425,6 +434,10 @@ func parse(args []string) (options, error) {
 	case rawProtocol:
 		if o.thread != "" || o.submission != "" || o.key != "" || o.json || o.forcePrint || o.bundle != "" {
 			return o, errors.New("--mode protocol only accepts a socket and raw stdin")
+		}
+	case acpCommand:
+		if o.thread != "" || o.submission != "" || o.key != "" || o.json {
+			return o, errors.New("acp accepts only a backend or socket selection")
 		}
 	case backendStatus, waitIdle:
 		if o.submission != "" || o.key != "" {
