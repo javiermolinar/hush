@@ -79,7 +79,7 @@ const coding: Extension = { ...CodingTools, tools: [...(CodingTools.tools ?? [])
 // still owns retry, context trimming and compaction, not the model adapter.
 const hushSettings: HarnessSettings = {
   compaction: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 },
-  retry: { enabled: true, maxRetries: 3, baseDelayMs: 2000, maxAgentDelayMs: 60000 },
+  retry: { enabled: true, maxRetries: Infinity, baseDelayMs: 2000, maxAgentDelayMs: 60000 },
   stream: { maxRetryDelayMs: 60000, transport: "auto" },
   steeringMode: "one-at-a-time", followUpMode: "one-at-a-time",
 };
