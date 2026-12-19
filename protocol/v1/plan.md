@@ -31,8 +31,10 @@ replaces `plan:1`, `planWorkspace:1`, `planChat:1`, `planChatActivity:1`,
 
 ## Save from chat
 
-An ordinary trusted turn offers `plan_read` and `plan_save`; only a plan run
-is offered `plan_report`. See the [model tool calls](../../docs/agent-tools.md#thread-and-plan-tools).
+An ordinary trusted turn offers `plan_read` and `plan_save`; `plan_report` is
+offered during a plan run and on follow-up turns of that thread while its most
+recent run on an open plan still has unreported non-done steps (until a reset).
+See the [model tool calls](../../docs/agent-tools.md#thread-and-plan-tools).
 Saving does not authorize implementation. Earlier preview entries remain
 readable, but there is no current draft or restricted planning turn.
 
@@ -42,8 +44,12 @@ A run selects steps of one revision and submits one turn for them. The turn's
 input is a `hush.plan.chat` entry whose display text is
 `Plan run · rN · Title · K steps`; the model sees the whole plan with statuses
 and the selected IDs. The model works inline steps itself, calls `subagent`
-with `{ step }` for delegated ones, and reports with `plan_report`. An
-unreported step has no outcome for that run and keeps its prior plan status.
+with `{ step }` for delegated ones, and reports with `plan_report`. If the
+model ends a plan run with selected steps still unreported (after any subagents
+merge), Hush continues the run once to prompt for `plan_report` before settling.
+An unreported step has no outcome for that run and keeps its prior plan status,
+and the same thread keeps `plan_report` available on follow-up turns for those
+remaining steps while the plan is open and no other run owns them.
 A delegate's result is input to the report, not the status itself.
 
 - **Run here** (`run`) submits the turn in a thread of the plan's workspace. It

@@ -11,7 +11,7 @@ See [Thread model](thread-model.md) for ownership and [TUI](tui.md) for controls
 | Tools | Executor and scope |
 | --- | --- |
 | `read`, `bash`, `edit`, `write` | Durable coding tools on the backend host, using the thread's working directory. |
-| `plan_read`, `plan_save`, `plan_report` | Backend plan tools. Only a plan run is offered `plan_report`. |
+| `plan_read`, `plan_save`, `plan_report` | Backend plan tools. `plan_report` is offered in a plan run and on follow-up turns while its thread's last open plan run has unreported selected steps. |
 | `subagent` | Backend tool that starts a task-owned worker and returns at once. The run merges its public result after the parent answers. |
 | `model_search` | Find installed models and supported thinking levels before starting a subagent. |
 | `thread_start` | Backend tool for a separate ownerless thread. Can admit work without any open view. |
@@ -45,13 +45,17 @@ rules that span tools, such as not using `cd` or the backend shell in place of
   provider too. See [start or move a conversation](thread-model.md#start-or-move-a-conversation)
   for history, checkout and receipt rules.
 - `plan_read({planId?})` reads one plan or lists plans in the calling thread's
-  workspace. `plan_save({planId?, baseRevision, title, steps})` creates one
-  with `baseRevision: 0` and no ID, or revises an open plan by its current
+  workspace (plus any plan linked to the thread through its own runs, such as a
+  worktree plan run). `plan_save({planId?, baseRevision, title, steps})` creates
+  one with `baseRevision: 0` and no ID, or revises an open plan by its current
   revision. A stale revision or a bare placeholder step prompt (such as `x`,
   `TODO` or `...`) fails without changes. Saving never starts a run.
 - `plan_report({steps})` records `{stepId, status, detail}` for selected
-  steps of the active run. The status is `done` or `blocked`; supply the reason
-  for a block. It cannot report an unselected step or block a done step.
+  steps of the active run, or for unreported non-done steps of the thread's most
+  recent settled run while that plan stays open and the thread has not been
+  reset. The status is `done` or `blocked`; supply the reason for a block. Line
+  breaks in `detail` are normalized to spaces (up to 500 characters). It cannot
+  report an unselected step or block a done step.
 - `thread_read({threadId, before?, limit?})` pages another thread's committed
   user and assistant text, oldest first, with entry IDs for paging: 20 entries
   by default, at most 50 and 32 KiB. It shows a tool call by name only and

@@ -502,3 +502,245 @@ test("a plan delegate can select another installed model", { timeout: 20_000 }, 
   const settled = await until(get, v => v.plan.runs.length === 0 && statuses(v.plan).review === "done");
   assert.equal(statuses(settled.plan).review, "done");
 });
+
+test("unreported steps trigger one yield reminder, and follow-up turns keep plan_report until resolved", { timeout: 25_000 }, async t => {
+  const { boot, config } = await layout(t);
+  let planId, nudges = 0;
+  const longMultiline = `Verified save flow:\n- prefs.txt written\n- ${"regression ".repeat(22)}passed.`;
+  const provider = await planProvider(t, config.agentDir, async ({ text, tools, results }) => {
+    const last = results.at(-1)?.content;
+    if (text === createRequest) return results.length ? (planId = savedPlanId(last), "Saved.") : [call("plan_save", draftArgs())];
+    if (text.startsWith("Plan run\n")) {
+      assert.ok(tools.includes("plan_report"));
+      // Intentionally answer without reporting any selected steps.
+      return "Finished the work without calling plan_report.";
+    }
+    if (text.startsWith("Selected plan steps are still unreported:")) {
+      if (!results.length) nudges++;
+      assert.match(text, /save, restore/);
+      assert.ok(tools.includes("plan_report"));
+      if (!results.length) {
+        // Report only save (with multiline >180-char detail); leave restore unreported to verify bounded 1 nudge.
+        return [call("plan_report", { steps: [{ stepId: "save", status: "done", detail: longMultiline }] })];
+      }
+      assert.equal(last, "Recorded.");
+      return "Reported save; leaving restore pending for now.";
+    }
+    if (text === "Mark the remaining step done") {
+      if (results.length < 3) assert.ok(tools.includes("plan_report"), "follow-up turn still offers plan_report for unreported steps");
+      if (!results.length) return [call("plan_report", { steps: [{ stepId: "review", status: "done", detail: "Wrong step." }] })];
+      if (results.length === 1) {
+        assert.match(last, /not an unreported step.*remaining: restore/);
+        return [call("plan_report", { steps: [{ stepId: "save", status: "blocked", detail: "Already done." }] })];
+      }
+      if (results.length === 2) {
+        assert.match(last, /already done; done is final/);
+        return [call("plan_report", { steps: [{ stepId: "restore", status: "done", detail: "Verified restore." }] })];
+      }
+      assert.equal(last, "Recorded.");
+      return "Marked restore done.";
+    }
+    if (text === "After everything is reported") {
+      assert.ok(!tools.includes("plan_report"), "plan_report disappears once all selected steps are reported");
+      return "All clear.";
+    }
+    return "Unexpected.";
+  });
+  const connect = await boot({ model: provider.model });
+  const a = await connect();
+  const threadId = (await a.rpc("thread.new", {})).id;
+  await ask(a, threadId, createRequest, "create");
+  const get = after => a.rpc("ext.plan.get", { cwd: config.cwd, planId, after });
+  await a.rpc("ext.plan.run", { threadId, planId, revision: 1, stepIds: ["save", "restore"], requestId: "nudge-run" });
+  const afterRun = await until(get, v => v.plan.runs.length === 0);
+  assert.equal(nudges, 1, "exactly one yield reminder per run");
+  assert.deepEqual(statuses(afterRun.plan), { save: "done", restore: "pending", review: "pending" });
+  const hist1 = await a.rpc("ext.plan.history", { cwd: config.cwd, planId });
+  assert.equal(hist1.runs[0].outcomes.length, 1);
+  assert.ok(hist1.runs[0].outcomes[0].detail.length > 180 && !/[\r\n]/.test(hist1.runs[0].outcomes[0].detail),
+    "multiline >180-char detail is normalized to a single line");
+
+  await ask(a, threadId, "Mark the remaining step done", "recover");
+  const afterRecover = await get();
+  assert.deepEqual(statuses(afterRecover.plan), { save: "done", restore: "done", review: "pending" });
+  const hist2 = await a.rpc("ext.plan.history", { cwd: config.cwd, planId });
+  assert.deepEqual(hist2.runs[0].outcomes.map(o => [o.stepId, o.status]), [["save", "done"], ["restore", "done"]]);
+  const act = await a.rpc("ext.plan.activity", { threadId });
+  assert.deepEqual(act.run.steps.map(s => [s.id, s.status]), [["save", "done"], ["restore", "done"]]);
+
+  await ask(a, threadId, "After everything is reported", "after");
+});
+
+test("user input during a plan run's subagent merge wait keeps plan_report offered on the user's turn", { timeout: 25_000 }, async t => {
+  const { boot, config } = await layout(t);
+  const reviewStarted = Promise.withResolvers(), releaseReview = Promise.withResolvers(), parentYielded = Promise.withResolvers();
+  t.after(() => releaseReview.resolve());
+  const delegated = `Plan "Interface preferences", step review: Review the round trip\n\n${draftArgs().steps[2].prompt}`;
+  let planId, sawSubagentResults = false;
+  const provider = await planProvider(t, config.agentDir, async ({ text, tools, results, messages }) => {
+    const last = results.at(-1)?.content;
+    if (text === createRequest) return results.length ? (planId = savedPlanId(last), "Saved.") : [call("plan_save", draftArgs())];
+    if (text === delegated) {
+      reviewStarted.resolve();
+      await releaseReview.promise;
+      return "Round trip verified.";
+    }
+    if (text.startsWith("Plan run\n")) {
+      if (!results.length) return [call("subagent", { step: "review" })];
+      if (results.length === 1) return [call("plan_report", { steps: [{ stepId: "save", status: "done", detail: "Saved." }] })];
+      parentYielded.resolve();
+      return "Saved; waiting on review.";
+    }
+    if (text === "Summarize the review and update the plan") {
+      if (!results.length) {
+        assert.ok(tools.includes("plan_report"), "plan_report stays offered after user input interrupts merge wait");
+        const users = messages.filter(m => m.role === "user").map(contentText);
+        sawSubagentResults = users.some(u => /Round trip verified\./.test(u));
+        return [call("plan_report", { steps: [{ stepId: "review", status: "done", detail: "Review confirmed round trip." }] })];
+      }
+      assert.equal(last, "Recorded.");
+      return "Review done and plan updated.";
+    }
+    if (text === "Next unrelated question") {
+      assert.ok(!tools.includes("plan_report"), "plan_report is no longer offered once all steps are reported");
+      return "Answered.";
+    }
+    return "Unexpected.";
+  });
+  const connect = await boot({ model: provider.model });
+  const a = await connect();
+  const threadId = (await a.rpc("thread.new", {})).id;
+  await ask(a, threadId, createRequest, "create");
+  const get = after => a.rpc("ext.plan.get", { cwd: config.cwd, planId, after });
+  await a.rpc("ext.plan.run", { threadId, planId, revision: 1, stepIds: ["save", "review"], requestId: "merge-interrupt" });
+  await Promise.all([reviewStarted.promise, parentYielded.promise]);
+  // Wait deterministically until the parent's pre-merge answer is committed (parked in yield).
+  for (let i = 0; i < 400; i++) {
+    const entries = await transcript(a, threadId);
+    if (entries.some(e => e.messages?.some(m => m.role === "assistant" && m.blocks?.some(b => b.text === "Saved; waiting on review.")))) break;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  const followUp = a.rpc("submit", { threadId, text: "Summarize the review and update the plan", requestId: "interrupt", whenBusy: "followUp" });
+  const { submissionId } = await followUp;
+  releaseReview.resolve();
+  assert.equal((await a.rpc("submission.wait", { threadId, submissionId })).status, "done");
+  assert.equal(sawSubagentResults, true, "user turn received the subagent results");
+  const settled = await until(get, v => v.plan.runs.length === 0 && statuses(v.plan).review === "done");
+  assert.deepEqual(statuses(settled.plan), { save: "done", restore: "pending", review: "done" });
+  await ask(a, threadId, "Next unrelated question", "clean");
+});
+
+test("stopping a plan run mid-turn still leaves plan_report offered on the next turn", { timeout: 25_000 }, async t => {
+  const { boot, config } = await layout(t);
+  const started = Promise.withResolvers(), hold = Promise.withResolvers();
+  t.after(() => hold.resolve());
+  let planId;
+  const provider = await planProvider(t, config.agentDir, async ({ text, tools, results }) => {
+    const last = results.at(-1)?.content;
+    if (text === createRequest) return results.length ? (planId = savedPlanId(last), "Saved.") : [call("plan_save", draftArgs())];
+    if (text.startsWith("Plan run\n")) {
+      started.resolve();
+      await hold.promise;
+      return "Never reached.";
+    }
+    if (text === "Record save as done") {
+      if (!results.length) {
+        assert.ok(tools.includes("plan_report"), "stopped plan run keeps plan_report available for unreported steps");
+        return [call("plan_report", { steps: [{ stepId: "save", status: "done", detail: "Implemented before stop." }] })];
+      }
+      assert.equal(last, "Recorded.");
+      return "Recorded save.";
+    }
+    return "Unexpected.";
+  });
+  const connect = await boot({ model: provider.model });
+  const a = await connect();
+  const threadId = (await a.rpc("thread.new", {})).id;
+  await ask(a, threadId, createRequest, "create");
+  const get = after => a.rpc("ext.plan.get", { cwd: config.cwd, planId, after });
+  await a.rpc("ext.plan.run", { threadId, planId, revision: 1, stepIds: ["save"], requestId: "stop-run" });
+  await started.promise;
+  await a.rpc("ext.nativeStop.stop", { threadId, submissionIds: [] });
+  hold.resolve();
+  const afterStop = await until(get, v => v.plan.runs.length === 0);
+  assert.deepEqual(statuses(afterStop.plan), { save: "pending", restore: "pending", review: "pending" });
+  const hist = await a.rpc("ext.plan.history", { cwd: config.cwd, planId });
+  assert.equal(hist.runs[0].state, "failed");
+
+  await ask(a, threadId, "Record save as done", "after-stop");
+  assert.deepEqual(statuses((await get()).plan), { save: "done", restore: "pending", review: "pending" });
+});
+
+test("planRunGuard fires after subagent merge (not pre-merge), and reset or close hides plan_report recovery", { timeout: 25_000 }, async t => {
+  const { boot, config } = await layout(t);
+  const delegated = `Plan "Interface preferences", step review: Review the round trip\n\n${draftArgs().steps[2].prompt}`;
+  let planId, postMergeNudges = 0;
+  const provider = await planProvider(t, config.agentDir, async ({ text, tools, results }) => {
+    const last = results.at(-1)?.content;
+    if (text === createRequest) return results.length ? (planId = savedPlanId(last), "Saved.") : [call("plan_save", draftArgs())];
+    if (text === delegated) return "Review passed.";
+    if (text.startsWith("Plan run\n")) {
+      const selected = JSON.parse(text.split("\n")[1]).selected;
+      if (selected.includes("review")) {
+        if (!results.length) return [call("subagent", { step: "review" })];
+        // Yield without reporting so Subagents.onYield merges first.
+        return "Waiting for review.";
+      }
+      // Second run (save): leave unreported to test close + reset guards.
+      return "Did not report save.";
+    }
+    if (text === subagentMergeInput) {
+      // Answer after merge STILL without calling plan_report; planRunGuard must fire now.
+      return "Review passed, forgot to call plan_report.";
+    }
+    if (text.startsWith("Selected plan steps are still unreported:")) {
+      if (text.includes("review")) {
+        if (!results.length) {
+          postMergeNudges++;
+          // First test control-character rejection in detail, then report validly.
+          return [call("plan_report", { steps: [{ stepId: "review", status: "done", detail: "bad\x1bdetail" }] })];
+        }
+        if (results.length === 1) {
+          assert.match(last, /Each detail must be valid text/);
+          return [call("plan_report", { steps: [{ stepId: "review", status: "done", detail: "Review confirmed." }] })];
+        }
+        return "Reported review after post-merge nudge.";
+      }
+      return "Leaving save unreported.";
+    }
+    if (text === "While plan is closed") {
+      assert.ok(!tools.includes("plan_report"), "closed plan does not offer plan_report");
+      return "Closed.";
+    }
+    if (text === "After plan reopened") {
+      assert.ok(tools.includes("plan_report"), "reopened plan offers plan_report again");
+      return "Still open.";
+    }
+    if (text === "After thread reset") {
+      assert.ok(!tools.includes("plan_report"), "reset clears follow-up plan_report recovery");
+      return "Fresh context.";
+    }
+    return "Unexpected.";
+  });
+  const connect = await boot({ model: provider.model });
+  const a = await connect();
+  const threadId = (await a.rpc("thread.new", {})).id;
+  await ask(a, threadId, createRequest, "create");
+  const get = after => a.rpc("ext.plan.get", { cwd: config.cwd, planId, after });
+
+  // 1. Delegated plan run: merge happens first, then planRunGuard fires post-merge.
+  await a.rpc("ext.plan.run", { threadId, planId, revision: 1, stepIds: ["review"], requestId: "post-merge-nudge" });
+  const afterReview = await until(get, v => v.plan.runs.length === 0 && statuses(v.plan).review === "done");
+  assert.equal(postMergeNudges, 1, "nudge fired once after subagent merge");
+  assert.equal(statuses(afterReview.plan).review, "done");
+
+  // 2. Unreported run + close/reopen + thread.reset guards.
+  await a.rpc("ext.plan.run", { threadId, planId, revision: 1, stepIds: ["save"], requestId: "reset-run" });
+  await until(get, v => v.plan.runs.length === 0);
+  await a.rpc("ext.plan.close", { cwd: config.cwd, planId, closed: true });
+  await ask(a, threadId, "While plan is closed", "closed-check");
+  await a.rpc("ext.plan.close", { cwd: config.cwd, planId, closed: false });
+  await ask(a, threadId, "After plan reopened", "reopened-check");
+  await a.rpc("thread.reset", { threadId });
+  await ask(a, threadId, "After thread reset", "reset-check");
+});

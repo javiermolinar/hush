@@ -354,3 +354,60 @@ test("the log viewer shows each worker tool call, never its output, and the merg
   assert.match(results, /· ok · .+\nretry\.py looks fine\.$/);
   assert.doesNotMatch(results, /→/, "the parent's merged copy carries the worker's text only");
 });
+
+test("afterTool appends a merge notice only on coding tools once all unmerged subagents are terminal", { timeout: 20_000 }, async t => {
+  const gateA = Promise.withResolvers(), gateB = Promise.withResolvers();
+  t.after(() => { gateA.resolve(); gateB.resolve(); });
+  const read = defineTool({ name: "read", description: "Read a file.", callers: ["model"], replay: "safe",
+    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"], additionalProperties: false },
+    async execute({ path }) { return { output: [{ type: "text", text: `contents of ${path}` }] }; } });
+  const jsonTool = defineTool({ name: "plan_read", description: "Read JSON.", callers: ["model"], replay: "safe",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+    async execute() { return { output: [{ type: "text", text: JSON.stringify({ ok: true }) }] }; } });
+  const seen = [];
+  let step = 0;
+  const waitTerminal = async expected => {
+    for (let i = 0; i < 400 && (await f.workers()).filter(w => w.state.status === "terminal").length < expected; i++) await sleep(5);
+    assert.equal((await f.workers()).filter(w => w.state.status === "terminal").length, expected);
+  };
+  const f = await fixture(t, async ({ messages }) => {
+    const last = messages.findLast(m => m.role !== "system"), text = textOf(last);
+    if (text === "Work while two reviewers run.") return fauxAssistantMessage([call("Check A.", "a"), call("Check B.", "b")], { stopReason: "toolUse" });
+    if (text === "Check A.") { await gateA.promise; return fauxAssistantMessage("A ok."); }
+    if (text === "Check B.") { await gateB.promise; return fauxAssistantMessage("B ok."); }
+    if (merged(messages) !== undefined) return fauxAssistantMessage("Merged after notice.");
+    if (last.role === "toolResult") {
+      if (step > 0) seen.push(text);
+      if (step === 0) {
+        step++;
+        return fauxAssistantMessage(fauxToolCall("read", { path: "while-both-run.txt" }, { id: "r1" }), { stopReason: "toolUse" });
+      }
+      if (step === 1) {
+        step++;
+        gateA.resolve();
+        await waitTerminal(1);
+        return fauxAssistantMessage(fauxToolCall("read", { path: "while-one-runs.txt" }, { id: "r2" }), { stopReason: "toolUse" });
+      }
+      if (step === 2) {
+        step++;
+        gateB.resolve();
+        await waitTerminal(2);
+        return fauxAssistantMessage(fauxToolCall("plan_read", {}, { id: "j1" }), { stopReason: "toolUse" });
+      }
+      if (step === 3) {
+        step++;
+        return fauxAssistantMessage(fauxToolCall("read", { path: "after-both-done.txt" }, { id: "r3" }), { stopReason: "toolUse" });
+      }
+      return fauxAssistantMessage("Yielding now.");
+    }
+    return fauxAssistantMessage("Unexpected.");
+  }, { coding: { name: "fixture-subagent-tools", tools: [read, jsonTool] } });
+  const settled = await (await f.submit("Work while two reviewers run.")).wait(f.ctx);
+  assert.equal(await f.answerOf(settled), "Merged after notice.");
+  assert.equal(seen.length, 4);
+  assert.equal(seen[0], "contents of while-both-run.txt", "no notice while both workers run");
+  assert.equal(seen[1], "contents of while-one-runs.txt", "no notice while one worker still runs");
+  assert.equal(seen[2], '{"ok":true}', "JSON/control tool output stays unmodified");
+  assert.match(seen[3], /^contents of after-both-done\.txt\n\[Hush: all 2 subagents have finished and are waiting to merge\. End your turn without tool calls to receive their results\.\]$/);
+  assert.equal((await f.entries()).filter(e => e.kind === subagentResultsKind).length, 1, "still merges once on yield");
+});

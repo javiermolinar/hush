@@ -32,7 +32,7 @@ import { Scheduling } from "./scheduling.js";
 import { CheckpointService } from "./checkpoints.js";
 import { GitDiffService } from "./git-diff.js";
 import { WorkspaceFiles, workspaceFileHelper } from "./workspace-files.js";
-import { checkPlanContinue, Plans } from "./plan.js";
+import { checkPlanContinue, planRunGuard, Plans } from "./plan.js";
 import { retiredTasks } from "./retired-tasks.js";
 import { planAuthor } from "./plan-author.js";
 import { modelSearchName } from "./model-search.js";
@@ -290,6 +290,9 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
         () => runtime, (model, level) => validateSelection(model, level)) : undefined;
     // The tool calls ToolPolicy directly so it can carry the authorized pin.
     if (subagents) base.push(subagents.extension);
+    // Registered after subagents so pending workers merge before unreported
+    // plan steps are checked on yield.
+    if (policy) base.push(planRunGuard(() => h!));
     if (subagentGit) registry.install(subagentGit);
     const planAdmission = modernStore ? checkPlanContinue : undefined;
     const schedules = config.dataDir ? new Scheduling(() => h!, config.scheduleLateMs, authorizeWork) : undefined;

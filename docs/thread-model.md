@@ -113,13 +113,18 @@ parent keeps working. Ending the turn is the join:
 
 The submission settles with the final answer, so headless output, plan run
 records and schedule reports get the merged result. A merge round belongs to
-the same plan run and can call `plan_report`. The mechanism is Durable's task
+the same plan run and can call `plan_report`. While all unmerged workers of a
+turn have already finished and the parent keeps calling tools, Hush appends a
+one-line merge notice to those tool results so the parent yields rather than
+looping. The mechanism is Durable's task
 ownership and `onYield` continuation; Hush keeps one ledger per turn with its
 workers and how many it has merged.
 
 - **Input during the wait.** The thread is busy until the merge, so a new
   message queues. When the workers end, the results entry is placed first and
-  the message starts the next run; Durable drops the merge input.
+  the message starts the next run; Durable drops the merge input. In a plan
+  run, `plan_report` remains offered on that follow-up turn for any selected
+  steps still unreported.
 - **Stop.** Stop aborts the run, its workers and the merge. The answer before
   the merge stands and nothing is merged.
 - **Restart.** Workers are aborted on restart and never replayed. The merge

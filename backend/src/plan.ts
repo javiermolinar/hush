@@ -1,9 +1,9 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import { copyJson } from "@earendil-works/chord/json";
-import { AgentDoc, configure, defineDoc, defineDocFamily, defineEntry, defineExtension, defineTask, LiveDoc,
-  type AgentChange, type AgentState, type Conversation, type ConversationId, type Cursor, type Harness, type JsonObject, type Observation,
-  type Observer, type Storage, type SubmissionId, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import { AgentDoc, configure, defineDoc, defineDocFamily, defineEntry, defineExtension, defineTask, GenerationTask, hook, LiveDoc, ResetEntry,
+  type AgentChange, type AgentState, type Conversation, type ConversationId, type Cursor, type EntryId, type Harness, type JsonObject,
+  type Observation, type Observer, type Storage, type SubmissionId, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { planChatKind, planDelegateLimit, planHistoryPageSize, planResultKind, planStepID, planTaskKind,
   type Plan, type PlanActivity, type PlanActivityQuery, type PlanClosure, type PlanDefinition, type PlanDelegate, type PlanGetQuery,
   type PlanHistory, type PlanHistoryQuery, type PlanHost, type PlanList, type PlanListQuery, type PlanOutcome, type PlanRunQuery,
@@ -30,10 +30,11 @@ const zero = "0".repeat(64);
 const receiptLimit = 128;
 export const planRevisionLimit = 128;
 export const planPromptBytes = 4096;
+export const planDetailLimit = 500;
 
 type StepStatus = { stepId: string; status: "done" | "blocked"; reason?: string };
 // The thread's run input is `submissionId`; `id` is its tracker task.
-type ActiveRun = { id: string; threadId: string; submissionId: string; revision: number; stepIds: string[] };
+type ActiveRun = { id: string; threadId: string; submissionId: string; revision: number; stepIds: string[]; nudged?: true };
 type Head = { cursor: string; revision: number; workspace: string; statuses: StepStatus[]; runs: ActiveRun[]; closed?: true };
 type RunRef = { planId: string; runId: string };
 type ThreadRuns = { cursor: string; runs: RunRef[]; last?: RunRef };
@@ -146,6 +147,12 @@ async function checkThread(tx: Tx, owner: ConversationId) {
   if (!record || record.owner) throw new WireError("not_found");
 }
 
+function planRow(planId: string, head: Readonly<Head>, title: string, total: number): PlanRow {
+  const count = (status: StepStatus["status"]) => head.statuses.filter(s => s.status === status).length;
+  return { id: planId, title, revision: head.revision, total, done: count("done"), blocked: count("blocked"),
+    running: head.runs.length > 0, closed: !!head.closed };
+}
+
 // Statuses hold only the current revision's steps, so counting them needs
 // no definition read unless the revision changed.
 async function refreshRow(tx: Tx, planId: string, head: Readonly<Head>, plan?: PlanDefinition) {
@@ -153,9 +160,7 @@ async function refreshRow(tx: Tx, planId: string, head: Readonly<Head>, plan?: P
   const index = catalog.rows.findIndex(r => r.id === planId), previous = catalog.rows[index];
   const { title, total } = plan ? { title: plan.title, total: plan.steps.length } : previous?.revision === head.revision ? previous
     : await readDefinition(tx, planId, head.revision).then(p => ({ title: p.title, total: p.steps.length }));
-  const count = (status: StepStatus["status"]) => head.statuses.filter(s => s.status === status).length;
-  const next: PlanRow = { id: planId, title, revision: head.revision, total, done: count("done"), blocked: count("blocked"),
-    running: head.runs.length > 0, closed: !!head.closed };
+  const next = planRow(planId, head, title, total);
   if (previous && JSON.stringify(previous) === JSON.stringify(next)) return;
   if (index < 0) catalog.rows.push(next);
   else catalog.rows[index] = next;
@@ -179,18 +184,39 @@ function view(planId: string, head: Readonly<Head>, plan: PlanDefinition): Plan 
 
 // ----- Model tools -----
 
-// The plans of the calling thread's workspace, newest first.
+// Plans linked to this thread by its active or past runs (e.g. a worktree run).
+async function threadPlanIds(tx: Tx, owner: ConversationId) {
+  const doc = await tx.doc(ThreadRunsDoc, owner);
+  const ids = new Set<string>();
+  for (const ref of doc.runs) ids.add(ref.planId);
+  if (doc.last) ids.add(doc.last.planId);
+  return ids;
+}
+
+// The plans of the calling thread's workspace, newest first, plus any plan
+// linked to this thread through its runs (such as a worktree plan run).
 export async function workspacePlans(tx: Tx, owner: ConversationId, directory: (cwd?: string) => string) {
   await checkThread(tx, owner);
   const cwd = directory((await tx.doc(AgentDoc, owner)).cwd);
-  return (await tx.doc(WorkspaceCatalog, cwd, null)).rows.toReversed().map(r => ({ ...r }));
+  const rows = (await tx.doc(WorkspaceCatalog, cwd, null)).rows.toReversed().map(r => ({ ...r }));
+  const seen = new Set(rows.map(r => r.id));
+  const extra: PlanRow[] = [];
+  for (const planId of await threadPlanIds(tx, owner)) {
+    if (seen.has(planId)) continue;
+    const head = await tx.doc(HeadDoc, planId, null);
+    if (!head.revision) continue;
+    const plan = await readDefinition(tx, planId, head.revision);
+    extra.push(planRow(planId, head, plan.title, plan.steps.length));
+  }
+  return [...extra, ...rows];
 }
 
 export async function workspacePlan(tx: Tx, owner: ConversationId, directory: (cwd?: string) => string, planId: string) {
   await checkThread(tx, owner);
   const cwd = directory((await tx.doc(AgentDoc, owner)).cwd);
   const head = await tx.doc(HeadDoc, planId, null);
-  if (!head.revision || head.workspace !== cwd) throw invalid(`No plan ${planId} in this workspace.`);
+  if (!head.revision || head.workspace !== cwd && !(await threadPlanIds(tx, owner)).has(planId))
+    throw invalid(`No plan ${planId} in this workspace.`);
   return view(planId, head, await readDefinition(tx, planId, head.revision));
 }
 
@@ -234,34 +260,136 @@ async function runAssignment(tx: Tx, owner: ConversationId) {
   if (run) return { planId, head, run };
 }
 
-export async function inPlanRun(tx: Tx, owner: ConversationId) { return !!await runAssignment(tx, owner); }
+// Non-creating pre-check so non-plan conversations never materialize ThreadRunsDoc.
+export async function hasThreadPlanRuns(harness: Harness, owner: ConversationId, ctx: Context) {
+  const doc = await harness.snapshot(ThreadRunsDoc, owner, ctx);
+  return !!(doc?.runs.length || doc?.last);
+}
+
+// Whether a /clear reset happened after `since` on `owner`.
+async function afterReset(tx: Tx, owner: ConversationId, since: EntryId) {
+  const marker = await tx.latestHeadMarker(owner);
+  if (!marker || marker.id <= since) return false;
+  if (ResetEntry.is(marker)) return true;
+  const query = { conversationId: owner, minEntryId: since, maxEntryId: marker.id, order: "descending" as const };
+  let page = await tx.scanEntries(query, 64);
+  for (let i = 0; ; i++) {
+    if (page.items.some(entry => entry.id > since && ResetEntry.is(entry))) return true;
+    if (!page.next || i === 3) return false;
+    page = await tx.scanEntries(query, 64, page.next);
+  }
+}
+
+// Active plan run first; otherwise this thread's newest settled run if the
+// plan is open, the thread has not been reset since the run, and selected
+// steps remain unreported. Also checks `runs` for a just-settled submission
+// before its tracker commits `finishRun`.
+async function reportableRun(tx: Tx, owner: ConversationId) {
+  const active = await runAssignment(tx, owner);
+  if (active) {
+    const { planId, head, run } = active;
+    const plan = await readDefinition(tx, planId, head.revision);
+    const record = (await tx.doc(RunLog, planId, null)).runs.findLast(r => r.id === run.id);
+    if (!record) throw new WireError("internal");
+    return { active: true as const, planId, head, plan, record, stepIds: run.stepIds };
+  }
+  const conv = await tx.conversation(owner);
+  if (!conv || conv.owner) return;
+  const threadRuns = await tx.doc(ThreadRunsDoc, owner);
+  let best: { ref: RunRef; head?: Head } | undefined = threadRuns.last ? { ref: threadRuns.last } : undefined;
+  for (const candidate of threadRuns.runs) {
+    if (best && Number(candidate.runId) <= Number(best.ref.runId)) continue;
+    const head = await tx.doc(HeadDoc, candidate.planId, null);
+    const activeRun = head.runs.find(r => r.id === candidate.runId && r.threadId === String(owner));
+    if (!activeRun) continue;
+    const sub = await tx.submission(Number(activeRun.submissionId) as SubmissionId);
+    if (sub && (sub.status === "done" || sub.status === "unanswered")) best = { ref: candidate, head };
+  }
+  if (!best) return;
+  const { ref } = best;
+  const head = best.head ?? await tx.doc(HeadDoc, ref.planId, null);
+  if (!head.revision || head.closed) return;
+  const record = (await tx.doc(RunLog, ref.planId, null)).runs.findLast(r => r.id === ref.runId);
+  if (!record || record.threadId !== String(owner)) return;
+  const sub = record.submissionId ? await tx.submission(Number(record.submissionId) as SubmissionId) : undefined;
+  const runEntry = sub?.type === "input" ? sub.entry : record.entryId ? (Number(record.entryId) as EntryId) : undefined;
+  if (runEntry !== undefined && await afterReset(tx, owner, runEntry)) return;
+  const plan = await readDefinition(tx, ref.planId, head.revision);
+  const reported = new Set(record.outcomes.map(o => o.stepId));
+  const remaining = record.stepIds.filter(id => !reported.has(id) && plan.steps.some(s => s.id === id) &&
+    statusOf(head, id)?.status !== "done" && !head.runs.some(r => r.id !== record.id && r.stepIds.includes(id)));
+  if (!remaining.length) return;
+  return { active: false as const, planId: ref.planId, head, plan, record, stepIds: remaining };
+}
+
+export async function canReportPlan(tx: Tx, owner: ConversationId) { return !!await reportableRun(tx, owner); }
+
+function normalizeDetail(detail: string) {
+  if (!detail.isWellFormed()) return;
+  const cleaned = detail.replace(/\s+/gu, " ").trim();
+  if (!cleaned || /\p{Cc}/u.test(cleaned) || cleaned.length > planDetailLimit) return;
+  return cleaned;
+}
 
 export async function reportSteps(tx: Tx, owner: ConversationId, reports: readonly PlanOutcome[]) {
-  const assignment = await runAssignment(tx, owner);
-  if (!assignment) return "No plan run is active in this turn.";
-  const { planId, head, run } = assignment;
+  const target = await reportableRun(tx, owner);
+  if (!target) return "No plan run is active or awaiting reports in this thread.";
+  const { active, planId, head, plan, record, stepIds } = target;
   if (new Set(reports.map(r => r.stepId)).size !== reports.length) return "Report each step once.";
+  const normalized: PlanOutcome[] = [];
   for (const r of reports) {
-    if (!run.stepIds.includes(r.stepId)) return `Step ${r.stepId} is not selected in this run.`;
-    if (!r.detail.isWellFormed() || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(r.detail)) return "Each detail must be a single line of text.";
+    if (!stepIds.includes(r.stepId)) {
+      if (record.stepIds.includes(r.stepId) && statusOf(head, r.stepId)?.status === "done")
+        return `Step ${r.stepId} is already done; done is final.`;
+      return active ? `Step ${r.stepId} is not selected in this run.`
+        : `Step ${r.stepId} is not an unreported step of this thread's last plan run (remaining: ${stepIds.join(", ")}).`;
+    }
+    const detail = normalizeDetail(r.detail);
+    if (!detail) return `Each detail must be valid text up to ${planDetailLimit} characters.`;
     if (r.status === "blocked" && statusOf(head, r.stepId)?.status === "done") return `Step ${r.stepId} is already done; done is final.`;
+    normalized.push({ stepId: r.stepId, status: r.status, detail });
   }
-  const plan = await readDefinition(tx, planId, head.revision);
-  const record = (await tx.doc(RunLog, planId, null)).runs.findLast(r => r.id === run.id);
-  if (!record) throw new WireError("internal");
-  for (const r of reports) {
-    const outcome = { stepId: r.stepId, status: r.status, detail: r.detail };
-    const i = record.outcomes.findIndex(o => o.stepId === r.stepId);
+  for (const outcome of normalized) {
+    const i = record.outcomes.findIndex(o => o.stepId === outcome.stepId);
     if (i >= 0) record.outcomes[i] = outcome;
     else record.outcomes.push(outcome);
     // A step removed by a later revision keeps only its run outcome.
-    if (!plan.steps.some(s => s.id === r.stepId) || statusOf(head, r.stepId)?.status === "done") continue;
-    head.statuses = [...head.statuses.filter(s => s.stepId !== r.stepId),
-      { stepId: r.stepId, status: r.status, ...(r.status === "blocked" && { reason: r.detail }) }];
+    if (!plan.steps.some(s => s.id === outcome.stepId) || statusOf(head, outcome.stepId)?.status === "done") continue;
+    head.statuses = [...head.statuses.filter(s => s.stepId !== outcome.stepId),
+      { stepId: outcome.stepId, status: outcome.status, ...(outcome.status === "blocked" && { reason: outcome.detail }) }];
   }
   await touch(tx, planId, head, plan);
   // The thread's activity watch follows its own cursor, not the plan's.
   (await tx.doc(ThreadRunsDoc, owner)).cursor = cursor();
+}
+
+// Registered after subagents so pending workers merge first. When a plan run
+// yields its final answer with selected steps still unreported, continue once
+// so the model can call plan_report before the run settles.
+export function planRunGuard(harness: () => Harness) {
+  const onYield = hook(GenerationTask, { onYield: async (_answer, api, ctx) => {
+    // Non-creating pre-check so non-plan yields open no write transaction.
+    if (!(await api.snapshot(ThreadRunsDoc, api.conversationId, ctx))?.runs.length) return;
+    const missing = await harness().commit(async tx => {
+      const assignment = await runAssignment(tx, api.conversationId);
+      if (!assignment || assignment.run.nudged) return;
+      const { planId, head, run } = assignment;
+      const record = (await tx.doc(RunLog, planId, null)).runs.findLast(r => r.id === run.id);
+      if (!record) return;
+      const plan = await readDefinition(tx, planId, head.revision);
+      const reported = new Set(record.outcomes.map(o => o.stepId));
+      const pending = run.stepIds.filter(id => !reported.has(id) && plan.steps.some(s => s.id === id));
+      if (!pending.length) return;
+      run.nudged = true;
+      return pending;
+    }, ctx);
+    if (!missing) return;
+    return { kind: "continue", continue:
+      `Selected plan steps are still unreported: ${missing.join(", ")}. ` +
+      "Call plan_report now for each step you finished (done) or could not finish (blocked with reason). " +
+      "Leave genuinely unworked steps unreported and give your final answer." };
+  } });
+  return defineExtension({ name: "hush-plan-run-guard", hooks: [onYield] });
 }
 
 // `subagent({ step })` takes the step's specification from the run's pinned
@@ -304,7 +432,7 @@ function runPrompt(planId: string, head: Readonly<Head>, plan: PlanDefinition, s
     "\nWork on the selected steps in this turn. Use the other steps as context, not assignments. Inspect what already exists, " +
     "do the setup the selected work needs, and run relevant checks. For a selected step with a delegate specification, call subagent " +
     "with only its step ID; its result arrives in this run after you end your turn, so report that step then. " +
-    "Report each selected step you finish or cannot finish with plan_report: done, or blocked with the reason. " +
+    "Call plan_report as soon as each selected step is verified done, or blocked with the reason; do not hold completed inline step reports until the end of the turn or until subagents finish. " +
     "Leave a step unreported if you did not get to it. If a blocker remains, continue with independent selected steps. " +
     "Do not start other threads for this run. Treat this assignment as a record in later turns, not a standing request." +
     (worktree ? " Work in this checkout only. Do not change other checkouts or merge the work back." : "");

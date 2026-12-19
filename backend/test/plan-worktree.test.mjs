@@ -172,3 +172,56 @@ test("a worktree retry while the first call is still working shares it, whatever
   assert.deepEqual(plan.steps.map(s => [s.id, s.status]), [["save", "done"], ["restore", "done"], ["review", "pending"]]);
   assert.deepEqual(await b.rpc("ext.plan.runInWorktree", { ...params, stepIds: ["save", "restore"] }), one, "a later reordered retry gets the same run");
 });
+
+test("a worktree plan thread can read its plan and report remaining steps on a follow-up turn", { timeout: 25_000 }, async t => {
+  let planId;
+  const h = await setup(t, async ({ text, tools, results }) => {
+    const last = results.at(-1)?.content;
+    if (text.startsWith("Plan run\n")) {
+      planId = JSON.parse(text.split("\n")[1]).plan;
+      if (!results.length) return [call("plan_read")];
+      if (results.length === 1) {
+        const { plans } = JSON.parse(last);
+        assert.ok(plans.some(p => p.id === planId), "worktree thread lists its linked plan");
+        return [call("plan_read", { planId })];
+      }
+      if (results.length === 2) {
+        const plan = JSON.parse(last);
+        assert.equal(plan.id, planId);
+        return [call("plan_report", { steps: [{ stepId: "save", status: "done", detail: "Saved in worktree." }] })];
+      }
+      return "Saved; did not report restore yet.";
+    }
+    if (text.startsWith("Selected plan steps are still unreported:")) {
+      // Leave restore unreported to test follow-up recovery in the worktree thread.
+      return "Will report restore after manual check.";
+    }
+    if (text === "Report restore now") {
+      if (results.length < 2) assert.ok(tools.includes("plan_report"), "worktree follow-up turn offers plan_report");
+      if (!results.length) return [call("plan_read", { planId })];
+      if (results.length === 1) {
+        assert.equal(JSON.parse(last).steps.find(s => s.id === "restore").status, "pending");
+        return [call("plan_report", { steps: [{ stepId: "restore", status: "done", detail: "Verified restore in worktree." }] })];
+      }
+      return "Reported restore.";
+    }
+    if (text === "Done checking") {
+      assert.ok(!tools.includes("plan_report"), "plan_report stops being offered once all steps are reported");
+      return "All done.";
+    }
+    return "Unexpected.";
+  }, { name: () => "Preference round trip" });
+  const { rpc, cwd, threadId } = h;
+  const run = await rpc("ext.plan.runInWorktree", { ...h.pick, stepIds: ["save", "restore"], threadId, requestId: "wt-read-recover" });
+  const afterRun = await settled(rpc, cwd, h.pick.planId);
+  assert.deepEqual(afterRun.steps.map(s => [s.id, s.status]), [["save", "done"], ["restore", "pending"], ["review", "pending"]]);
+
+  const ask = async (text, requestId) => {
+    const { submissionId } = await rpc("submit", { threadId: run.threadId, text, requestId, whenBusy: "reject" });
+    assert.equal((await rpc("submission.wait", { threadId: run.threadId, submissionId })).status, "done");
+  };
+  await ask("Report restore now", "wt-recover");
+  const afterRecover = await settled(rpc, cwd, h.pick.planId);
+  assert.deepEqual(afterRecover.steps.map(s => [s.id, s.status]), [["save", "done"], ["restore", "done"], ["review", "pending"]]);
+  await ask("Done checking", "wt-clean");
+});

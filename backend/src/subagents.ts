@@ -1,10 +1,10 @@
 import { join } from "node:path";
-import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/delta";
 import type { Models } from "@earendil-works/pi-ai";
 import { AgentDoc, AssistantEntry, configure, defineDocFamily, defineExtension, defineTask, defineTool, GenerationTask, hook, hookTask, LiveDoc,
   SubmissionSettled, ToolTask, UsageDoc, UserEntry, type Agent, type ConversationId, type Cursor, type EntryRecord, type Extension, type Harness,
-  type SubmissionId, type TaskId, type TaskRecord, type Tx, type YieldDecision } from "@earendil-works/pi-durable";
+  type SubmissionId, type TaskId, type TaskRecord, type ToolExecutionResult, type Tx, type YieldDecision } from "@earendil-works/pi-durable";
 import { environmentInputKind } from "../../server/src/client-environment.js";
 import { projectUsage, type NativeHost } from "../../server/src/durable.js";
 import { publicCatalogText, type ModelRef } from "../../server/src/model-catalog.js";
@@ -357,16 +357,49 @@ export class Subagents implements SubagentsHost {
     // workers through the conversation, and watchFailures those of a run that
     // fails, so every run ends with none live.
     const merge = this.#merge;
-    const onYield = hook(GenerationTask, { onYield: async (_answer, api, ctx) => {
+    const unmergedWorkers = async (api: { conversationId: ConversationId; snapshot: Harness["snapshot"] }, ctx: Context) => {
       const turn = (await api.snapshot(LiveDoc, api.conversationId, ctx))?.run?.inputs[0];
       if (turn === undefined) return;
       const ledger = await api.snapshot(Turns, api.conversationId, String(turn), ctx);
-      if (!ledger) return;
-      const pending = ledger.workers.slice(ledger.merged ?? 0).filter(row => row.owner !== undefined);
-      if (!pending.length) return;
-      return { kind: "tasks", tasks: [hookTask(merge, { turn, workers: pending.map(row => row.task), upTo: ledger.workers.length })] };
+      const pending = ledger?.workers.slice(ledger.merged ?? 0).filter(row => row.owner !== undefined);
+      if (!pending?.length) return;
+      return { turn, pending, upTo: ledger!.workers.length };
+    };
+    const onYield = hook(GenerationTask, { onYield: async (_answer, api, ctx) => {
+      const state = await unmergedWorkers(api, ctx);
+      if (!state) return;
+      return { kind: "tasks", tasks: [hookTask(merge, { turn: state.turn, workers: state.pending.map(row => row.task), upTo: state.upTo })] };
     } });
-    return defineExtension({ name: "hush-subagents", tools: search ? [tool, search] : [tool], tasks: [this.#worker, this.#merge], hooks: [onYield] });
+    // When all unmerged workers for the turn have already finished while the
+    // parent keeps calling coding tools, append a tail notice to the tool
+    // result so the parent yields instead of looping. Restricted to coding
+    // tools so JSON/control results (model_search, plan_read, etc.) stay intact,
+    // never touches pi.inbox or the system prompt prefix, and never fails a call.
+    const abortCodes = new Set(["aborted", "abandoned", "interrupted"]);
+    const noticeTools = new Set(["read", "bash", "edit", "write", "codemode"]);
+    const afterTool = hook(ToolTask, { afterTool: async (call, result, api, ctx): Promise<ToolExecutionResult | undefined> => {
+      if (call.parent !== undefined || !noticeTools.has(call.name) || ctx.abortSignal?.aborted ||
+          result.diagnostics?.some(d => d.code !== undefined && abortCodes.has(d.code))) return;
+      let pending: Worker[];
+      try {
+        const state = await unmergedWorkers(api, ctx);
+        if (!state) return;
+        const tasks = await Promise.all(state.pending.map(row => service.harness().getTask(row.task, ctx)));
+        if (!tasks.every(t => t?.state.status === "terminal")) return;
+        pending = state.pending;
+      } catch {
+        return;
+      }
+      const n = pending.length;
+      const notice = `[Hush: ${n === 1 ? "your subagent has" : `all ${n} subagents have`} finished and ${n === 1 ? "is" : "are"} waiting to merge. End your turn without tool calls to receive ${n === 1 ? "its result" : "their results"}.]`;
+      const blocks = result.output ?? [];
+      const last = blocks.at(-1);
+      const output = last?.type === "text"
+        ? [...blocks.slice(0, -1), { ...last, text: last.text ? `${last.text}\n${notice}` : notice }]
+        : [...blocks, { type: "text" as const, text: notice }];
+      return { ...result, output };
+    } });
+    return defineExtension({ name: "hush-subagents", tools: search ? [tool, search] : [tool], tasks: [this.#worker, this.#merge], hooks: [onYield, afterTool] });
   }
 
   // A child of the parent's generation while its answer waits. It waits for

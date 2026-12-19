@@ -1,7 +1,7 @@
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { planStepID, planStepLimit, planThinkingLevels, type PlanOutcome, type PlanStepDefinition } from "../../server/src/plan.js";
 import { WireError } from "../../server/src/wire.js";
-import { planPromptBytes, planRevisionLimit, reportSteps, savePlan, workspacePlan, workspacePlans, type PlanDraft } from "./plan.js";
+import { planDetailLimit, planPromptBytes, planRevisionLimit, reportSteps, savePlan, workspacePlan, workspacePlans, type PlanDraft } from "./plan.js";
 
 const result = (text: string) => ({ output: [{ type: "text" as const, text }] });
 const failed = (text: string) => ({ ...result(text), isError: true });
@@ -96,13 +96,13 @@ export function planAuthor(directory: (cwd?: string) => string) {
     },
   });
   const report = defineTool({
-    name: reportPlanTool, description: "In a plan run, record selected steps as done, or blocked with the reason. " +
+    name: reportPlanTool, description: "Record selected steps of this thread's active or unfinished plan run as done, or blocked with the reason. " +
       "Leave a step unreported if you did not get to it. Done is final.",
     callers: ["model"], replay: "safe",
     parameters: { type: "object", required: ["steps"], additionalProperties: false, properties: { steps: {
       type: "array", minItems: 1, maxItems: planStepLimit, items: {
         type: "object", required: ["stepId", "status", "detail"], additionalProperties: false, properties: {
-          stepId: stepID, status: { type: "string", enum: ["done", "blocked"] }, detail: text(180),
+          stepId: stepID, status: { type: "string", enum: ["done", "blocked"] }, detail: text(planDetailLimit),
         },
       },
     } } } as const,

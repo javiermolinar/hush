@@ -9,7 +9,7 @@ import { isMcpTool, mcpFingerprint, mcpOfferMemo, mcpSelection, searchName } fro
 import { modelSearchName } from "./model-search.js";
 import type { PaneRouting } from "./pane-routing.js";
 import { planAuthorHint, readPlanTool, reportPlanTool, savePlanTool } from "./plan-author.js";
-import { inPlanRun } from "./plan.js";
+import { canReportPlan, hasThreadPlanRuns } from "./plan.js";
 import { canOfferSubagent, subagentHint } from "./subagents.js";
 import { canOfferThreadStart, threadMoveHint, threadStartName } from "./thread-start.js";
 import { canOfferThreadRead, threadReadName } from "./thread-read.js";
@@ -33,6 +33,7 @@ export function modelToolOffer(harness: () => Harness, policy: Pick<ToolPolicy, 
     const offered = new Set(tools.filter(t => allowsTool(profile, t.name, false)).map(t => t.name));
     const mcp = tools.filter(t => isMcpTool(t.name) && offered.has(t.name));
     const hasPanes = tools.some(t => isPaneTool(t.name));
+    const hasPlanRuns = profile.kind === "default" && offered.has(reportPlanTool) && await hasThreadPlanRuns(harness(), owner, ctx);
     const turn = profile.kind === "default" ? await harness().commit(async tx => {
       // A pane-only input (including an inputless Continue) denies backend
       // tools even when there are no pane declarations or no live route.
@@ -41,7 +42,7 @@ export function modelToolOffer(harness: () => Harness, policy: Pick<ToolPolicy, 
       return {
         paneOnly,
         model: model && { ...model },
-        planReport: !paneOnly && offered.has(reportPlanTool) && await inPlanRun(tx, owner),
+        planReport: !paneOnly && hasPlanRuns && await canReportPlan(tx, owner),
         threadStart: !paneOnly && offered.has(threadStartName) && await canOfferThreadStart(tx, owner, generation),
         threadRead: !paneOnly && offered.has(threadReadName) && await canOfferThreadRead(tx, owner, generation),
         subagent: !paneOnly && offered.has(subagentToolName) && await canOfferSubagent(tx, owner, generation),
