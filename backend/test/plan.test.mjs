@@ -84,7 +84,7 @@ test("ordinary turns save, list and revise plans by ID, revision-checked", { tim
     assert.match(descriptions.plan_save, /don't ask for special wording, and never write a Markdown plan file instead/);
     assert.match(prompt, /Saving a plan does not authorize implementation/);
     assert.doesNotMatch(prompt, /plan_save|special wording/, "tool choice belongs in the declaration, not the plan section");
-    assert.deepEqual(tools.toSorted(), ["bash", "edit", "plan_read", "plan_save", "read", "subagent", "thread_read", "thread_start", "write"],
+    assert.deepEqual(tools.toSorted(), ["bash", "edit", "model_search", "plan_read", "plan_save", "read", "subagent", "thread_read", "thread_start", "write"],
       "plan_report is offered only in a plan run");
     const last = results.at(-1)?.content;
     if (text === createRequest) {

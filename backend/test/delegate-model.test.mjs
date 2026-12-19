@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
+import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
 import { AgentDoc, createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { delegateModels } from "../../dist/backend/src/delegate-model.js";
 import { modelToolOffer } from "../../dist/backend/src/model-tools.js";
@@ -12,6 +13,8 @@ import { LocalEnvironment } from "../../dist/backend/src/resources.js";
 import { Subagents } from "../../dist/backend/src/subagents.js";
 import { ToolPolicy } from "../../dist/backend/src/tool-policy.js";
 import { WorkspaceTrust } from "../../dist/backend/src/workspace-trust.js";
+import { environmentEntry } from "../../dist/server/src/client-environment.js";
+import { subagentMergeInput } from "../../dist/server/src/subagents.js";
 
 const textOf = value => {
   const content = typeof value === "string" ? value : value?.content;
@@ -76,9 +79,9 @@ test("ambiguous names and unsupported thinking fail with the options", { timeout
     assert.match(inherited.error, /Thinking level "max" is not supported by Fixture Chat \(faux\/faux-1\)/);
     assert.ok(inherited.error.includes(supported));
   }
-  const explicit = await delegateModels(() => plain, async (ref, level) => { assert.deepEqual([ref, level], [first, "max"]); })
-    .choose(undefined, base, "max", ctx.abortSignal);
-  assert.deepEqual(explicit, { model: first, thinking: "max" }, "explicit thinking without a model override is validated");
+  const explicit = await delegateModels(() => plain, async (ref, level) => { assert.deepEqual([ref, level], [first, "off"]); })
+    .choose(undefined, base, "off", ctx.abortSignal);
+  assert.deepEqual(explicit, { model: first, thinking: "off" }, "a supported explicit level overrides the inherited level");
 });
 
 test("missing credentials fail before the worker starts", { timeout: 10_000 }, async t => {
@@ -89,21 +92,20 @@ test("missing credentials fail before the worker starts", { timeout: 10_000 }, a
   assert.match(result.error, /credentials for Kimi 3\.1 \(faux\/faux-2\) are unavailable/);
 });
 
-// A real subagent tool over a two-model fixture: the resolved pair is pinned
-// in the worker intent and the child runs on the selected model.
-async function fixture(t, answer, validate) {
+// Real tool dispatch, workspace policy and worker lifecycle over a faux provider.
+async function fixture(t, answer, validate, { extra = [], trusted = true } = {}) {
   const dir = await realpath(await mkdtemp("/tmp/hush-delegate-model-"));
   const repo = join(dir, "repo"), agentDir = join(dir, ".hush");
   await mkdir(repo, { recursive: true });
   await mkdir(agentDir, { mode: 0o700 });
   const trust = new WorkspaceTrust(agentDir);
-  await trust.change(repo, "grant", t.signal);
+  if (trusted) await trust.change(repo, "grant", t.signal);
   const ctx = withAbortSignal(t.signal, BACKGROUND_CONTEXT);
   let h;
   const policy = new ToolPolicy(() => h, trust, value => value ?? repo, [agentDir]);
   const promptExtension = { name: "fixture-subagent-prompt", hooks: [modelToolOffer(() => h, policy)] };
   const coding = { name: "fixture-subagent-tools" };
-  const { faux, models } = runtime(t);
+  const { faux, models } = runtime(t, extra);
   faux.setResponses(Array(16).fill(answer));
   const service = new Subagents(() => h, trust, policy, promptExtension, coding, undefined, () => models, validate);
   const registry = createRegistry();
@@ -112,7 +114,7 @@ async function fixture(t, answer, validate) {
     env: () => new LocalEnvironment(repo), settings: { compaction: { enabled: false }, retry: { enabled: false } } }, ctx);
   const parent = await h.root(ctx, { agent: { cwd: repo, model: first, thinkingLevel: "off" } });
   t.after(async () => { await h.close(ctx); await rm(dir, { recursive: true, force: true }); });
-  return { h, ctx, parent, service, models };
+  return { h, ctx, parent, models, repo, trust };
 }
 
 test("a subagent pins the selected model, and keeps the parent's otherwise", { timeout: 15_000 }, async t => {
@@ -146,6 +148,160 @@ test("a subagent pins the selected model, and keeps the parent's otherwise", { t
   assert.equal(selected, "faux-2", "the selected model served the worker's request");
   const child = await f.h.commit(async tx => (await tx.scanConversations({ ownerTaskId: pinned.id }, 1)).items[0], f.ctx);
   assert.deepEqual((await f.h.snapshot(AgentDoc, child.id, f.ctx)).model, second);
+});
+
+test("the parent discovers a model by shorthand and starts a fresh worker at the requested thinking level", { timeout: 15_000 }, async t => {
+  const request = "Use Opus 5.5 to do a fresh review with high thinking.", brief = "Review the changes independently.";
+  const modelId = "claude-opus-5-5", selected = { provider: "faux", modelId }, childLookup = "child-lookup";
+  const f = await fixture(t, ({ messages }, _options, _state, model) => {
+    const last = messages.findLast(m => m.role !== "system"), text = textOf(last);
+    if (text === request) {
+      assert.ok(getCurrentTools(messages).some(tool => tool.name === "model_search"));
+      return fauxAssistantMessage(fauxToolCall("model_search", { query: "Opus 5.5" }), { stopReason: "toolUse" });
+    }
+    if (last.toolCallId === childLookup) {
+      assert.equal(last.isError, true);
+      return fauxAssistantMessage("Fresh review finished.");
+    }
+    if (last.toolName === "model_search") {
+      assert.equal(last.isError, false);
+      const { models } = JSON.parse(text);
+      assert.equal(models.length, 1);
+      const [match] = models;
+      assert.equal(match.available, true);
+      assert.ok(match.thinkingLevels.includes("high"));
+      const model_ref = { provider: match.provider, modelId: match.modelId };
+      return fauxAssistantMessage(fauxToolCall("subagent", { prompt: brief, model_ref, thinking: "high" }), { stopReason: "toolUse" });
+    }
+    if (text === brief) {
+      assert.equal(model.id, modelId);
+      assert.ok(!getCurrentTools(messages).some(tool => tool.name === "model_search" || tool.name === "subagent"));
+      return fauxAssistantMessage(fauxToolCall("model_search", { query: "Opus 5.5" }, { id: childLookup }), { stopReason: "toolUse" });
+    }
+    if (text === subagentMergeInput) {
+      const results = messages.filter(message => message.role === "user").at(-2);
+      assert.match(textOf(results), /Fresh review finished/);
+      return fauxAssistantMessage("Merged the fresh review.");
+    }
+    return fauxAssistantMessage("Waiting for the reviewer.");
+  }, undefined, { extra: [{ id: modelId, reasoning: true }] });
+  const auth = t.mock.method(f.models, "checkAuth");
+  const input = await f.parent.submit({ type: "input", content: request }, f.ctx);
+  const settled = await input.wait(f.ctx);
+  assert.equal(settled.status, "done");
+  assert.equal(auth.mock.callCount(), 1, "the worker's denied lookup never probes credentials");
+  assert.equal(textOf((await f.h.commit(tx => tx.entry(settled.answer), f.ctx))?.model?.[0]), "Merged the fresh review.");
+  const { items: workers } = await f.h.commit(tx => tx.scanTasks({ conversationId: f.parent.id, kind: "hush.subagent" }, 4), f.ctx);
+  assert.equal(workers.length, 1);
+  assert.equal(workers[0].input.read_only, true);
+  assert.deepEqual(workers[0].input.model, selected);
+  assert.equal(workers[0].input.thinking, "high");
+  const child = await f.h.commit(async tx => (await tx.scanConversations({ ownerTaskId: workers[0].id }, 1)).items[0], f.ctx);
+  const childAgent = await f.h.snapshot(AgentDoc, child.id, f.ctx);
+  assert.deepEqual(childAgent.model, selected);
+  assert.equal(childAgent.thinkingLevel, "high");
+  const parentAgent = await f.h.snapshot(AgentDoc, f.parent.id, f.ctx);
+  assert.deepEqual(parentAgent.model, first);
+  assert.equal(parentAgent.thinkingLevel, "off");
+});
+
+test("model search is not offered in an untrusted workspace", { timeout: 10_000 }, async t => {
+  const f = await fixture(t, ({ messages }) => {
+    const last = messages.findLast(m => m.role !== "system");
+    if (last.role === "toolResult") return fauxAssistantMessage("Parent done.");
+    assert.ok(!getCurrentTools(messages).some(tool => tool.name === "model_search"));
+    return fauxAssistantMessage(fauxToolCall("model_search", { query: "Kimi 3.1" }), { stopReason: "toolUse" });
+  }, undefined, { trusted: false });
+  const auth = t.mock.method(f.models, "checkAuth");
+  const input = await f.parent.submit({ type: "input", content: "Go." }, f.ctx);
+  assert.equal((await input.wait(f.ctx)).status, "done");
+  assert.equal(auth.mock.callCount(), 0);
+  const { items } = await f.parent.entries({}, 8, undefined, f.ctx);
+  const result = items.find(e => e.model?.[0]?.toolName === "model_search")?.model[0];
+  assert.equal(result?.isError, true);
+});
+
+test("an exact model reference that disappears after lookup does not switch providers", { timeout: 10_000 }, async t => {
+  const validate = t.mock.fn();
+  const f = await fixture(t, ({ messages }) => {
+    const last = messages.findLast(m => m.role !== "system");
+    if (last.toolName === "model_search") {
+      const { models } = JSON.parse(textOf(last));
+      assert.equal(models.length, 1);
+      const { provider, modelId } = models[0];
+      assert.deepEqual({ provider, modelId }, { provider: "direct", modelId: "review" });
+      f.models.deleteProvider(provider);
+      const model_ref = { provider, modelId };
+      return fauxAssistantMessage([
+        fauxToolCall("subagent", { prompt: "Check the changes.", model_ref, thinking: "off" }, { id: "stale" }),
+        fauxToolCall("subagent", { prompt: "Check the changes.", model_ref, model: "Kimi 3.1" }, { id: "both" }),
+      ], { stopReason: "toolUse" });
+    }
+    if (last.role === "toolResult") return fauxAssistantMessage("No worker started.");
+    return fauxAssistantMessage(fauxToolCall("model_search", { query: "direct/review" }), { stopReason: "toolUse" });
+  }, validate);
+  f.models.setProvider(fauxProvider({ provider: "direct", models: [{ id: "review" }] }).provider);
+  f.models.setProvider(fauxProvider({ provider: "relay", models: [{ id: "direct/review" }] }).provider);
+  const input = await f.parent.submit({ type: "input", content: "Review via direct." }, f.ctx);
+  assert.equal((await input.wait(f.ctx)).status, "done");
+  const { items } = await f.parent.entries({}, 16, undefined, f.ctx);
+  const results = items.flatMap(e => e.model ?? []).filter(message => message.toolName === "subagent");
+  assert.deepEqual(results.map(r => [r.toolCallId, r.isError]).sort(), [["both", true], ["stale", true]]);
+  assert.match(textOf(results.find(r => r.toolCallId === "stale")), /Model direct\/review is not installed/);
+  assert.match(textOf(results.find(r => r.toolCallId === "both")), /Pass either model or model_ref/);
+  assert.equal(validate.mock.callCount(), 0);
+  assert.deepEqual((await f.h.commit(tx => tx.scanTasks({ conversationId: f.parent.id, kind: "hush.subagent" }, 4), f.ctx)).items, []);
+});
+
+test("an earlier search declaration is hidden on pane-only input and inputless Continue", { timeout: 10_000 }, async t => {
+  let phase = "ordinary";
+  const hasSearch = messages => messages.some(m => m.role === "system" && m.toolsAdded?.some(tool => tool.name === "model_search"));
+  const f = await fixture(t, ({ messages }) => {
+    const last = messages.findLast(m => m.role !== "system");
+    if (phase === "ordinary") {
+      assert.ok(hasSearch(messages));
+      return fauxAssistantMessage("", { stopReason: "error", errorMessage: "Fixture failure" });
+    }
+    assert.ok(!hasSearch(messages), `no positional declaration on ${phase}`);
+    if (last.role === "toolResult" && last.toolCallId === phase) {
+      assert.equal(last.isError, true);
+      return fauxAssistantMessage("Search denied.");
+    }
+    return fauxAssistantMessage(fauxToolCall("model_search", { query: "Kimi 3.1" }, { id: phase }), { stopReason: "toolUse" });
+  });
+  const auth = t.mock.method(f.models, "checkAuth");
+  const ordinary = await f.parent.submit({ type: "input", content: "Ordinary input." }, f.ctx);
+  assert.equal((await ordinary.wait(f.ctx)).status, "unanswered");
+  assert.ok(hasSearch((await f.parent.entries({}, 16, undefined, f.ctx)).items.flatMap(e => e.model ?? [])), "stored history has the earlier offer");
+  phase = "continue";
+  assert.equal((await (await f.parent.submit({ type: "continue" }, f.ctx)).wait(f.ctx)).status, "done");
+  phase = "pane";
+  const entry = environmentEntry(undefined, { key: "fixture", until: Date.now() + 10_000, launch: true });
+  const pane = await f.parent.submit({ type: "input", content: "/pane open a pane", entry }, f.ctx);
+  assert.equal((await pane.wait(f.ctx)).status, "done");
+  assert.equal(auth.mock.callCount(), 0);
+});
+
+test("revoking a workspace after the offer blocks model search and subagent credential checks", { timeout: 10_000 }, async t => {
+  const validate = t.mock.fn();
+  const f = await fixture(t, async ({ messages }) => {
+    const last = messages.findLast(m => m.role !== "system");
+    if (last.role === "toolResult") return fauxAssistantMessage("No access.");
+    assert.ok(getCurrentTools(messages).some(tool => tool.name === "model_search"));
+    await f.trust.change(f.repo, "revoke", t.signal);
+    return fauxAssistantMessage([
+      fauxToolCall("model_search", { query: "Kimi 3.1" }),
+      fauxToolCall("subagent", { prompt: "Review the changes.", model_ref: second }),
+    ], { stopReason: "toolUse" });
+  }, validate);
+  const auth = t.mock.method(f.models, "checkAuth");
+  const input = await f.parent.submit({ type: "input", content: "Review the changes using Kimi 3.1." }, f.ctx);
+  assert.equal((await input.wait(f.ctx)).status, "done");
+  const { items } = await f.parent.entries({}, 16, undefined, f.ctx);
+  const results = items.flatMap(e => e.model ?? []).filter(m => m.role === "toolResult");
+  assert.deepEqual(results.map(r => [r.toolName, r.isError]).sort(), [["model_search", true], ["subagent", true]]);
+  assert.equal(auth.mock.callCount(), 0);
+  assert.equal(validate.mock.callCount(), 0);
 });
 
 test("a subagent start with unavailable credentials fails clearly", { timeout: 10_000 }, async t => {

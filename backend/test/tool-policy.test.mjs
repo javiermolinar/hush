@@ -53,11 +53,13 @@ test("tool execution intersects the stored profile with direct and nested calls 
       const direct = await run("inspect_file", path, "read");
       const denied = await run("bash", path, "forbidden");
       const thread = await run("thread_read", path, "thread-read");
+      const search = await run("model_search", path, "model-search");
       return output(JSON.stringify({ value: direct.structuredOutput, error: !!direct.isError, denied: !!denied.isError,
-        thread: !!thread.isError }));
+        thread: !!thread.isError, search: !!search.isError }));
     },
   });
-  const ext = defineExtension({ name: "fixture-policy-tools", tools: [driver, ...["read", "inspect_file", "bash", "write", "external", "plan_save", "thread_read"].map(sentinel)] });
+  const ext = defineExtension({ name: "fixture-policy-tools", tools: [driver,
+    ...["read", "inspect_file", "bash", "write", "external", "plan_save", "thread_read", "model_search"].map(sentinel)] });
   const refFor = name => fauxToolCall(name, { path: name === "codemode" ? "allowed.txt" : "other.txt" }, { id: name });
   const route = ({ messages }) => {
     const last = messages.findLast(m => m.role !== "system");
@@ -94,8 +96,9 @@ test("tool execution intersects the stored profile with direct and nested calls 
     const results = new Map((await history(actor)).map(r => [r.toolCallId, r]));
     assert.equal(!!results.get("read").isError, outsideClaim);
     for (const name of ["link", "bash", "write", "external", "plan_save"]) assert.equal(results.get(name).isError, true, name);
-    assert.deepEqual(JSON.parse(results.get("codemode").content[0].text), { value: "allowed fixture text\n", error: false, denied: true, thread: true },
-      "thread_read is unavailable to a nested call");
+    assert.deepEqual(JSON.parse(results.get("codemode").content[0].text),
+      { value: "allowed fixture text\n", error: false, denied: true, thread: true, search: true },
+      "thread_read and model_search are unavailable to a nested call");
   }
   assert.deepEqual(bad, []);
   const asleep = Promise.withResolvers();

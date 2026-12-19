@@ -16,6 +16,7 @@ import { StartedThread, threadStartName, threadStartRequest } from "./thread-sta
 import { threadReadName } from "./thread-read.js";
 import { isParentWriter, liveWriter, writerBusy } from "./subagent-writers.js";
 import { isMcpTool, matchesMcpOffer } from "./mcp-tools.js";
+import { modelSearchName } from "./model-search.js";
 import { loadSkillName } from "./workspace-skills.js";
 import type { WorkspaceTrust } from "./workspace-trust.js";
 
@@ -73,16 +74,15 @@ function pinned({ mode, workspace }: TurnPin): Profile {
 }
 
 export function allowsTool(profile: Profile, name: string, nested: boolean) {
-  if (isPaneTool(name) || isMcpTool(name) || name === threadStartName || name === threadReadName || name === loadSkillName)
-    return profile.kind === "default" && !nested && profile.workspace !== null;
+  if (isPaneTool(name) || isMcpTool(name) || name === threadStartName || name === threadReadName || name === loadSkillName ||
+      name === subagentToolName || name === modelSearchName) return profile.kind === "default" && !nested && profile.workspace !== null;
   switch (profile.kind) {
     case "disabled": return false;
     case "worker": // Read-only tools, with an additional per-path grant.
     case "read-only": return nested ? name === "inspect_file" : name === "read" || name === "codemode" ||
       profile.kind === "read-only" && name === delegateGitName;
     case "subagent-write": return !nested && ["read", "bash", "edit", "write"].includes(name);
-    case "default": return name !== delegateGitName && (!isPlanTool(name) || !nested) &&
-      (name !== subagentToolName || !nested && profile.workspace !== null);
+    case "default": return name !== delegateGitName && (!isPlanTool(name) || !nested);
     default: return false;
   }
 }
@@ -286,10 +286,10 @@ export class ToolPolicy {
     catch { ctx.abortSignal?.throwIfAborted(); }
   }
 
-  // Subagents consume the actual authorized binding, not a new grant for
-  // whatever directory happens to occupy the cwd when the tool runs.
-  async subagentWorkspace(api: ToolExecutionApi, ctx: Context) {
-    const decision = await this.#authorize(subagentToolName, api, ctx);
+  // Model search and subagent launch consume the actual authorized binding,
+  // not a new grant for whatever directory occupies the cwd at execution.
+  async subagentWorkspace(api: ToolExecutionApi, ctx: Context, name: typeof subagentToolName | typeof modelSearchName = subagentToolName) {
+    const decision = await this.#authorize(name, api, ctx);
     return decision.profile?.kind === "default" ? decision.profile.workspace : undefined;
   }
 

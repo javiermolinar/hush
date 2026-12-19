@@ -35,6 +35,7 @@ import { WorkspaceFiles, workspaceFileHelper } from "./workspace-files.js";
 import { checkPlanContinue, Plans } from "./plan.js";
 import { retiredTasks } from "./retired-tasks.js";
 import { planAuthor } from "./plan-author.js";
+import { modelSearchName } from "./model-search.js";
 import { modelToolOffer } from "./model-tools.js";
 import { readMcpServers } from "./mcp-config.js";
 import { workspaceMcp } from "./mcp.js";
@@ -453,7 +454,7 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
     };
     if (!config.ephemeral) {
       const tools = base.flatMap(ext => ext.tools ?? [])
-        .filter(tool => tool.name !== subagentToolName &&
+        .filter(tool => tool.name !== subagentToolName && tool.name !== modelSearchName &&
           !isPaneTool(tool.name) && tool.name !== threadStartName && !tool.deferred && (tool.callers === undefined || tool.callers.includes("model")));
       intro = new IntroReports(harness, root, resources, runtime, startedAtMs, () => ({ ...defaultModel(), tools }),
         host.prepare!, host.requireModel, host.checkAdmission, host.submitContinue);

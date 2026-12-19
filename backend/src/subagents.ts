@@ -7,11 +7,13 @@ import { AgentDoc, AssistantEntry, configure, defineDocFamily, defineExtension, 
   type SubmissionId, type TaskId, type TaskRecord, type Tx, type YieldDecision } from "@earendil-works/pi-durable";
 import { environmentInputKind } from "../../server/src/client-environment.js";
 import { projectUsage, type NativeHost } from "../../server/src/durable.js";
+import { publicCatalogText, type ModelRef } from "../../server/src/model-catalog.js";
 import { planChatKind, planThinkingLevels, type PlanThinking } from "../../server/src/plan.js";
 import { subagentMergeInput, subagentResultsKind, subagentToolName, type SubagentEvent, type SubagentOverviewQuery, type SubagentQuery, type SubagentRow, type SubagentStatus, type SubagentsHost } from "../../server/src/subagents.js";
 import { WireError } from "../../server/src/wire.js";
 import { delegateGitName } from "./delegate-git.js";
-import { delegateModels } from "./delegate-model.js";
+import { delegateModels, modelArgumentMax } from "./delegate-model.js";
+import { modelSearchName, searchModels } from "./model-search.js";
 import { planStepDelegate } from "./plan.js";
 import { bindExecutionWorkspace, delegateDirectory, requireExecutionWorkspace, requireSubdirectory, sameExecutionWorkspace,
   type ExecutionWorkspace } from "./execution-workspace.js";
@@ -32,7 +34,7 @@ export const subagentHint = "Use subagent without waiting for the user to ask wh
   "Writable subagents in one checkout run one at a time, and your own edit, write and bash there are refused until they finish. " +
   "You can start at most five per user turn; handle quick checks yourself.";
 
-type Input = { prompt: string; read_only?: boolean; worktree?: string; pwd?: string; thinking?: PlanThinking; model?: string };
+type Input = { prompt: string; read_only?: boolean; worktree?: string; pwd?: string; thinking?: PlanThinking; model?: string; model_ref?: ModelRef };
 type Args = Partial<Input> & { step?: string };
 // `pwd` is relative to the workspace's cwd; omitted for the checkout itself.
 type Intent = { prompt: string; read_only: boolean; worktree?: string; pwd?: string; turn: SubmissionId; source: ExecutionWorkspace;
@@ -90,10 +92,11 @@ export async function canOfferSubagent(tx: Tx, owner: ConversationId, generation
   return (await parentTurn(tx, owner, { generation })) !== undefined;
 }
 
-function validInput({ prompt, worktree, pwd, thinking, model }: Input) {
+function validInput({ prompt, worktree, pwd, thinking, model, model_ref }: Input) {
   return !!prompt.trim() && prompt.isWellFormed() && !prompt.includes("\0") && Buffer.byteLength(prompt) <= maxPrompt &&
     (worktree === undefined || worktree.isWellFormed() && Buffer.byteLength(worktree) <= 255 && !/[\s\p{Cc}]/u.test(worktree)) &&
-    (model === undefined || model.trim().length > 0 && model.isWellFormed() && Buffer.byteLength(model) <= 255 && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(model)) &&
+    (model === undefined || model.trim().length > 0 && model.isWellFormed() && Buffer.byteLength(model) <= modelArgumentMax && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(model)) &&
+    (model_ref === undefined || publicCatalogText(model_ref.provider) && publicCatalogText(model_ref.modelId)) &&
     (pwd === undefined || pwd.isWellFormed() && Buffer.byteLength(pwd) <= 1024) &&
     (thinking === undefined || planThinkingLevels.includes(thinking));
 }
@@ -231,19 +234,42 @@ export class Subagents implements SubagentsHost {
   }
 
   #extension() {
-    const service = this;
+    const service = this, models = this.models;
+    const search = models && defineTool({ name: modelSearchName,
+      description: "Find installed models for a subagent by full ID or shorthand (e.g. Opus 5.5). " +
+        "Use provider to restrict to one provider. Returns ranked matches with availability, supported thinking levels, and counts before truncation. " +
+        "Pass the chosen provider and modelId as subagent.model_ref. Does not select a model or start work.",
+      callers: ["model"], replay: "safe", executionMode: "parallel", outputLimits: { maxBytes: 16 * 1024, maxLines: 1 },
+      parameters: { type: "object", properties: { query: { type: "string", minLength: 1, maxLength: modelArgumentMax },
+        provider: { type: "string", minLength: 1, maxLength: modelArgumentMax } }, required: ["query"], additionalProperties: false } as const,
+      async execute({ query, provider }, api, ctx) {
+        if (!publicCatalogText(query) || Buffer.byteLength(query) > modelArgumentMax ||
+            provider !== undefined && (!publicCatalogText(provider) || Buffer.byteLength(provider) > modelArgumentMax))
+          return output("Pass a nonblank model search query and, optionally, a provider ID of at most 255 bytes each.", true);
+        const turn = await api.commit(tx => parentTurn(tx, api.conversationId, { tool: api.taskId }), ctx);
+        const source = turn && await service.policy.subagentWorkspace(api, ctx, modelSearchName);
+        if (!source) return output("Model search requires a placed user or plan input in a trusted workspace.", true);
+        const result = await searchModels(models(), query, provider, ctx.abortSignal ?? new AbortController().signal);
+        if (!await api.commit(tx => service.policy.matchesSubagentWorkspace(tx, api, source), ctx) ||
+            !await service.policy.confirmWorkspace(source, ctx)) return output("The parent turn or workspace changed.", true);
+        return output(JSON.stringify(result));
+      },
+    });
+    const refField = { type: "string", minLength: 1, maxLength: 256 } as const;
     const tool = defineTool({ name: subagentToolName, description: "Start one task in a fresh backend subagent and return its ID at once. " +
       "When you end your turn, Hush waits for your subagents and continues this turn with their public logs. " +
       "For work the user will continue in a separate conversation, use thread_start instead. " +
       "read_only defaults to true: the worker gets file reads and, when the repository root is trusted, read-only Git (status, diff, show, log); " +
       "set read_only: false for edits or shell tools. worktree is the branch of an existing trusted checkout in the same repo; pwd is a directory inside the checkout; " +
-      "thinking overrides this thread's thinking level. model selects another installed model by name or provider/modelId; that provider then receives the worker prompt and all of its tool output, including file, shell and Git content. " +
+      "thinking overrides this thread's thinking level. Use model_ref for an exact {provider, modelId}, or model for a name or provider/modelId string, not both. " +
+      "The selected provider receives the worker prompt and all of its tool output, including file, shell and Git content. " +
       "In a plan run, pass only step to run a selected step's delegate specification.",
       callers: ["model"], replay: "unsafe", executionMode: "parallel", outputLimits: { maxBytes: 2 * 1024, maxLines: 32 },
       parameters: { type: "object", properties: { prompt: { type: "string", minLength: 1, maxLength: maxPrompt },
         read_only: { type: "boolean" }, worktree: { type: "string", minLength: 1, maxLength: 255 },
         pwd: { type: "string", minLength: 1, maxLength: 1024 }, thinking: { type: "string", enum: planThinkingLevels },
-        model: { type: "string", minLength: 1, maxLength: 255 },
+        model: { type: "string", minLength: 1, maxLength: modelArgumentMax },
+        model_ref: { type: "object", properties: { provider: refField, modelId: refField }, required: ["provider", "modelId"], additionalProperties: false },
         step: { type: "string", pattern: "^[A-Za-z0-9_-]+$", maxLength: 64 } },
         additionalProperties: false } as const,
       async execute(given: Args, api, ctx) {
@@ -257,20 +283,23 @@ export class Subagents implements SubagentsHost {
           args = spec;
         } else if (given.prompt === undefined) return output("Pass a prompt, or a step in a plan run.", true);
         else args = { ...given, prompt: given.prompt };
-        if (!validInput(args)) return output("Invalid subagent prompt, worktree branch, pwd or thinking level.", true);
-        const readOnly = args.read_only ?? true;
+        if (args.model !== undefined && args.model_ref !== undefined) return output("Pass either model or model_ref, not both.", true);
+        if (!validInput(args)) return output("Invalid subagent prompt, worktree branch, pwd, model or thinking level.", true);
+        const readOnly = args.read_only ?? true, requestedModel = args.model_ref ?? args.model;
         const first = await api.commit(tx => parentTurn(tx, owner, caller), ctx);
         if (!first) return output("Subagent requires an ordinary placed user turn.", true);
+        const source = await service.policy.subagentWorkspace(api, ctx);
+        if (!source) return output("The parent workspace is not authorized for subagents.", true);
         const agent = await api.agent(ctx);
         if (!agent.model) return output("The parent has no available model selection.", true);
         let selection: { model: NonNullable<typeof agent.model>; thinking: PlanThinking };
         if (service.models) {
           const resolved = await delegateModels(service.models, service.validate)
-            .choose(args.model, { model: agent.model, thinking: agent.thinkingLevel }, args.thinking, ctx.abortSignal ?? new AbortController().signal);
+            .choose(requestedModel, { model: agent.model, thinking: agent.thinkingLevel }, args.thinking, ctx.abortSignal ?? new AbortController().signal);
           if ("error" in resolved) return output(resolved.error, true);
           selection = resolved;
         } else {
-          if (args.model !== undefined) return output("Model selection is not available on this host.", true);
+          if (requestedModel !== undefined) return output("Model selection is not available on this host.", true);
           if (args.thinking !== undefined && args.thinking !== agent.thinkingLevel) {
             try {
               if (!service.validate) throw new Error("unavailable");
@@ -282,8 +311,6 @@ export class Subagents implements SubagentsHost {
           }
           selection = { model: { ...agent.model }, thinking: (args.thinking ?? agent.thinkingLevel ?? "off") as PlanThinking };
         }
-        const source = await service.policy.subagentWorkspace(api, ctx);
-        if (!source) return output("The parent workspace is not authorized for subagents.", true);
         let workspace: ExecutionWorkspace;
         try {
           const cwd = args.worktree ? await existingWorktree(service.trust, source.root, args.worktree, ctx.abortSignal!) : source.cwd;
@@ -339,7 +366,7 @@ export class Subagents implements SubagentsHost {
       if (!pending.length) return;
       return { kind: "tasks", tasks: [hookTask(merge, { turn, workers: pending.map(row => row.task), upTo: ledger.workers.length })] };
     } });
-    return defineExtension({ name: "hush-subagents", tools: [tool], tasks: [this.#worker, this.#merge], hooks: [onYield] });
+    return defineExtension({ name: "hush-subagents", tools: search ? [tool, search] : [tool], tasks: [this.#worker, this.#merge], hooks: [onYield] });
   }
 
   // A child of the parent's generation while its answer waits. It waits for

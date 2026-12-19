@@ -12,8 +12,8 @@ export type ModelBase = { model?: AgentState["model"]; thinking?: AgentState["th
 export type ModelChoice = { model: ModelRef; thinking: PlanThinking };
 export type ModelResult = ModelChoice | { error: string };
 export type ModelResolver = {
-  /** Resolve an optional model argument and thinking level against the installed models. */
-  choose(argument: string | undefined, base: ModelBase, thinking: PlanThinking | undefined, signal: AbortSignal): Promise<ModelResult>;
+  /** A reference selects only that installed model; a string may resolve as an alias. */
+  choose(argument: ModelRef | string | undefined, base: ModelBase, thinking: PlanThinking | undefined, signal: AbortSignal): Promise<ModelResult>;
 };
 
 const refText = (model: ModelRef) => `${model.provider}/${model.modelId}`;
@@ -22,11 +22,15 @@ const named = (model: ModelRef, name: string | undefined) => {
   return display && display !== model.modelId ? `${display} (${refText(model)})` : refText(model);
 };
 const label = (model: ModelRef, models: Models) => named(model, models.getModel(model.provider, model.modelId)?.name);
-const levels = (model: ModelRef, models: Models): readonly PlanThinking[] => {
-  const physical = models.getModel(model.provider, model.modelId);
-  return physical ? (getSupportedThinkingLevels(physical) as readonly PlanThinking[]) : [];
-};
-const levelText = (supported: readonly PlanThinking[]) => supported.join(", ") || "none";
+
+function selectionIssue(runtime: Models, ref: ModelRef, level: PlanThinking) {
+  const model = runtime.getModel(ref.provider, ref.modelId);
+  if (!model) return `Model ${refText(ref)} is not installed on this host.`;
+  const supported = getSupportedThinkingLevels(model);
+  if (!planThinkingLevels.includes(level) || !supported.includes(level)) {
+    return `Thinking level "${level}" is not supported by ${named(ref, model.name)}. Supported levels: ${supported.join(", ") || "none"}.`;
+  }
+}
 
 function distance(a: string, b: string) {
   const row = Array.from({ length: b.length + 1 }, (_, index) => index);
@@ -106,43 +110,32 @@ async function match(text: string, models: Models, signal: AbortSignal): Promise
 // inherit the caller's thinking level only when that model supports it.
 export function delegateModels(models: () => Models, validate?: NativeHost["validateSelection"]): ModelResolver {
   return { async choose(argument, base, thinking, signal) {
+    signal.throwIfAborted();
+    const runtime = models(), level = thinking ?? base.thinking ?? "off";
     let model = base.model;
-    let level = (thinking ?? base.thinking ?? "off") as PlanThinking;
-    if (argument !== undefined) {
+    if (typeof argument === "string") {
       const text = argument.trim();
       if (!text || !text.isWellFormed() || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(text) || Buffer.byteLength(text) > modelArgumentMax) {
         return { error: `The model must name an installed model, or use provider/modelId, in at most ${modelArgumentMax} bytes.` };
       }
-      const runtime = models();
       const found = await match(text, runtime, signal);
       if ("error" in found) return found;
       model = found.model;
-      if (thinking === undefined) {
-        const inherited = (base.thinking ?? "off") as PlanThinking;
-        const supported = levels(model, runtime);
-        if (!supported.includes(inherited)) {
-          return { error: `Thinking level "${inherited}" is not supported by ${label(model, runtime)}. Supported levels: ${levelText(supported)}.` };
-        }
-        level = inherited;
-      }
+    } else if (argument !== undefined) {
+      // Do not feed a reference through the alias resolver. A gateway can
+      // have a model ID equal to another provider's qualified model name.
+      model = { provider: argument.provider, modelId: argument.modelId };
     }
     if (!model) return { error: "The parent has no available model selection." };
-    const runtime = models(), supported = levels(model, runtime);
-    try {
-      if (validate) await validate(model, level);
-      else if (!runtime.getModel(model.provider, model.modelId) || !supported.includes(level)) throw new Error("selection");
-    } catch {
+    const issue = selectionIssue(runtime, model, level);
+    if (issue) return { error: issue };
+    try { await validate?.(model, level); }
+    catch {
       signal.throwIfAborted();
-      if (!runtime.getModel(model.provider, model.modelId)) return { error: `Model ${refText(model)} is not installed on this host.` };
-      if (!supported.includes(level)) {
-        return { error: `Thinking level "${level}" is not supported by ${label(model, runtime)}. Supported levels: ${levelText(supported)}.` };
-      }
-      return { error: `The provider credentials for ${label(model, runtime)} are unavailable on the backend host. ` +
-        "Check credentials there or choose another model." };
+      return { error: selectionIssue(runtime, model, level) ??
+        `The provider credentials for ${label(model, runtime)} are unavailable on the backend host. Check credentials there or choose another model.` };
     }
-    if (!planThinkingLevels.includes(level)) {
-      return { error: `Thinking level "${level}" is not supported by ${label(model, runtime)}. Supported levels: ${levelText(supported)}.` };
-    }
+    signal.throwIfAborted();
     return { model: { provider: model.provider, modelId: model.modelId }, thinking: level };
   } };
 }

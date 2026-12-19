@@ -13,6 +13,7 @@ See [Thread model](thread-model.md) for ownership and [TUI](tui.md) for controls
 | `read`, `bash`, `edit`, `write` | Durable coding tools on the backend host, using the thread's working directory. |
 | `plan_read`, `plan_save`, `plan_report` | Backend plan tools. Only a plan run is offered `plan_report`. |
 | `subagent` | Backend tool that starts a task-owned worker and returns at once. The run merges its public result after the parent answers. |
+| `model_search` | Find installed models and supported thinking levels before starting a subagent. |
 | `thread_start` | Backend tool for a separate ownerless thread. Can admit work without any open view. |
 | `thread_read` | Backend tool that pages another thread's public chat in a workspace this thread's grant covers. |
 | `load_skill` | Reads one skill's instructions by name from the current thread's skill roots. |
@@ -61,14 +62,27 @@ rules that span tools, such as not using `cd` or the backend shell in place of
 
 ### Delegates
 
-- `subagent({prompt, read_only?, worktree?, pwd?, thinking?, model?})` starts a
-  fresh worker in an ordinary placed turn or plan run, not on inputless
+- `model_search({query, provider?})` finds up to five installed models by ID,
+  name or shorthand. It ignores case and common separators without substituting
+  another model version. An explicit `provider` or a known `provider/` prefix
+  restricts the search. Results include `provider`, `modelId`, backend credential
+  status, and supported thinking levels. Counts of available and unchecked
+  matches cover the full search, even if the shortlist is truncated. The search
+  does not start work or change the thread's model.
+  For example, “Use Opus 5.5 for a fresh review with high thinking” looks up
+  `Opus 5.5`, then uses the matching `{provider, modelId}` as `model_ref` and
+  `thinking: "high"` in a read-only `subagent` call if the choice is unambiguous.
+  Ask before substituting another model or thinking level.
+- `subagent({prompt, read_only?, worktree?, pwd?, thinking?, model?, model_ref?})`
+  starts a fresh worker in an ordinary placed turn or plan run, not on inputless
   Continue, and returns its ID at once. When the parent ends its turn, the run
   waits for its workers and continues with their results; see
-  [subagents](thread-model.md#subagents). The worker inherits the parent's model, not its history, unless `model`
-  names another installed model by display name or `provider/modelId`; that
-  provider then receives the worker prompt and all of its tool output,
-  including file, shell and Git content. An explicit model inherits the
+  [subagents](thread-model.md#subagents). The worker inherits the parent's model,
+  not its history, unless given a `model` name or `provider/modelId` string, or
+  an exact `model_ref: {provider, modelId}` from the catalog. Pass only one. If
+  an exact reference is no longer installed, the call fails without using an
+  alternative. The selected provider receives the worker prompt and all of its
+  tool output, including file, shell and Git content. An explicit model inherits the
   parent's thinking level only when it supports it, `thinking` must be
   supported by the effective model, and the resolved pair is pinned when the
   worker starts. Omit `worktree` to keep the parent's exact directory, or

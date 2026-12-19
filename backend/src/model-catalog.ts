@@ -10,6 +10,23 @@ import { WireError } from "../../server/src/wire.js";
 const projectRef = ({ provider, modelId }: ModelRef): ModelRef => ({ provider, modelId });
 const publicRef = (ref: ModelRef) => publicCatalogText(ref.provider) && publicCatalogText(ref.modelId);
 
+// One credential check per matching provider and one deadline per lookup.
+export function catalogAvailability(runtime: Models, signal: AbortSignal) {
+  const budget = AbortSignal.any([signal, AbortSignal.timeout(2_000)]);
+  const checks = new Map<string, Promise<CatalogReason | null>>();
+  async function check(provider: string): Promise<CatalogReason | null> {
+    try {
+      if (!budget.aborted) return await runtime.checkAuth(provider, { signal: budget }) ? null : "credentials_required";
+    } catch { /* Do not expose provider or store diagnostics. */ }
+    return "availability_unknown";
+  }
+  return (provider: string) => {
+    let pending = checks.get(provider);
+    if (!pending) checks.set(provider, pending = check(provider));
+    return pending;
+  };
+}
+
 export function nativeModelCatalog(h: Harness, runtime: Models,
     defaultModel: () => ModelRef): ModelCatalogHost {
   async function list(threadId: string | undefined, signal: AbortSignal, query = ""): Promise<Catalog> {
@@ -24,8 +41,7 @@ export function nativeModelCatalog(h: Harness, runtime: Models,
     const fallback = projectRef(defaultModel());
     const priority: CatalogRow[] = [], usable: CatalogRow[] = [], disabled: CatalogRow[] = [];
     const seen = new Set<string>();
-    const auth = new Map<string, CatalogReason | null>();
-    const budget = AbortSignal.any([signal, AbortSignal.timeout(2_000)]);
+    const availability = catalogAvailability(runtime, signal);
     const term = query.toLowerCase();
     const matches = (ref: ModelRef, label: string) => {
       if (!term) return true;
@@ -50,14 +66,7 @@ export function nativeModelCatalog(h: Harness, runtime: Models,
         if (pinned) priority.push({ ...ref, label, available: false, reason: "missing_model", thinkingLevels: [] });
         return;
       }
-      let reason = auth.get(ref.provider);
-      if (reason === undefined) {
-        reason = "availability_unknown";
-        try {
-          if (!budget.aborted) reason = await runtime.checkAuth(ref.provider, { signal: budget }) ? null : "credentials_required";
-        } catch { /* Do not expose provider or store diagnostics. */ }
-        auth.set(ref.provider, reason);
-      }
+      const reason = await availability(ref.provider);
       const available = reason === null;
       if (pinned || available || disabled.length < modelCatalogLimit) {
         const row: CatalogRow = { ...ref, label, available, reason, thinkingLevels: getSupportedThinkingLevels(physical) };

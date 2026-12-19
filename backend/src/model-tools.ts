@@ -6,6 +6,7 @@ import { subagentToolName } from "../../server/src/subagents.js";
 import { isPaneTool, paneToolParameters } from "./pane-contract.js";
 import { paneOnlyTurn } from "./pane-intent.js";
 import { isMcpTool, mcpFingerprint, mcpOfferMemo, mcpSelection, searchName } from "./mcp-tools.js";
+import { modelSearchName } from "./model-search.js";
 import type { PaneRouting } from "./pane-routing.js";
 import { planAuthorHint, readPlanTool, reportPlanTool, savePlanTool } from "./plan-author.js";
 import { inPlanRun } from "./plan.js";
@@ -14,6 +15,8 @@ import { canOfferThreadStart, threadMoveHint, threadStartName } from "./thread-s
 import { canOfferThreadRead, threadReadName } from "./thread-read.js";
 import { allowsTool, type ToolPolicy } from "./tool-policy.js";
 import { loadSkillHint, loadSkillName } from "./workspace-skills.js";
+
+const scopedTool = (name: string) => name === modelSearchName || isMcpTool(name);
 
 // This filters the provider request only. Execution rechecks task, grant,
 // admission and route authority, including on wake and recovery.
@@ -48,7 +51,10 @@ export function modelToolOffer(harness: () => Harness, policy: Pick<ToolPolicy, 
     if (!turn?.planReport) offered.delete(reportPlanTool);
     if (!turn?.threadStart) offered.delete(threadStartName);
     if (!turn?.threadRead) offered.delete(threadReadName);
-    if (!turn?.subagent) offered.delete(subagentToolName);
+    if (!turn?.subagent) {
+      offered.delete(subagentToolName);
+      offered.delete(modelSearchName);
+    }
     // The env built during prompt rendering can use a newer grant than the
     // active turn's pin. Don't advertise a loader that execution would deny.
     const confirmed = (mcp.length > 0 || !!catalog && offered.has(loadSkillName)) && !turn?.paneOnly &&
@@ -96,7 +102,12 @@ export function modelToolOffer(harness: () => Harness, policy: Pick<ToolPolicy, 
       ...(hasPanes || turn?.paneOnly ? { hushPaneControl: paneHint(live.length > 0) } : {}),
       ...(offered.has(threadStartName) && { hushThreadStart: threadMoveHint + (offered.has("thread_open")
         ? " If the user asks to start work in a fresh thread and open it without moving this conversation, first call thread_start, then pass the returned threadId to thread_open." : "") }),
-      ...(offered.has(subagentToolName) && { hushSubagents: subagentHint }),
+      ...(offered.has(subagentToolName) && { hushSubagents: subagentHint + (offered.has(modelSearchName)
+        ? " For a fresh review or other delegated task on a named model, first call model_search, scoped to any requested provider. " +
+          "Pass the best unambiguous available match's {provider, modelId} as subagent.model_ref, and set thinking to the requested supported level " +
+          "or choose a supported level when unspecified. Refine the lookup or ask if the match is ambiguous, including when unchecked or truncated " +
+          "results could affect the choice. If the requested model or level is unavailable, do not silently substitute."
+        : "") }),
       ...(!offered.size && profile.kind === "disabled" && { hushToolPolicy: "This turn has no tool authority. Do not take further actions." }),
     };
     const request = messages.with(index, { ...system, sections,
@@ -104,25 +115,25 @@ export function modelToolOffer(harness: () => Harness, policy: Pick<ToolPolicy, 
       // Remove by name from the full active set, not just this system entry.
       toolsRemoved: [...system.toolsRemoved ?? [], ...Array.from(removed, name => ({ name }))],
     });
-    const activeMcp = new Set(tools.filter(t => isMcpTool(t.name) && offered.has(t.name)));
-    return { messages: filterHistory(request, offerSkills, activeMcp) };
+    const activeScoped = new Set(tools.filter(t => scopedTool(t.name) && offered.has(t.name)));
+    return { messages: filterHistory(request, offerSkills, activeScoped) };
   } });
 }
 
 // Positional providers keep earlier declarations even after a removal. Keep
-// only the current, authorized MCP declarations (getCurrentTools returns the
-// original objects), without rewriting the durable transcript.
-function filterHistory(messages: readonly Message[], offerSkills: boolean, activeMcp: Set<Tool>) {
+// only the current, authorized scoped declarations (getCurrentTools returns
+// the original objects), without rewriting the durable transcript.
+function filterHistory(messages: readonly Message[], offerSkills: boolean, activeScoped: Set<Tool>) {
   return messages.map(message => {
     if (message.role !== "system") return message;
     if (!offerSkills && message.sections?.skills !== undefined) {
       const { skills: _, ...sections } = message.sections;
       message = { ...message, sections };
     }
-    if (!message.toolsAdded?.some(t => isMcpTool(t.name)) && !message.toolsRemoved?.some(t => isMcpTool(t.name))) return message;
+    if (!message.toolsAdded?.some(t => scopedTool(t.name)) && !message.toolsRemoved?.some(t => scopedTool(t.name))) return message;
     return { ...message,
-      toolsAdded: message.toolsAdded?.filter(t => !isMcpTool(t.name) || activeMcp.has(t)),
-      toolsRemoved: message.toolsRemoved?.filter(t => !isMcpTool(t.name)),
+      toolsAdded: message.toolsAdded?.filter(t => !scopedTool(t.name) || activeScoped.has(t)),
+      toolsRemoved: message.toolsRemoved?.filter(t => !scopedTool(t.name)),
     };
   });
 }
