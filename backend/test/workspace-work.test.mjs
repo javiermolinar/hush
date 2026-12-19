@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { startBackend } from "../../dist/hush-backend.mjs";
-import { WorkspaceTrust } from "../../dist/backend/src/workspace-trust.js";
+import { WorkspaceTrust, directoryBirth, overlayFsMagic, resolveDirectoryIdentity } from "../../dist/backend/src/workspace-trust.js";
 import { dial } from "../../server/test/client.mjs";
 
 const ok = frame => { assert.equal(frame.ok, true, JSON.stringify(frame)); return frame.result; };
@@ -80,4 +80,127 @@ test("revocation stops both a parked tool and a file read admitted in the queue"
     assert.match(JSON.stringify(result), /not trusted for tool execution/);
   }
   assert.doesNotMatch(JSON.stringify(entries), new RegExp(marker));
+});
+
+test("Linux OverlayFS copy-up birth-time changes preserve identity without weakening non-OverlayFS or swap checks", async () => {
+  const dirStat = (dev, ino, birthtimeNs, isDir = true) => ({
+    dev, ino, birthtimeNs, isDirectory: () => isDir,
+  });
+  const canonical = Buffer.from("/app");
+  const realpathOp = async () => canonical;
+
+  assert.equal(directoryBirth(123n, overlayFsMagic, "linux"), 0n);
+  assert.equal(directoryBirth(123n, 0xef53n, "linux"), 123n);
+  assert.equal(directoryBirth(123n, overlayFsMagic, "darwin"), 123n);
+
+  // Simulated OverlayFS copy-up: lowerdir birthtime -> upperdir birthtime with constant dev/ino.
+  const before = await resolveDirectoryIdentity("/app", {
+    realpath: realpathOp,
+    lstat: async () => dirStat(51n, 59137068n, 1000n),
+    statfs: async () => ({ type: overlayFsMagic }),
+    platform: "linux",
+  });
+  const after = await resolveDirectoryIdentity("/app", {
+    realpath: realpathOp,
+    lstat: async () => dirStat(51n, 59137068n, 2000n),
+    statfs: async () => ({ type: overlayFsMagic }),
+    platform: "linux",
+  });
+  assert.deepEqual(before, { path: "/app", device: 51n, inode: 59137068n, birth: 0n });
+  assert.deepEqual(after, before);
+
+  // Replaced directory on OverlayFS (new inode) still produces a distinct identity.
+  const replaced = await resolveDirectoryIdentity("/app", {
+    realpath: realpathOp,
+    lstat: async () => dirStat(51n, 59137069n, 3000n),
+    statfs: async () => ({ type: overlayFsMagic }),
+    platform: "linux",
+  });
+  assert.notEqual(replaced.inode, before.inode);
+
+  // Concurrent swap between initial lstat and statfs (fallback path) is rejected:
+  // inode change, device change, symlink/non-directory replacement, and statfs errors.
+  let calls = 0;
+  await assert.rejects(resolveDirectoryIdentity("/app", {
+    realpath: realpathOp,
+    lstat: async () => (++calls === 1 ? dirStat(51n, 59137068n, 1000n) : dirStat(51n, 59137069n, 2000n)),
+    statfs: async () => ({ type: overlayFsMagic }),
+    platform: "linux",
+  }), /Invalid workspace on the backend host\./);
+
+  calls = 0;
+  await assert.rejects(resolveDirectoryIdentity("/app", {
+    realpath: realpathOp,
+    lstat: async () => (++calls === 1 ? dirStat(51n, 59137068n, 1000n) : dirStat(52n, 59137068n, 2000n)),
+    statfs: async () => ({ type: overlayFsMagic }),
+    platform: "linux",
+  }), /Invalid workspace on the backend host\./);
+
+  calls = 0;
+  await assert.rejects(resolveDirectoryIdentity("/app", {
+    realpath: realpathOp,
+    lstat: async () => (++calls === 1 ? dirStat(51n, 59137068n, 1000n) : dirStat(51n, 59137068n, 1000n, false)),
+    statfs: async () => ({ type: overlayFsMagic }),
+    platform: "linux",
+  }), /Invalid workspace on the backend host\./);
+
+  await assert.rejects(resolveDirectoryIdentity("/app", {
+    realpath: realpathOp,
+    lstat: async () => dirStat(51n, 59137068n, 1000n),
+    statfs: async () => { throw Object.assign(new Error("ENOSYS"), { code: "ENOSYS" }); },
+    platform: "linux",
+  }), /Invalid workspace on the backend host\./);
+
+  // Pinned descriptor path on Linux inspects /proc/self/fd/<fd> directly and closes the handle.
+  let closed = false, statfsTarget = "";
+  const pinned = await resolveDirectoryIdentity("/app", {
+    realpath: realpathOp,
+    lstat: async () => dirStat(51n, 59137068n, 1000n),
+    open: async () => ({ fd: 42, stat: async () => dirStat(51n, 59137068n, 1500n), close: async () => { closed = true; } }),
+    statfs: async target => { statfsTarget = String(target); return { type: overlayFsMagic }; },
+    platform: "linux",
+  });
+  assert.equal(closed, true);
+  assert.equal(statfsTarget, "/proc/self/fd/42");
+  assert.deepEqual(pinned, { path: "/app", device: 51n, inode: 59137068n, birth: 0n });
+
+  // Standard Linux filesystems and macOS keep birthtimeNs pinning intact.
+  const ext4Before = await resolveDirectoryIdentity("/app", {
+    realpath: realpathOp,
+    lstat: async () => dirStat(20n, 42n, 1000n),
+    statfs: async () => ({ type: 0xef53n }),
+    platform: "linux",
+  });
+  const ext4After = await resolveDirectoryIdentity("/app", {
+    realpath: realpathOp,
+    lstat: async () => dirStat(20n, 42n, 2000n),
+    statfs: async () => ({ type: 0xef53n }),
+    platform: "linux",
+  });
+  assert.equal(ext4Before.birth, 1000n);
+  assert.notEqual(ext4Before.birth, ext4After.birth);
+
+  let darwinStatfsCalled = false;
+  const darwinId = await resolveDirectoryIdentity("/app", {
+    realpath: realpathOp,
+    lstat: async () => dirStat(1n, 7n, 999n),
+    statfs: async () => { darwinStatfsCalled = true; return { type: overlayFsMagic }; },
+    platform: "darwin",
+  });
+  assert.equal(darwinStatfsCalled, false);
+  assert.equal(darwinId.birth, 999n);
+});
+
+test("replacing a trusted directory on disk invalidates its grant", async t => {
+  const home = await realpath(await mkdtemp("/tmp/hush-swap-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const cwd = join(home, "workspace"), agentDir = join(home, ".hush");
+  await mkdir(cwd);
+  const trust = new WorkspaceTrust(agentDir);
+  await trust.change(cwd, "grant", AbortSignal.timeout(5000));
+  assert.equal((await trust.review(cwd, AbortSignal.timeout(5000))).trusted, true);
+  await rm(cwd, { recursive: true });
+  await mkdir(cwd);
+  assert.equal((await trust.review(cwd, AbortSignal.timeout(5000))).trusted, false);
+  await assert.rejects(trust.require(cwd, AbortSignal.timeout(5000)), /not trusted for tool execution/);
 });
