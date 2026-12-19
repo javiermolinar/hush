@@ -27,12 +27,9 @@ const workerKind = subagentWorkerKind, mergeKind = "hush.subagent.merge";
 const maxStarts = 5, maxPrompt = 8192, logBytes = 16 * 1024, resultsBytes = 48 * 1024;
 const childKey = (task: TaskId) => `subagent:${task}`;
 const settledKey = "settled";
-export const subagentHint = "Use subagent without waiting for the user to ask when delegating a focused task or getting an independent second opinion would improve the answer. " +
-  "For example, a review might benefit from separate passes on security and design, or from a second look at one risky change. " +
-  "Choose the scope and number of workers based on the task, and give each a self-contained prompt. " +
-  "For independent tasks, issue the calls together in one response and keep working while they run; when their results arrive, merge them or start more. " +
-  "Writable subagents in one checkout run one at a time, and your own edit, write and bash there are refused until they finish. " +
-  "You can start at most five per user turn; handle quick checks yourself.";
+export const subagentHint = "Handle small, self-contained tasks directly (reading a few files, writing a script or localized edit, quick checks). " +
+  "Use subagent without waiting for the user to ask only when isolation or parallelism pays off: independent multi-file work, heavy exploration, or an independent review/second opinion on a complex change. " +
+  "Batch independent calls in one turn with self-contained prompts; max five per turn. Writable subagents in one checkout run one at a time and block your edit/write/bash until they finish.";
 
 type Input = { prompt: string; read_only?: boolean; worktree?: string; pwd?: string; thinking?: PlanThinking; model?: string; model_ref?: ModelRef };
 type Args = Partial<Input> & { step?: string };
@@ -236,9 +233,7 @@ export class Subagents implements SubagentsHost {
   #extension() {
     const service = this, models = this.models;
     const search = models && defineTool({ name: modelSearchName,
-      description: "Find installed models for a subagent by full ID or shorthand (e.g. Opus 5.5). " +
-        "Use provider to restrict to one provider. Returns ranked matches with availability, supported thinking levels, and counts before truncation. " +
-        "Pass the chosen provider and modelId as subagent.model_ref. Does not select a model or start work.",
+      description: "Search installed models by ID or shorthand (optional provider filter). Pass the match as subagent.model_ref. Read-only.",
       callers: ["model"], replay: "safe", executionMode: "parallel", outputLimits: { maxBytes: 16 * 1024, maxLines: 1 },
       parameters: { type: "object", properties: { query: { type: "string", minLength: 1, maxLength: modelArgumentMax },
         provider: { type: "string", minLength: 1, maxLength: modelArgumentMax } }, required: ["query"], additionalProperties: false } as const,
@@ -256,14 +251,8 @@ export class Subagents implements SubagentsHost {
       },
     });
     const refField = { type: "string", minLength: 1, maxLength: 256 } as const;
-    const tool = defineTool({ name: subagentToolName, description: "Start one task in a fresh backend subagent and return its ID at once. " +
-      "When you end your turn, Hush waits for your subagents and continues this turn with their public logs. " +
-      "For work the user will continue in a separate conversation, use thread_start instead. " +
-      "read_only defaults to true: the worker gets file reads and, when the repository root is trusted, read-only Git (status, diff, show, log); " +
-      "set read_only: false for edits or shell tools. worktree is the branch of an existing trusted checkout in the same repo; pwd is a directory inside the checkout; " +
-      "thinking overrides this thread's thinking level. Use model_ref for an exact {provider, modelId}, or model for a name or provider/modelId string, not both. " +
-      "The selected provider receives the worker prompt and all of its tool output, including file, shell and Git content. " +
-      "In a plan run, pass only step to run a selected step's delegate specification.",
+    const tool = defineTool({ name: subagentToolName, description: "Start a task in a fresh subagent and return its ID (results merge when you end your turn; use thread_start for separate conversations). " +
+      "read_only defaults true (file reads and read-only Git); set false for edit/write/bash. Optional worktree branch, pwd, thinking, model or model_ref ({provider, modelId}). In a plan run, pass only step.",
       callers: ["model"], replay: "unsafe", executionMode: "parallel", outputLimits: { maxBytes: 2 * 1024, maxLines: 32 },
       parameters: { type: "object", properties: { prompt: { type: "string", minLength: 1, maxLength: maxPrompt },
         read_only: { type: "boolean" }, worktree: { type: "string", minLength: 1, maxLength: 255 },

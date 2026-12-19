@@ -69,12 +69,9 @@ import { openMetricsStore, type MetricsStore } from "./metrics-store.js";
 import { MetricsCollector } from "./metrics-telemetry.js";
 import { MetricsQueryService } from "./metrics-query.js";
 import { channelPrompt, startChannelRuntime, type ChannelAdapter, type ChannelRuntime } from "./channels/index.js";
+import { customizeCodingTools } from "./coding-tools.js";
 
-const codingOrder = ["read", "bash", "edit", "write"];
-const coding: Extension = { ...CodingTools, tools: [...(CodingTools.tools ?? [])]
-  .sort((a, b) => codingOrder.indexOf(a.name) - codingOrder.indexOf(b.name))
-  .map(tool => tool.name === "edit" ? { ...tool, description: "Replace exact text in one file. Keep replacements small." } : tool),
-};
+const coding: Extension = customizeCodingTools(CodingTools);
 
 // Freeze the standalone profile's existing policy. The Durable agent loop
 // still owns retry, context trimming and compaction, not the model adapter.

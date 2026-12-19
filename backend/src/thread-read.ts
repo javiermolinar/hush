@@ -104,9 +104,7 @@ async function target(tx: Tx, id: ConversationId, source: ExecutionWorkspace, ca
 
 export function threadRead({ harness, policy, trust }: { harness: () => Harness; policy: ToolPolicy; trust: WorkspaceTrust }) {
   return defineExtension({ name: "hush-thread-read", tools: [defineTool({ name: threadReadName,
-    description: "Read a bounded page of another thread's committed user and assistant text, oldest first, with entry IDs for paging. " +
-      "Excludes reasoning, tool arguments and tool output; a tool call appears by name only. Reads only threads in a workspace this " +
-      "thread's grant covers. Reads only: starts nothing and changes nothing.",
+    description: "Read a page of another workspace thread's public user/assistant text (oldest first, excludes reasoning/tool output). Read-only.",
     callers: ["model"], replay: "safe", executionMode: "parallel", outputLimits: { maxBytes: pageBytes + 8192, maxLines: 1024 },
     parameters: { type: "object", properties: {
       threadId: { type: "string", pattern: "^[1-9][0-9]*$", maxLength: 20 },

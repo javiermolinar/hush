@@ -104,10 +104,7 @@ export function modelToolOffer(harness: () => Harness, policy: Pick<ToolPolicy, 
       ...(offered.has(threadStartName) && { hushThreadStart: threadMoveHint + (offered.has("thread_open")
         ? " If the user asks to start work in a fresh thread and open it without moving this conversation, first call thread_start, then pass the returned threadId to thread_open." : "") }),
       ...(offered.has(subagentToolName) && { hushSubagents: subagentHint + (offered.has(modelSearchName)
-        ? " For a fresh review or other delegated task on a named model, first call model_search, scoped to any requested provider. " +
-          "Pass the best unambiguous available match's {provider, modelId} as subagent.model_ref, and set thinking to the requested supported level " +
-          "or choose a supported level when unspecified. Refine the lookup or ask if the match is ambiguous, including when unchecked or truncated " +
-          "results could affect the choice. If the requested model or level is unavailable, do not silently substitute."
+        ? " For a named model, call model_search first, pass the unambiguous match as subagent.model_ref with a supported thinking level, and never silently substitute if unavailable."
         : "") }),
       ...(!offered.size && profile.kind === "disabled" && { hushToolPolicy: "This turn has no tool authority. Do not take further actions." }),
     };

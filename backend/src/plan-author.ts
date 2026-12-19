@@ -8,25 +8,21 @@ const failed = (text: string) => ({ ...result(text), isError: true });
 export const readPlanTool = "plan_read", savePlanTool = "plan_save", reportPlanTool = "plan_report";
 export const isPlanTool = (name: string) => name === readPlanTool || name === savePlanTool || name === reportPlanTool;
 const workspaceUnavailable = "The workspace is not authorized for plans.";
-export const planAuthorHint = "Write each step's prompt as a self-contained outcome with how to check it. Give a step a delegate specification when a subagent should do it, for example " +
-  "{ read_only: true } for a review, and set delegate.model (a name or provider/modelId) when it should use another installed model " +
-  "whose provider then receives the prompt and tool output. Done steps stay done; to redo work, add a step with a new ID. Saving a plan does not authorize " +
-  "implementation: after saving, tell the user to open /plan, and don't start the work unless asked. If the save conflicts, report that " +
-  "the plan changed rather than overwriting it.";
+export const planAuthorHint = "Write each plan step prompt as a self-contained outcome with a check. Set delegate (e.g. { read_only: true }, optional delegate.model) for subagent steps. Done steps stay done; add a new ID to redo work. Saving a plan does not authorize implementation: tell the user to open /plan. Report save conflicts instead of overwriting.";
 
-const stepID = { type: "string", pattern: "^[A-Za-z0-9_-]+$", maxLength: 64 } as const;
-const text = (maxLength: number) => ({ type: "string", minLength: 1, maxLength, pattern: "\\S" } as const);
+const stepID = { type: "string" } as const;
+const text = () => ({ type: "string" } as const);
 const saveParameters = { type: "object", additionalProperties: false, required: ["baseRevision", "title", "steps"], properties: {
-  planId: { type: "string", minLength: 1, maxLength: 64 },
-  baseRevision: { type: "integer", minimum: 0, maximum: planRevisionLimit }, title: text(160),
-  steps: { type: "array", minItems: 1, maxItems: planStepLimit, items: {
+  planId: { type: "string" },
+  baseRevision: { type: "integer", minimum: 0 }, title: text(),
+  steps: { type: "array", minItems: 1, items: {
     type: "object", additionalProperties: false, required: ["id", "title", "prompt"], properties: {
-      id: stepID, title: text(160), prompt: text(planPromptBytes),
-      requires: { type: "array", maxItems: planStepLimit, uniqueItems: true, items: stepID },
+      id: stepID, title: text(), prompt: text(),
+      requires: { type: "array", items: stepID },
       delegate: { type: "object", additionalProperties: false, properties: {
-        read_only: { type: "boolean" }, worktree: { type: "string", minLength: 1, maxLength: 255 },
-        pwd: { type: "string", minLength: 1, maxLength: 1024 }, thinking: { type: "string", enum: planThinkingLevels },
-        model: { type: "string", minLength: 1, maxLength: 255 },
+        read_only: { type: "boolean" }, worktree: { type: "string" },
+        pwd: { type: "string" }, thinking: { type: "string", enum: planThinkingLevels },
+        model: { type: "string" },
       } },
     },
   } },
@@ -37,17 +33,20 @@ const plainText = (s: string, bytes: number) => s.isWellFormed() && !s.includes(
 const placeholderPrompt = /^(?:.|\.{3}|(?:TODO|TBD)[.:]?)$/iu;
 
 function checkSteps(steps: readonly PlanStepDefinition[]) {
+  if (!steps.length || steps.length > planStepLimit) return `A plan must have 1 to ${planStepLimit} steps.`;
   const prior = new Set<string>();
   for (const step of steps) {
-    if (!planStepID(step.id) || prior.has(step.id) || step.requires?.some(dep => !prior.has(dep)))
+    if (!planStepID(step.id) || prior.has(step.id) || step.requires?.some(dep => !prior.has(dep)) ||
+        step.requires && new Set(step.requires).size !== step.requires.length)
       return "Step IDs must be unique; prerequisites must appear earlier.";
-    if (!plainText(step.prompt, planPromptBytes) || !plainText(step.title, 640)) return `Step ${step.id} has invalid text.`;
+    if (!step.title.trim() || !plainText(step.title, 640) || !step.prompt.trim() || !plainText(step.prompt, planPromptBytes))
+      return `Step ${step.id} has invalid text.`;
     if (placeholderPrompt.test(step.prompt.trim()))
       return `Step ${step.id} has a placeholder prompt. Describe the outcome and how to verify it.`;
     const d = step.delegate;
-    if (d && (d.worktree !== undefined && (!plainText(d.worktree, 255) || /[\s\p{Cc}]/u.test(d.worktree)) ||
-        d.pwd !== undefined && !plainText(d.pwd, 1024) ||
-        d.model !== undefined && (!plainText(d.model, 255) || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(d.model)))) {
+    if (d && (d.worktree !== undefined && (!d.worktree || !plainText(d.worktree, 255) || /[\s\p{Cc}]/u.test(d.worktree)) ||
+        d.pwd !== undefined && (!d.pwd || !plainText(d.pwd, 1024)) ||
+        d.model !== undefined && (!d.model || !plainText(d.model, 255) || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(d.model)))) {
       return `Step ${step.id} has an invalid delegate worktree, pwd or model.`;
     }
     prior.add(step.id);
@@ -56,9 +55,8 @@ function checkSteps(steps: readonly PlanStepDefinition[]) {
 
 export function planAuthor(directory: (cwd?: string) => string) {
   const read = defineTool({
-    name: readPlanTool, description: "Read a plan of this workspace by planId, with its revision and step statuses. " +
-      "Without planId, list this workspace's plans. Does not edit or run anything.",
-    parameters: { type: "object", properties: { planId: { type: "string", minLength: 1, maxLength: 64 } }, additionalProperties: false } as const,
+    name: readPlanTool, description: "Read a workspace plan by planId (or list plans if omitted). Read-only.",
+    parameters: { type: "object", properties: { planId: { type: "string" } }, additionalProperties: false } as const,
     callers: ["model"], replay: "safe", outputLimits: { maxBytes: 512 * 1024 },
     async execute({ planId }, api, ctx) {
       if (!api.env) return failed(workspaceUnavailable);
@@ -73,14 +71,14 @@ export function planAuthor(directory: (cwd?: string) => string) {
     },
   });
   const save = defineTool({
-    name: savePlanTool, description: "Save a structured plan to /plan when the user asks for a plan; don't ask for special wording, " +
-      `and never write a Markdown plan file instead. Omit planId and use baseRevision 0 for a new plan; to revise one, read it with ${readPlanTool} ` +
-      "and pass its planId and current revision. Cannot start implementation.",
+    name: savePlanTool, description: `Save a plan to /plan (don't ask for special wording, and never write a Markdown plan file instead). New: omit planId, baseRevision 0. Revise: read with ${readPlanTool}, pass planId and revision.`,
     parameters: saveParameters, callers: ["model"], replay: "unsafe",
     async execute(args, api, ctx) {
       if (!api.env) return failed(workspaceUnavailable);
       const draft = args as PlanDraft;
-      const problem = checkSteps(draft.steps) ?? (plainText(draft.title, 640) ? undefined : "The title has invalid text.");
+      if (draft.planId !== undefined && (!draft.planId || draft.planId.length > 64)) return failed("Invalid planId.");
+      if (draft.baseRevision > planRevisionLimit) return failed("The plan revision limit was reached.");
+      const problem = checkSteps(draft.steps) ?? (draft.title.trim() && plainText(draft.title, 640) ? undefined : "The title has invalid text.");
       if (problem) return failed(problem);
       try {
         return await api.commit(async tx => {
@@ -100,13 +98,15 @@ export function planAuthor(directory: (cwd?: string) => string) {
       "Leave a step unreported if you did not get to it. Done is final.",
     callers: ["model"], replay: "safe",
     parameters: { type: "object", required: ["steps"], additionalProperties: false, properties: { steps: {
-      type: "array", minItems: 1, maxItems: planStepLimit, items: {
+      type: "array", minItems: 1, items: {
         type: "object", required: ["stepId", "status", "detail"], additionalProperties: false, properties: {
-          stepId: stepID, status: { type: "string", enum: ["done", "blocked"] }, detail: text(planDetailLimit),
+          stepId: stepID, status: { type: "string", enum: ["done", "blocked"] }, detail: text(),
         },
       },
     } } } as const,
     async execute({ steps }: { steps: PlanOutcome[] }, api, ctx) {
+      if (!steps.length || steps.length > planStepLimit || steps.some(s => !s.detail.trim() || s.detail.length > planDetailLimit))
+        return failed(`Report 1 to ${planStepLimit} steps with nonblank details up to ${planDetailLimit} characters.`);
       const problem = await api.commit(tx => reportSteps(tx, api.conversationId, steps), ctx);
       return problem ? failed(problem) : result("Recorded.");
     },

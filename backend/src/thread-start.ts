@@ -112,17 +112,11 @@ export type ThreadStartDeps = {
   routing?: PaneRouting;
 };
 
-export const threadMoveHint = "A thread works in one checkout. To work in another checkout, do not cd in shell commands: call thread_start with " +
-  "worktree and history: true to move this conversation there. Uncommitted changes are not copied.";
+export const threadMoveHint = "To work in another checkout, call thread_start with worktree and history: true instead of cd in bash (uncommitted changes are not copied).";
 
 export function threadStart({ harness, policy, trust, defaults, requireModel, models, validate, worktrees, routing }: ThreadStartDeps) {
   return defineExtension({ name: "hush-thread-start", tools: [defineTool({ name: threadStartName,
-    description: "When asked to start work in a separate conversation, create a durable thread and submit a self-contained first prompt. " +
-      "Its result does not return to this turn; for a delegated subtask whose result you need, use subagent instead. " +
-      `Omit worktree for the current checkout; worktree "${newWorktree}" creates a checkout from committed HEAD; a branch name selects an existing ` +
-      "trusted checkout of this repository. history: true continues this conversation there and tries to focus it in the submitting TUI; it also sends the forked conversation to the selected provider. " +
-      "model selects another installed model by name or provider/modelId for the new thread. Returns " +
-      "threadId and submissionId after admission; does not wait.",
+    description: `Start a separate conversation with a self-contained prompt (does not return results here; use subagent for subtasks). worktree: omit for current, "${newWorktree}" from HEAD, or an existing branch. history: true forks and focuses it. Optional model override.`,
     callers: ["model"], replay: "unsafe", executionMode: "sequential", outputLimits: { maxBytes: 1024, maxLines: 1 },
     parameters: { type: "object", properties: { prompt: { type: "string", minLength: 1, maxLength: maxPrompt },
       worktree: { type: "string", minLength: 1, maxLength: 255 }, history: { type: "boolean" },
