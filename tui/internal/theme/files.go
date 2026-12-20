@@ -140,3 +140,41 @@ func ResolveSavedFills(override FillMode) FillMode {
 	}
 	return FillAuto
 }
+
+// SaveSelection persists the selected theme name and fill mode to ~/.hush/theme
+// and ~/.hush/fills atomically, matching hush v1's persistence format.
+func SaveSelection(themeName string, fills FillMode) error {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return errors.New("cannot determine home directory")
+	}
+	return SaveSelectionIn(filepath.Join(home, ".hush"), themeName, fills)
+}
+
+// SaveSelectionIn persists theme and fills under dir (testable seam).
+func SaveSelectionIn(dir, themeName string, fills FillMode) error {
+	if themeName == "" {
+		themeName = TerminalName
+	}
+	if themeName != TerminalName && !ValidName(themeName) {
+		return fmt.Errorf("invalid theme name %q", themeName)
+	}
+	if fills != FillAuto && fills != FillOn && fills != FillOff {
+		fills = FillAuto
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := writeAtomic(filepath.Join(dir, "theme"), []byte(themeName+"\n")); err != nil {
+		return err
+	}
+	return writeAtomic(filepath.Join(dir, "fills"), []byte(string(fills)+"\n"))
+}
+
+func writeAtomic(path string, data []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}

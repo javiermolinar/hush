@@ -315,7 +315,14 @@ func (r *RailModel) Sync(store *Store) {
 				})
 			}
 		}
-		if !filtering && !hasThis && len(plans.OtherRunning) == 0 && plans.ClosedCount == 0 {
+		if plans.OtherOpenCount > 0 && !filtering {
+			items = append(items, railItem{
+				kind:        railPlanPendingRow,
+				label:       fmt.Sprintf("+%d other open", plans.OtherOpenCount),
+				hiddenCount: plans.OtherOpenCount,
+			})
+		}
+		if !filtering && !hasThis && len(plans.OtherRunning) == 0 && plans.OtherOpenCount == 0 && plans.ClosedCount == 0 {
 			items = append(items, railItem{kind: railEmptyHint, label: "no open plans"})
 		}
 		if plans.ClosedCount > 0 && !filtering {

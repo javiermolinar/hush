@@ -53,6 +53,7 @@ type ThreadViewModel struct {
 
 	cache           map[entryCacheKey][]string
 	cacheThreadID   sdk.ID
+	lastCacheWidth  int
 	atBottom        bool
 	lastRenderedSig string
 	lastThemeRev    uint64
@@ -62,6 +63,9 @@ type ThreadViewModel struct {
 	slashCursor     int
 	slashDismissed  bool
 	stagedImages    []stagedImage
+	history         []string
+	historyIdx      int
+	historyScratch  string
 }
 
 type stagedImage struct {
@@ -81,8 +85,9 @@ func NewThreadViewModel(cKeys ComposerKeys, rKeys RailKeys, pal *theme.Palette) 
 	ta.CharLimit = maxComposerBytes
 	ta.MaxHeight = 0
 	ta.Placeholder = "Message…"
-	// Keep enter for submit; shift+enter inserts newline.
-	ta.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter"), key.WithHelp("shift+enter", "newline"))
+	// Keep enter for submit; shift+enter / ctrl+enter / alt+j insert newline.
+	// Trailing "\" + enter also inserts a newline on terminals without enhanced key support.
+	ta.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter", "ctrl+enter", "alt+j"), key.WithHelp("shift+enter", "newline"))
 	ta.SetStyles(pal.TextareaStyles())
 	ta.SetVirtualCursor(false)
 	ta.SetWidth(72)
@@ -103,6 +108,7 @@ func NewThreadViewModel(cKeys ComposerKeys, rKeys RailKeys, pal *theme.Palette) 
 		cache:           make(map[entryCacheKey][]string),
 		atBottom:        true,
 		composerFocused: true,
+		historyIdx:      -1,
 	}
 }
 
@@ -154,7 +160,69 @@ func (tv *ThreadViewModel) ClearComposer() {
 	tv.stagedImages = nil
 	tv.slashCursor = 0
 	tv.slashDismissed = false
+	tv.historyIdx = -1
+	tv.historyScratch = ""
 	tv.resizeInternal()
+}
+
+func (tv *ThreadViewModel) recordHistory(prompt string) {
+	if prompt == "" {
+		return
+	}
+	if len(tv.history) > 0 && tv.history[len(tv.history)-1] == prompt {
+		return
+	}
+	const maxHistory = 100
+	tv.history = append(tv.history, prompt)
+	if len(tv.history) > maxHistory {
+		tv.history = tv.history[len(tv.history)-maxHistory:]
+	}
+}
+
+func (tv *ThreadViewModel) recallHistory(delta int) bool {
+	if len(tv.history) == 0 {
+		return false
+	}
+	if delta < 0 {
+		if tv.historyIdx == -1 {
+			tv.historyScratch = tv.composer.Value()
+			tv.historyIdx = len(tv.history) - 1
+		} else if tv.historyIdx > 0 {
+			tv.historyIdx--
+		} else {
+			return false
+		}
+		tv.composer.SetValue(tv.history[tv.historyIdx])
+		tv.composer.CursorEnd()
+		tv.resizeInternal()
+		return true
+	}
+	if tv.historyIdx == -1 {
+		return false
+	}
+	if tv.historyIdx+1 < len(tv.history) {
+		tv.historyIdx++
+		tv.composer.SetValue(tv.history[tv.historyIdx])
+	} else {
+		tv.historyIdx = -1
+		tv.composer.SetValue(tv.historyScratch)
+		tv.historyScratch = ""
+	}
+	tv.composer.CursorEnd()
+	tv.resizeInternal()
+	return true
+}
+
+// isSlashCommandToken reports whether firstWord is a slash command rather than
+// a filesystem path (matching hush v1: a second "/" in the first token indicates a path).
+func isSlashCommandToken(firstWord string) bool {
+	if !strings.HasPrefix(firstWord, "/") {
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(firstWord), "/skill:") {
+		return false
+	}
+	return !strings.ContainsRune(firstWord[1:], '/')
 }
 
 func (tv *ThreadViewModel) AddStagedImage(label string, img sdk.Image) bool {
@@ -196,7 +264,7 @@ func detectPastedImagePath(raw string) string {
 }
 
 // slashSuggestions returns live command completions when the composer starts
-// with "/" (excluding "/skill:" invocations and multi-word inputs).
+// with a single slash command token (excluding paths like /Users/... and /skill:).
 func (tv *ThreadViewModel) slashSuggestions() ([]paletteAction, bool) {
 	if !tv.composerFocused || tv.slashDismissed {
 		return nil, false
@@ -205,7 +273,7 @@ func (tv *ThreadViewModel) slashSuggestions() ([]paletteAction, bool) {
 	if !strings.HasPrefix(val, "/") || strings.ContainsAny(val, " \t\n\r") {
 		return nil, false
 	}
-	if strings.HasPrefix(strings.ToLower(val), "/skill:") {
+	if !isSlashCommandToken(val) {
 		return nil, false
 	}
 	return matchSlashActions(val), true
@@ -321,11 +389,12 @@ func (tv *ThreadViewModel) submitComposer(followUp bool) tea.Cmd {
 	if len(images) == 0 && strings.HasPrefix(body, "/") {
 		fields := strings.Fields(body)
 		rawCmd := fields[0]
-		if !strings.HasPrefix(rawCmd, "/skill:") {
+		if isSlashCommandToken(rawCmd) {
 			cmd := strings.ToLower(rawCmd)
 			return func() tea.Msg { return SlashCommandMsg{Command: cmd, Raw: rawCmd} }
 		}
 	}
+	tv.recordHistory(body)
 	tv.atBottom = true
 	return func() tea.Msg { return SubmitPromptMsg{Text: body, FollowUp: followUp, Images: images} }
 }
@@ -358,7 +427,9 @@ func (tv ThreadViewModel) Update(msg tea.Msg, store *Store, focused bool) (Threa
 		if matches, open := tv.slashSuggestions(); open {
 			switch m.String() {
 			case "esc":
-				tv.ClearComposer()
+				// Dismiss the popup without deleting the user's draft (matching v1).
+				tv.slashDismissed = true
+				tv.slashCursor = 0
 				return tv, nil
 			case "up":
 				if tv.slashCursor > 0 {
@@ -420,11 +491,7 @@ func (tv ThreadViewModel) Update(msg tea.Msg, store *Store, focused bool) (Threa
 			tv.atBottom = true
 			return tv, nil
 		case key.Matches(m, tv.composerKeys.Stop):
-			if !tv.ComposerEmpty() {
-				tv.ClearComposer()
-				tv.stopArmedAt = time.Time{}
-				return tv, nil
-			}
+			// Never wipe the user's draft on Esc (matching v1); arm 2-step Stop only while running.
 			if store.IsRunning() {
 				now := time.Now()
 				if !tv.stopArmedAt.IsZero() && now.Sub(tv.stopArmedAt) <= stopConfirmSpan {
@@ -435,9 +502,26 @@ func (tv ThreadViewModel) Update(msg tea.Msg, store *Store, focused bool) (Threa
 				return tv, nil
 			}
 			return tv, nil
+		case m.String() == "up":
+			// Recall older prompt history when on the first line of the composer.
+			if tv.composer.Line() == 0 && tv.recallHistory(-1) {
+				return tv, nil
+			}
+		case m.String() == "down":
+			// Recall newer prompt history when on the last line of the composer.
+			if tv.composer.Line() == tv.composer.LineCount()-1 && tv.recallHistory(1) {
+				return tv, nil
+			}
 		case m.String() == "alt+enter":
 			return tv, tv.submitComposer(true)
 		case key.Matches(m, tv.composerKeys.Send):
+			// Trailing "\" + Enter inserts a newline on terminals without enhanced key reporting.
+			if val := tv.composer.Value(); strings.HasSuffix(val, `\`) && !strings.HasSuffix(val, `\\`) {
+				tv.composer.SetValue(strings.TrimSuffix(val, `\`) + "\n")
+				tv.composer.CursorEnd()
+				tv.resizeInternal()
+				return tv, nil
+			}
 			return tv, tv.submitComposer(false)
 		}
 
@@ -622,11 +706,17 @@ func (b *collapsedBurst) renderLines(pal *theme.Palette, bodyWidth int, expanded
 	} else if b.commands > 1 {
 		parts = append(parts, fmt.Sprintf("ran %d cmds", b.commands))
 	}
-	if b.other > 0 {
+	if b.other == 1 {
+		parts = append(parts, "1 tool")
+	} else if b.other > 1 {
 		parts = append(parts, fmt.Sprintf("%d tools", b.other))
 	}
 	if len(parts) == 0 {
-		parts = append(parts, fmt.Sprintf("%d tools", b.count))
+		if b.count == 1 {
+			parts = append(parts, "1 tool")
+		} else {
+			parts = append(parts, fmt.Sprintf("%d tools", b.count))
+		}
 	}
 	arrow := "▸ "
 	if expanded {
@@ -663,7 +753,12 @@ func (b *collapsedBurst) renderLines(pal *theme.Palette, bodyWidth int, expanded
 
 func (tv *ThreadViewModel) buildTranscriptLines(store *Store, entries []sdk.Entry, pal *theme.Palette) []string {
 	bodyW := max(10, tv.width-3) // 2-cell left margin + 1 right margin
-	md := markdown.Renderer{Palette: pal}
+	if tv.lastCacheWidth != 0 && tv.lastCacheWidth != bodyW {
+		// Evict stale-width entries so resizes never grow the cache unboundedly.
+		clear(tv.cache)
+	}
+	tv.lastCacheWidth = bodyW
+	md := markdown.Renderer{Palette: pal, Workspace: store.FocusedWorkspaceCWD()}
 
 	if len(entries) == 0 && (store.ActiveState == nil || store.ActiveState.Streaming == nil) {
 		wsName := store.ActiveWorkspaceName()
@@ -1106,8 +1201,6 @@ func (tv *ThreadViewModel) ViewLines(store *Store, pal *theme.Palette, focus Foc
 	lines = append(lines, tv.renderComposer(store, pal)...)
 
 	// 5. Bottom footer bar with matching horizontal rule above it (rail focus only).
-	inputCount, _, _ := store.AttentionCounts()
-	tv.composerKeys.ShowNextInputHint = inputCount > 0
 	if tv.footerRows() > 0 {
 		lines = append(lines, tv.RenderFooterRule(pal, tv.width))
 		lines = append(lines, tv.RenderFooter(pal, focus, tv.width))
@@ -1385,6 +1478,9 @@ func joinLeftRightRule(left, right string, width int, pal *theme.Palette) string
 		return text.Fit(right, width)
 	}
 	maxLeft := width - rw
+	if left != "" && right != "" && maxLeft > 1 {
+		maxLeft-- // always preserve at least 1 cell gap between left and right
+	}
 	lw := text.Width(left)
 	if lw > maxLeft {
 		left = text.Truncate(left, maxLeft)
@@ -1456,7 +1552,7 @@ func (tv *ThreadViewModel) RenderFooter(pal *theme.Palette, focus FocusZone, wid
 }
 
 // RenderFullHelp renders the expanded key binding overlay using bubbles/help,
-// including a matching bottom footer bar with horizontal rule.
+// falling back to stacked rows on narrow viewports so no bindings clip behind "…".
 func (tv *ThreadViewModel) RenderFullHelp(pal *theme.Palette, focus FocusZone, width int) []string {
 	tv.SyncTheme(pal)
 	var km help.KeyMap = tv.composerKeys
@@ -1465,10 +1561,28 @@ func (tv *ThreadViewModel) RenderFullHelp(pal *theme.Palette, focus FocusZone, w
 		km = tv.railKeys
 		title = "Rail keys"
 	}
-	tv.help.ShowAll = true
-	tv.help.SetWidth(max(1, width-4))
-	body := strings.Split(tv.help.View(km), "\n")
-	tv.help.ShowAll = false
+	var body []string
+	if width >= 100 {
+		tv.help.ShowAll = true
+		tv.help.SetWidth(max(1, width-4))
+		body = strings.Split(tv.help.View(km), "\n")
+		tv.help.ShowAll = false
+	} else {
+		// Stack groups vertically on narrow screens so every key stays visible.
+		for _, grp := range km.FullHelp() {
+			var parts []string
+			for _, b := range grp {
+				h := b.Help()
+				if h.Key == "" {
+					continue
+				}
+				parts = append(parts, pal.Ink(theme.RoleControl, h.Key)+" "+pal.Ink(theme.RoleQuiet, h.Desc))
+			}
+			if len(parts) > 0 {
+				body = append(body, text.Wrap(strings.Join(parts, "  "), max(12, width-4))...)
+			}
+		}
+	}
 
 	tv.help.SetWidth(max(1, width-2))
 	footer := text.Fit(" "+tv.help.View(tv.helpKeys), width)

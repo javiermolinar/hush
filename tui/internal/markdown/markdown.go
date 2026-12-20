@@ -1,8 +1,11 @@
 package markdown
 
 import (
+	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/javiermolinar/hush/tui/internal/syntax"
@@ -17,9 +20,16 @@ import (
 
 var parser = goldmark.New(goldmark.WithExtensions(gfm.Table, gfm.Strikethrough, gfm.TaskList))
 
+const (
+	oscLinkStart = "\x1b]8;"
+	oscLinkEnd   = "\x1b]8;;\x1b\\"
+	oscST        = "\x1b\\"
+)
+
 // Renderer renders GFM Markdown and syntax-highlighted code blocks using a shared Palette.
 type Renderer struct {
-	Palette *theme.Palette
+	Palette   *theme.Palette
+	Workspace string // optional absolute workspace root for validated file:// OSC 8 links
 }
 
 // Render lays out Markdown source to lines bounded by width cells.
@@ -169,19 +179,37 @@ func (d *doc) inline(n ast.Node) string {
 			s = text.SafeText(string(v.Value))
 		case *ast.CodeSpan:
 			s = strings.TrimSpace(strings.ReplaceAll(d.inline(v), "\n", " "))
+			if !d.quiet && s != "" && !strings.ContainsAny(s, " \t") && (strings.ContainsRune(s, '/') || filepath.Ext(s) != "") {
+				if params, uri := fileLink(d.r.Workspace, s); uri != "" {
+					s = d.hyperlink(s, params, uri, true)
+					break
+				}
+			}
 			if !d.quiet && s != "" && d.r.Palette != nil && d.r.Palette.SoftInk != "" {
 				s = theme.Surface(s, d.r.Palette.SoftInk)
 			}
 		case *ast.Link:
 			s = d.inline(v)
-			if !d.quiet {
+			params, uri, isPath := markdownLink(d.r.Workspace, string(v.Destination))
+			if uri != "" {
+				s = d.hyperlink(s, params, uri, isPath)
+			} else if !d.quiet {
 				s = d.ink(theme.RoleLink, s)
 			}
 		case *ast.Image:
 			s = "▣ " + d.inline(v)
+			if params, uri, isPath := markdownLink(d.r.Workspace, string(v.Destination)); uri != "" {
+				s = d.hyperlink(s, params, uri, isPath)
+			}
 		case *ast.AutoLink:
 			s = text.SafeText(string(v.Label(d.src)))
-			if !d.quiet {
+			dest := string(v.URL(d.src))
+			if v.AutoLinkType == ast.AutoLinkEmail && !strings.HasPrefix(dest, "mailto:") {
+				dest = "mailto:" + dest
+			}
+			if u := safeURL(dest); u != "" {
+				s = d.hyperlink(s, "", u, false)
+			} else if !d.quiet {
 				s = d.ink(theme.RoleLink, s)
 			}
 		case *ast.Emphasis:
@@ -368,4 +396,102 @@ func (d *doc) diffRows(s string, w int) []string {
 		rows[i] = d.ink(role, r)
 	}
 	return rows
+}
+
+func (d *doc) hyperlink(label, params, uri string, isPath bool) string {
+	if uri == "" || label == "" {
+		return label
+	}
+	styled := label
+	if !d.quiet {
+		styled = d.ink(theme.RoleLink, styled)
+		if isPath {
+			styled = theme.PathUnderline.Paint(styled)
+		} else {
+			styled = theme.LinkUnderline.Paint(styled)
+		}
+	}
+	return oscLinkStart + params + ";" + uri + oscST + styled + oscLinkEnd
+}
+
+func hasControl(s string) bool {
+	return strings.IndexFunc(s, unicode.IsControl) >= 0
+}
+
+func safeURL(raw string) string {
+	if raw == "" || len(raw) > 8192 || hasControl(raw) || strings.Contains(raw, "\\") {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil {
+		return ""
+	}
+	switch u.Scheme {
+	case "http", "https":
+		if u.Hostname() == "" || u.Opaque != "" {
+			return ""
+		}
+	case "mailto":
+		if u.Opaque == "" && u.Path == "" {
+			return ""
+		}
+	default:
+		return ""
+	}
+	if hasControl(u.Path) || hasControl(u.Fragment) || hasControl(u.Opaque) {
+		return ""
+	}
+	return u.String()
+}
+
+func fileLink(workspace, raw string) (string, string) {
+	if !filepath.IsAbs(workspace) || raw == "" || hasControl(raw) || len(raw) > 4096 || strings.Contains(raw, "://") {
+		return "", ""
+	}
+	line := 0
+	if idx := strings.LastIndexByte(raw, ':'); idx > 0 {
+		if n, err := strconv.Atoi(raw[idx+1:]); err == nil && n > 0 {
+			line = n
+			raw = raw[:idx]
+		}
+	}
+	p := raw
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(workspace, p)
+	}
+	p = filepath.Clean(p)
+	rel, err := filepath.Rel(workspace, p)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", ""
+	}
+	u := (&url.URL{Scheme: "file", Path: filepath.ToSlash(p)}).String()
+	params := ""
+	if line > 0 {
+		params = "line=" + strconv.Itoa(line)
+	}
+	return params, u
+}
+
+func markdownLink(workspace, dest string) (string, string, bool) {
+	if u := safeURL(dest); u != "" {
+		return "", u, false
+	}
+	if strings.ContainsAny(dest, "?\x00") {
+		return "", "", false
+	}
+	if u, err := url.PathUnescape(dest); err == nil {
+		dest = u
+	}
+	if idx := strings.IndexByte(dest, ':'); idx >= 0 {
+		// Allow only a trailing ":<positive line number>" suffix on file paths;
+		// reject all other schemes (javascript:, data:, etc.).
+		if idx != strings.LastIndexByte(dest, ':') {
+			return "", "", false
+		}
+		if n, err := strconv.Atoi(dest[idx+1:]); err != nil || n <= 0 {
+			return "", "", false
+		}
+	}
+	params, uri := fileLink(workspace, dest)
+	return params, uri, uri != ""
 }

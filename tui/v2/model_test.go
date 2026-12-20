@@ -705,11 +705,16 @@ func TestPerMessageRenderCachePreservedAcrossStreaming(t *testing.T) {
 		t.Fatalf("expected historical cache size %d unchanged during streaming, got %d", initialCacheSize, len(m.threadView.cache))
 	}
 
-	// Resizing invalidates/adds entries for the new width cleanly.
+	// Resizing evicts stale-width entries so the cache stays bounded while caching the new width.
 	m.Update(tea.WindowSizeMsg{Width: 160, Height: 30})
 	_ = m.View()
-	if len(m.threadView.cache) <= initialCacheSize {
-		t.Fatalf("expected new width to cache resized entries, got %d", len(m.threadView.cache))
+	if len(m.threadView.cache) != initialCacheSize {
+		t.Fatalf("expected cache evicted to bounded size %d on resize, got %d", initialCacheSize, len(m.threadView.cache))
+	}
+	for k := range m.threadView.cache {
+		if k.width != m.mainWidth()-3 {
+			t.Fatalf("expected resized cache entry width %d, got %d", m.mainWidth()-3, k.width)
+		}
 	}
 }
 

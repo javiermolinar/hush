@@ -58,8 +58,9 @@ var defaultPaletteActions = []paletteAction{
 	{id: "quit", slash: "/quit", aliases: []string{"/q", "/exit"}, title: "Quit Hush", keys: "ctrl+c"},
 }
 
-// matchSlashActions ranks exact matches first, then slash/alias prefix matches,
-// then substring matches against command name and description.
+// matchSlashActions ranks exact matches first, then slash/alias prefix matches.
+// It falls back to title/key substring matches only when no command name matches
+// by prefix, so typing "/th" returns only /threads, /thinking, and /theme.
 func matchSlashActions(query string) []paletteAction {
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" || q == "/" {
@@ -93,11 +94,13 @@ func matchSlashActions(query string) []paletteAction {
 			sub = append(sub, a)
 		}
 	}
-	out := make([]paletteAction, 0, len(exact)+len(prefix)+len(sub))
-	out = append(out, exact...)
-	out = append(out, prefix...)
-	out = append(out, sub...)
-	return out
+	if len(exact) > 0 || len(prefix) > 0 {
+		out := make([]paletteAction, 0, len(exact)+len(prefix))
+		out = append(out, exact...)
+		out = append(out, prefix...)
+		return out
+	}
+	return sub
 }
 
 var allThinkingLevels = []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
@@ -186,10 +189,13 @@ func (o *OverlayModel) OpenModelPicker(defaultScope bool) {
 	o.catalogErr = ""
 }
 
-func (o *OverlayModel) OpenThinkingPicker(defaultScope bool) {
+func (o *OverlayModel) OpenThinkingPicker(curLevel string, defaultScope bool) {
 	o.Close()
 	o.kind = OverlayThinkingPicker
 	o.settingsDefault = defaultScope
+	if idx := slices.Index(allThinkingLevels, curLevel); idx >= 0 {
+		o.cursor = idx
+	}
 }
 
 func (o *OverlayModel) OpenSettings() {
@@ -436,7 +442,7 @@ func (o OverlayModel) buildThreadTree(store *Store) []threadTreeRow {
 	q := strings.ToLower(strings.TrimSpace(o.query))
 	filtering := q != ""
 
-	// Order workspaces: focused workspace first, then by most recent thread activity.
+	// Preserve the exact workspace order used by the rail so both surfaces stay consistent.
 	workspaces := make([]*Workspace, 0, len(store.Workspaces))
 	for _, ws := range store.Workspaces {
 		if o.threadsThisWSOnly && ws.ID != store.FocusedWorkspaceID {
@@ -444,24 +450,6 @@ func (o OverlayModel) buildThreadTree(store *Store) []threadTreeRow {
 		}
 		workspaces = append(workspaces, ws)
 	}
-	slices.SortStableFunc(workspaces, func(a, b *Workspace) int {
-		aF := a.ID == store.FocusedWorkspaceID
-		bF := b.ID == store.FocusedWorkspaceID
-		if aF != bF {
-			if aF {
-				return -1
-			}
-			return 1
-		}
-		la, lb := store.workspaceLastMS(a), store.workspaceLastMS(b)
-		if la != lb {
-			if la > lb {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
-	})
 
 	var rows []threadTreeRow
 	for _, ws := range workspaces {
@@ -945,8 +933,13 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 					label += " · current"
 				}
 				status := ""
-				if info.Status != "" && info.Status != "done" && info.Status != "idle" {
-					status = pal.Ink(theme.RoleQuiet, info.Status)
+				switch att {
+				case AttentionInput:
+					status = pal.Ink(theme.RoleWarning, "input")
+				case AttentionRunning:
+					status = pal.Ink(theme.RoleWarning, "running")
+				case AttentionUnread:
+					status = pal.Ink(theme.RoleSuccess, "new")
 				}
 				return "  " + glyph + " " + label, status
 			}

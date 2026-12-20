@@ -28,9 +28,6 @@ type ComposerKeys struct {
 	Stop          key.Binding
 	Help          key.Binding
 	Quit          key.Binding
-
-	// ShowNextInputHint controls whether ctrl+j is advertised in the compact footer.
-	ShowNextInputHint bool
 }
 
 // DefaultComposerKeys constructs the composer keymap. railKey overrides the
@@ -41,7 +38,7 @@ func DefaultComposerKeys(railKey string) ComposerKeys {
 	}
 	return ComposerKeys{
 		Send:          key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "send")),
-		Newline:       key.NewBinding(key.WithKeys("shift+enter"), key.WithHelp("shift+enter", "newline")),
+		Newline:       key.NewBinding(key.WithKeys("shift+enter", "ctrl+enter", "alt+j"), key.WithHelp("shift+enter / \\+↵", "newline")),
 		FocusRail:     key.NewBinding(key.WithKeys(railKey), key.WithHelp(railKey, "rail")),
 		OpenThreads:   key.NewBinding(key.WithKeys("ctrl+t"), key.WithHelp("ctrl+t", "threads")),
 		OpenPlans:     key.NewBinding(key.WithKeys("ctrl+p"), key.WithHelp("ctrl+p", "plans")),
@@ -66,9 +63,6 @@ func DefaultComposerKeys(railKey string) ComposerKeys {
 }
 
 func (k ComposerKeys) ShortHelp() []key.Binding {
-	if k.ShowNextInputHint {
-		return []key.Binding{k.FocusRail, k.NewThread, k.NextInput, k.Send, k.Help}
-	}
 	return []key.Binding{k.FocusRail, k.NewThread, k.Send, k.Help}
 }
 

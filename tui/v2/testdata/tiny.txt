@@ -16,5 +16,5 @@
                                                   
                                                   
                                                   
- ● Think…claude-opus-4 max  ctx 31%  ±2 +195 -126 
+ ● Thin… claude-opus-4 max  ctx 31%  ±2 +195 -126 
  steer › Message…                                 

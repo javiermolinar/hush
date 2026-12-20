@@ -83,6 +83,7 @@ type Options struct {
 	PlusSelectedOnly          bool   // show "+" new-thread affordance only on the selected rail row
 	AutoOpenRunningSections   bool   // auto-open Plans/Agents rail sections when one starts running
 	StripPlanAlways           bool   // show an open plan on narrow strip line 2 even when none is running
+	NoSaveTheme               bool   // skip writing ~/.hush/theme and ~/.hush/fills (used in tests)
 	CopyText                  func(string) error
 }
 
@@ -114,9 +115,11 @@ type Model struct {
 	cKeys      ComposerKeys
 	rKeys      RailKeys
 
-	showHelp      bool
-	leaderPending string // "", "ctrl+x", or "ctrl+x i"
-	now           time.Time
+	showHelp          bool
+	leaderPending     string // "", "ctrl+x", or "ctrl+x i"
+	detailsOverridden bool   // true after explicit Ctrl+O so /config load does not reset it
+	disambiguated     bool   // true when terminal reports KeyboardEnhancementsMsg
+	now               time.Time
 
 	nextToken         uint64
 	dirSeq            uint64
@@ -682,6 +685,7 @@ func (m *Model) applyThinkingCmd(msg ApplyThinkingMsg) tea.Cmd {
 func (m *Model) applyReasoningCmd(mode sdk.ReasoningMode) tea.Cmd {
 	b := m.backend
 	ctx := m.ctx
+	m.detailsOverridden = false
 	m.threadView.SetShowReasoning(mode == sdk.ReasoningExpanded)
 	if b == nil {
 		m.store.Notice = "Reasoning: " + string(mode)
@@ -716,6 +720,7 @@ func (m *Model) executeAction(id string) tea.Cmd {
 	m.overlay.Close()
 	m.showHelp = false
 	m.leaderPending = ""
+	m.store.Notice = ""
 	switch id {
 	case "threads":
 		m.overlay.OpenThreadSwitcher(m.store)
@@ -734,7 +739,7 @@ func (m *Model) executeAction(id string) tea.Cmd {
 	case "load-catalog":
 		return m.loadCatalogCmd()
 	case "thinking":
-		m.overlay.OpenThinkingPicker(false)
+		m.overlay.OpenThinkingPicker(currentThinking(m.store, m.overlay.settings, false), false)
 		return m.setFocus(FocusComposer)
 	case "config":
 		m.overlay.OpenSettings()
@@ -743,10 +748,13 @@ func (m *Model) executeAction(id string) tea.Cmd {
 		m.overlay.OpenThemePicker(m.activeTheme, m.fills)
 		return m.setFocus(FocusComposer)
 	case "agents":
-		m.store.AgentsSectionExpanded = true
+		m.store.AgentsSectionExpanded = !m.store.AgentsSectionExpanded
 		m.rail.Sync(m.store)
-		m.rail.FocusByKey("sec:agents")
-		return m.setFocus(FocusRail)
+		if m.store.AgentsSectionExpanded {
+			m.rail.FocusByKey("sec:agents")
+			return m.setFocus(FocusRail)
+		}
+		return nil
 	case "usage":
 		u := m.store.SpendUsage()
 		summary := fmt.Sprintf("Usage: %s · %s", FormatTokens(u.TotalTokens), FormatCost(u.CostUSD))
@@ -767,6 +775,7 @@ func (m *Model) executeAction(id string) tea.Cmd {
 		return m.createThreadCmd(wsID, cwd, "")
 	case "details":
 		next := !m.threadView.ShowReasoning()
+		m.detailsOverridden = true
 		m.threadView.SetShowReasoning(next)
 		if next {
 			m.store.Notice = "Thinking & tool details expanded"
@@ -991,6 +1000,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	switch msg := msg.(type) {
+	case tea.KeyboardEnhancementsMsg:
+		m.disambiguated = msg.SupportsKeyDisambiguation()
+		return m, nil
+
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -1305,7 +1318,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case settingsLoadedMsg:
 		m.overlay.SetSettings(msg.settings, msg.err)
-		if msg.err == nil {
+		if msg.err == nil && !m.detailsOverridden {
 			m.threadView.SetShowReasoning(msg.settings.Reasoning == sdk.ReasoningExpanded)
 		}
 		return m, nil
@@ -1374,6 +1387,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.threadView.SyncTheme(&m.palette)
 		m.store.Notice = "Theme: " + m.activeTheme.Name + " (" + string(m.fills) + " fills)"
 		m.store.NoticeRole = theme.RoleQuiet
+		if !m.opts.NoSaveTheme {
+			if err := theme.SaveSelection(m.activeTheme.Name, m.fills); err != nil {
+				m.store.Notice = "Theme applied (save failed: " + text.OneLine(err.Error()) + ")"
+				m.store.NoticeRole = theme.RoleWarning
+			}
+		}
 		return m, nil
 
 	// Child-to-root intents.
@@ -1606,6 +1625,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// Global keyboard handling before delegating to focused child.
 	case tea.KeyPressMsg:
 		if key.Matches(msg, m.cKeys.Quit) {
+			// Match v1: close overlays/help or clear non-empty draft before quitting.
+			if m.showHelp {
+				m.showHelp = false
+				return m, nil
+			}
+			if m.overlay.Active() {
+				m.overlay.Close()
+				return m, nil
+			}
+			if m.focus == FocusComposer && m.mainMode == MainThread && !m.threadView.ComposerEmpty() {
+				m.threadView.ClearComposer()
+				m.store.Notice = "Draft cleared · ctrl+c again to quit"
+				m.store.NoticeRole = theme.RoleQuiet
+				return m, nil
+			}
 			return m, tea.Quit
 		}
 		if msg.String() == "ctrl+d" && m.focus == FocusComposer && m.threadView.ComposerEmpty() {

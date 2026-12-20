@@ -108,6 +108,7 @@ func newGoldenFixtureModel(t *testing.T, opts Options) (*Model, *fakeBackend) {
 	if opts.CWD == "" {
 		opts.CWD = "/work/hush"
 	}
+	opts.NoSaveTheme = true
 	m := New(context.Background(), fb, opts)
 	m.now = t0
 	m.Update(helloMsg{hello: sdk.Hello{Version: 1, Epoch: "e1"}})
@@ -505,9 +506,20 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 		if got := m.threadView.composer.Value(); got != "/model" {
 			t.Fatalf("expected Tab completion '/model', got %q", got)
 		}
+		// Esc dismisses slash popup while preserving the draft (H3), and Ctrl+C clears draft without quitting (M1).
 		m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+		if m.threadView.composer.Value() != "/model" {
+			t.Fatalf("expected Esc to dismiss popup without wiping draft, got %q", m.threadView.composer.Value())
+		}
+		if _, open := m.threadView.slashSuggestions(); open {
+			t.Fatal("expected slash popup dismissed after Esc")
+		}
+		_, ccCmd := m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+		if ccCmd != nil {
+			t.Fatal("expected first Ctrl+C with non-empty draft to clear draft rather than quit")
+		}
 		if !m.threadView.ComposerEmpty() {
-			t.Fatal("expected Esc to dismiss slash popup and clear composer")
+			t.Fatal("expected Ctrl+C to clear composer draft")
 		}
 
 		// Switch to thread 1 (which has a tool burst "edit client.go") and add a thinking block;
@@ -692,5 +704,123 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 			t.Fatalf("expected nil cursor when rail focused, got %#v", vRail.Cursor)
 		}
 		m.setFocus(FocusComposer)
+	})
+
+	t.Run("opus_review_fixes_H1_to_L9", func(t *testing.T) {
+		m, fb := newGoldenFixtureModel(t, Options{})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+
+		// H1: trailing "\" + Enter inserts a newline instead of submitting.
+		m.threadView.composer.SetValue(`line1\`)
+		_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		if cmd != nil {
+			t.Fatal("expected trailing backslash + Enter not to submit")
+		}
+		if got := m.threadView.composer.Value(); got != "line1\n" {
+			t.Fatalf("expected newline inserted, got %q", got)
+		}
+		m.threadView.ClearComposer()
+
+		// H2: absolute path prompt does NOT open slash popup and submits as normal prompt.
+		m.threadView.composer.SetValue("/Users/x/file.go check this")
+		if _, open := m.threadView.slashSuggestions(); open {
+			t.Fatal("absolute path must not open slash popup")
+		}
+		_, pathCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		drainCmds(t, m, pathCmd, 3)
+		if len(fb.submitted) != 1 || fb.submitted[0].Text != "/Users/x/file.go check this" {
+			t.Fatalf("expected path-prefixed prompt submitted normally, got %#v", fb.submitted)
+		}
+
+		// M5: Up recalls prompt history, Down returns to scratch draft.
+		m.threadView.composer.SetValue("scratch")
+		m.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+		if got := m.threadView.composer.Value(); got != "/Users/x/file.go check this" {
+			t.Fatalf("expected Up to recall previous prompt, got %q", got)
+		}
+		m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+		if got := m.threadView.composer.Value(); got != "scratch" {
+			t.Fatalf("expected Down to restore scratch draft, got %q", got)
+		}
+		// H3: Esc without popup must NOT clear the draft.
+		m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+		if got := m.threadView.composer.Value(); got != "scratch" {
+			t.Fatalf("expected Esc not to delete draft, got %q", got)
+		}
+		m.threadView.ClearComposer()
+
+		// M2: Ctrl+O details toggle is preserved when opening /config.
+		m.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+		if !m.threadView.ShowReasoning() {
+			t.Fatal("expected Ctrl+O to enable details")
+		}
+		_, cfgCmd := m.Update(SlashCommandMsg{Command: "/config", Raw: "/config"})
+		drainCmds(t, m, cfgCmd, 3)
+		if !m.threadView.ShowReasoning() {
+			t.Fatal("expected /config load not to reset explicit Ctrl+O details toggle")
+		}
+		m.overlay.Close()
+
+		// M3: Shift+Tab opens thinking picker positioned on current level ("max"), not "off".
+		m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+		if got := allThinkingLevels[m.overlay.cursor]; got != "max" {
+			t.Fatalf("expected thinking picker cursor on 'max', got %q", got)
+		}
+		m.overlay.Close()
+
+		// M6: Agent log renders Markdown instead of raw syntax.
+		fb.subagents["3"] = []sdk.Subagent{{
+			ID: "702", Title: "reviewer", CWD: "/work/hush", Status: "ok",
+			Text: "→ read model.go\n### Changed files\n**Layout A** looks good",
+		}}
+		m.store.ApplySubagents("3", sdk.SubagentUpdate{Workers: fb.subagents["3"]}, m.now)
+		m.mainMode = MainAgentLog
+		m.agentLog.Open("702", "")
+		agentPlain := ansi.Strip(m.View().Content)
+		if strings.Contains(agentPlain, "###") || strings.Contains(agentPlain, "**") {
+			t.Fatalf("expected Markdown rendered in agent log without raw markers:\n%s", agentPlain)
+		}
+		if !strings.Contains(agentPlain, "Changed files") || !strings.Contains(agentPlain, "Layout A") {
+			t.Fatalf("expected rendered prose in agent log:\n%s", agentPlain)
+		}
+		m.closeSubViews()
+
+		// L1: singular "1 tool" grammar.
+		b := collapsedBurst{other: 1, count: 1}
+		if got := ansi.Strip(b.renderLines(&m.palette, 60, false)[0]); !strings.Contains(got, "1 tool") || strings.Contains(got, "1 tools") {
+			t.Fatalf("expected singular '1 tool', got %q", got)
+		}
+
+		// L2: Ctrl+X p clears leader notice.
+		m.Update(tea.KeyPressMsg{Code: 'x', Mod: tea.ModCtrl})
+		m.Update(tea.KeyPressMsg{Text: "p", Code: 'p'})
+		if m.store.Notice != "" {
+			t.Fatalf("expected leader notice cleared after Ctrl+X p, got %q", m.store.Notice)
+		}
+		m.overlay.Close()
+
+		// L5: narrow full help shows all keys including ctrl+c without clipping behind "…".
+		narrowHelp := ansi.Strip(strings.Join(m.threadView.RenderFullHelp(&m.palette, FocusComposer, 80), "\n"))
+		if !strings.Contains(narrowHelp, "ctrl+c") || !strings.Contains(narrowHelp, "pgup") {
+			t.Fatalf("expected narrow full help to include all bindings without clipping:\n%s", narrowHelp)
+		}
+
+		// L6: /agents toggles AgentsSectionExpanded.
+		m.store.AgentsSectionExpanded = false
+		m.Update(SlashCommandMsg{Command: "/agents", Raw: "/agents"})
+		if !m.store.AgentsSectionExpanded {
+			t.Fatal("expected first /agents to open AGENTS section")
+		}
+		m.Update(SlashCommandMsg{Command: "/agents", Raw: "/agents"})
+		if m.store.AgentsSectionExpanded {
+			t.Fatal("expected second /agents to close AGENTS section")
+		}
+
+		// L7: /th matches only /threads, /thinking, /theme (not /config or /details).
+		thMatches := matchSlashActions("/th")
+		if len(thMatches) != 3 {
+			t.Fatalf("expected exactly 3 prefix matches for /th, got %#v", thMatches)
+		}
 	})
 }

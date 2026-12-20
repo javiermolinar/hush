@@ -17,10 +17,10 @@
      +4 pending           │                                              │                                                                  
    other · running        │                                              │                                                                  
    ◐ Infinite Can… canvas │                                              │                                                                  
+     +1 other open        │                                              │                                                                  
    17 closed · ctrl+p     │                                              │                                                                  
 ──────────────────────────│                                              │                                                                  
  ▸ AGENTS             ◐ 1 │                                              │                                                                  
-                          │                                              │                                                                  
                           │                                              │                                                                  
                           │                                              │                                                                  
                           │                                              │                                                                  

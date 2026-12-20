@@ -14,6 +14,7 @@ import (
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"github.com/javiermolinar/hush/sdk"
+	"github.com/javiermolinar/hush/tui/internal/markdown"
 	"github.com/javiermolinar/hush/tui/internal/text"
 	"github.com/javiermolinar/hush/tui/internal/theme"
 )
@@ -663,13 +664,23 @@ func renderWorkerTailLines(w sdk.Subagent, pal *theme.Palette, width, maxLines i
 		return []string{text.Fit(" "+pal.Ink(theme.RoleLive, "● "+text.OneLine(w.Status)+elapsed), width)}
 	}
 
+	md := markdown.Renderer{Palette: pal, Workspace: w.CWD}
+	var proseBuf []string
+	flushProse := func() {
+		if len(proseBuf) == 0 {
+			return
+		}
+		rendered := md.Render(strings.Join(proseBuf, "\n"), max(6, bodyW-2), false)
+		for _, wl := range rendered {
+			all = append(all, text.Fit(" "+pal.Ink(theme.RoleAccent, "│ ")+wl, width))
+		}
+		proseBuf = proseBuf[:0]
+	}
+
 	for line := range strings.SplitSeq(text.SafeText(raw), "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			all = append(all, text.Spaces(width))
-			continue
-		}
 		if strings.HasPrefix(trimmed, "→ ") {
+			flushProse()
 			toolLine := "▸ " + strings.TrimPrefix(trimmed, "→ ")
 			role := theme.RoleQuiet
 			if strings.HasSuffix(trimmed, "· failed") {
@@ -678,10 +689,9 @@ func renderWorkerTailLines(w sdk.Subagent, pal *theme.Palette, width, maxLines i
 			all = append(all, text.Fit(" "+pal.Ink(role, text.Truncate(toolLine, bodyW)), width))
 			continue
 		}
-		for _, wl := range text.Wrap(pal.Ink(theme.RoleNormal, trimmed), max(6, bodyW-2)) {
-			all = append(all, text.Fit(" "+pal.Ink(theme.RoleAccent, "│ ")+wl, width))
-		}
+		proseBuf = append(proseBuf, line)
 	}
+	flushProse()
 	if len(all) > maxLines {
 		all = all[len(all)-maxLines:]
 	}
@@ -1157,5 +1167,3 @@ func (al *AgentLogModel) ViewLines(store *Store, pal *theme.Palette, width, heig
 	}
 	return lines[:height]
 }
-
-var _ = slices.Contains[[]string, string]

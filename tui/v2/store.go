@@ -69,13 +69,14 @@ type ImageAsset struct {
 
 // RailPlansSummary holds the grouped plan rows rendered inside the rail's PLANS section.
 type RailPlansSummary struct {
-	ThisRunning  []sdk.PlanSummary
-	ThisPartial  []sdk.PlanSummary
-	ThisPending  int
-	OtherRunning []sdk.PlanSummary
-	RunningCount int
-	OpenCount    int
-	ClosedCount  int
+	ThisRunning    []sdk.PlanSummary
+	ThisPartial    []sdk.PlanSummary
+	ThisPending    int
+	OtherRunning   []sdk.PlanSummary
+	OtherOpenCount int
+	RunningCount   int
+	OpenCount      int
+	ClosedCount    int
 }
 
 // ContextMeter describes the active thread's context window occupancy.
@@ -981,6 +982,8 @@ func (s *Store) RailPlans() RailPlansSummary {
 			}
 		} else if p.Running {
 			out.OtherRunning = append(out.OtherRunning, p)
+		} else {
+			out.OtherOpenCount++
 		}
 	}
 	return out
