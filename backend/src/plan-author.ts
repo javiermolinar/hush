@@ -29,6 +29,11 @@ const saveParameters = { type: "object", additionalProperties: false, required: 
 } } as const;
 
 const plainText = (s: string, bytes: number) => s.isWellFormed() && !s.includes("\0") && Buffer.byteLength(s) <= bytes;
+// Go's strings.TrimSpace, which the clients use, also trims U+0085.
+const blank = (s: string) => /^[\s\u0085]*$/u.test(s);
+// Clients reject plan and step titles over 160 code points (sdk/plan.go).
+const titleLimit = 160;
+const titleText = (s: string) => !blank(s) && plainText(s, 4 * titleLimit) && [...s].length <= titleLimit;
 // Match a single character or a bare placeholder, not concise instructions that mention one.
 const placeholderPrompt = /^(?:.|\.{3}|(?:TODO|TBD)[.:]?)$/iu;
 
@@ -39,8 +44,8 @@ function checkSteps(steps: readonly PlanStepDefinition[]) {
     if (!planStepID(step.id) || prior.has(step.id) || step.requires?.some(dep => !prior.has(dep)) ||
         step.requires && new Set(step.requires).size !== step.requires.length)
       return "Step IDs must be unique; prerequisites must appear earlier.";
-    if (!step.title.trim() || !plainText(step.title, 640) || !step.prompt.trim() || !plainText(step.prompt, planPromptBytes))
-      return `Step ${step.id} has invalid text.`;
+    if (!titleText(step.title)) return `Step ${step.id} needs a plain-text title of 1 to ${titleLimit} characters.`;
+    if (blank(step.prompt) || !plainText(step.prompt, planPromptBytes)) return `Step ${step.id} has invalid text.`;
     if (placeholderPrompt.test(step.prompt.trim()))
       return `Step ${step.id} has a placeholder prompt. Describe the outcome and how to verify it.`;
     const d = step.delegate;
@@ -78,7 +83,8 @@ export function planAuthor(directory: (cwd?: string) => string) {
       const draft = args as PlanDraft;
       if (draft.planId !== undefined && (!draft.planId || draft.planId.length > 64)) return failed("Invalid planId.");
       if (draft.baseRevision > planRevisionLimit) return failed("The plan revision limit was reached.");
-      const problem = checkSteps(draft.steps) ?? (draft.title.trim() && plainText(draft.title, 640) ? undefined : "The title has invalid text.");
+      const problem = checkSteps(draft.steps) ??
+        (titleText(draft.title) ? undefined : `The plan needs a plain-text title of 1 to ${titleLimit} characters.`);
       if (problem) return failed(problem);
       try {
         return await api.commit(async tx => {

@@ -24,6 +24,8 @@ const (
 	planStepLimit     = 24
 	planListPageSize  = 48
 	planPromptLimit   = 4096
+	// The backend's plan_report detail limit, which is also a blocked step's reason.
+	planDetailLimit = 500
 )
 
 var planMethods = []string{planList, planGet, planHistory, planClose, planActivity, planRun, planRunInWorktree}
@@ -232,7 +234,7 @@ func planStatus(s string) bool { return s == "pending" || s == "done" || s == "b
 func validOutcomes(outcomes []PlanOutcome, selected []string) bool {
 	seen := make(map[string]bool, len(outcomes))
 	for _, o := range outcomes {
-		if !slices.Contains(selected, o.StepID) || seen[o.StepID] || o.Status != "done" && o.Status != "blocked" || len(o.Detail) > 4*180 {
+		if !slices.Contains(selected, o.StepID) || seen[o.StepID] || o.Status != "done" && o.Status != "blocked" || len(o.Detail) > 4*planDetailLimit {
 			return false
 		}
 		seen[o.StepID] = true
@@ -255,7 +257,7 @@ func (p Plan) valid() bool {
 	done := 0
 	for _, s := range p.Steps {
 		if !planStepID(s.ID) || steps[s.ID] || !goodPlanText(s.Title, 160) || !goodPlanText(s.Prompt, planPromptLimit) || !planStatus(s.Status) ||
-			s.Reason != "" && (s.Status != "blocked" || !goodPlanText(s.Reason, 180)) {
+			s.Reason != "" && (s.Status != "blocked" || !goodPlanText(s.Reason, planDetailLimit)) {
 			return false
 		}
 		for _, dep := range s.Requires {

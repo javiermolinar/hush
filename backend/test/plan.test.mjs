@@ -220,6 +220,43 @@ test("placeholder prompts cannot create or revise plans", { timeout: 20_000 }, a
   }
 });
 
+test("plan and step titles stay within the clients' 160-character limit", { timeout: 20_000 }, async t => {
+  const { boot, config } = await layout(t);
+  let draft;
+  const provider = await planProvider(t, config.agentDir, ({ results }) => results.length ? "Done." : [call("plan_save", draft)]);
+  const connect = await boot({ model: provider.model });
+  const a = await connect();
+  const owner = (await a.rpc("thread.new", {})).id;
+  const save = async (requestId, args) => {
+    draft = args;
+    await ask(a, owner, "Save the plan", requestId);
+    const messages = (await transcript(a, owner)).flatMap(e => e.messages ?? []);
+    return messages.findLast(m => m.role === "toolResult" && m.name === "plan_save");
+  };
+
+  const step = { id: "review", title: "Review", prompt: "Review TODO comments." };
+  const long = "x".repeat(161);
+  const longPlan = await save("long-plan-title", { baseRevision: 0, title: long, steps: [step] });
+  assert.equal(longPlan.isError, true);
+  assert.match(longPlan.blocks[0].text, /^The plan needs a plain-text title of 1 to 160 characters\./);
+  const longStep = await save("long-step-title", { baseRevision: 0, title: "Review", steps: [{ ...step, title: long }] });
+  assert.equal(longStep.isError, true);
+  assert.match(longStep.blocks[0].text, /^Step review needs a plain-text title of 1 to 160 characters\./);
+  // Go's TrimSpace treats U+0085 as space, so the clients would find this title blank.
+  const blankPlan = await save("blank-plan-title", { baseRevision: 0, title: " \u0085 ", steps: [step] });
+  assert.equal(blankPlan.isError, true);
+  assert.match(blankPlan.blocks[0].text, /^The plan needs a plain-text title/);
+  assert.deepEqual((await a.rpc("ext.plan.list", { cwd: config.cwd, page: 0 })).plans, []);
+
+  // Like the clients, the limit counts code points: 160 four-byte characters fit.
+  const wide = "\u{1F642}".repeat(160);
+  const saved = await save("wide-titles", { baseRevision: 0, title: wide, steps: [{ ...step, title: wide }] });
+  assert.equal(saved.isError, false, saved.blocks[0].text);
+  const { plan } = await a.rpc("ext.plan.get", { cwd: config.cwd, planId: savedPlanId(saved.blocks[0].text) });
+  assert.equal(plan.title, wide);
+  assert.equal(plan.steps[0].title, wide);
+});
+
 test("a run works inline steps, delegates a step and frees its steps when it settles", { timeout: 25_000 }, async t => {
   const { boot, stop, config } = await layout(t);
   const gate = Promise.withResolvers(), busy = Promise.withResolvers(), reported = Promise.withResolvers(), finish = Promise.withResolvers();
