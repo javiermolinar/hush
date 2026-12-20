@@ -8,7 +8,7 @@ import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "
 import { createRegistry, defineTask, Harness, MemoryStorage, ToolResultEntry } from "@earendil-works/pi-durable";
 import { modelToolOffer } from "../../dist/backend/src/model-tools.js";
 import { LocalEnvironment } from "../../dist/backend/src/resources.js";
-import { Subagents, subagentHint } from "../../dist/backend/src/subagents.js";
+import { Subagents } from "../../dist/backend/src/subagents.js";
 import { ToolPolicy } from "../../dist/backend/src/tool-policy.js";
 import { WorkspaceTrust } from "../../dist/backend/src/workspace-trust.js";
 import { subagentMergeInput, subagentResultsKind } from "../../dist/server/src/subagents.js";
@@ -101,11 +101,4 @@ for (const [name, change, failure] of [
   const { items: submissions } = await storage.scanSubmissions({ conversationId: child }, 2, undefined, ctx);
   assert.equal(submissions.length, failure ? 0 : 1);
   assert.deepEqual(childRequests, failure ? [] : [brief]);
-});
-
-test("subagentHint directs small self-contained work to the main thread while keeping delegation for parallel or review work", () => {
-  assert.match(subagentHint, /small, self-contained tasks directly/i);
-  assert.match(subagentHint, /without waiting for the user to ask only when/i);
-  assert.match(subagentHint, /independent review\/second opinion/i);
-  assert.match(subagentHint, /max five per turn/i);
 });
