@@ -7,6 +7,7 @@ import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import { LiveDoc } from "@earendil-works/pi-durable";
 import { dial } from "../../server/test/client.mjs";
 import { startBackend } from "../../dist/hush-backend.mjs";
+import { isPermanentProviderError } from "../../dist/backend/src/retry-guard.js";
 
 const ok = frame => { assert.equal(frame.ok, true, JSON.stringify(frame)); return frame.result; };
 const transient = () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 service temporarily unavailable" });
@@ -73,4 +74,62 @@ test("the original submission survives an outage past the old retry limit, with 
   t.mock.timers.tick(120_000);
   for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
   assert.equal(stoppedAttempts, 1, "Stop prevents every later retry");
+});
+
+test("permanent 4xx gateway-wrapped rejections (e.g. 403 guardrail_violation) fail immediately without retrying", { timeout: 10_000 }, async t => {
+  const dir = await mkdtemp("/tmp/hush-retry-perm-");
+  const cwd = join(dir, "project"), agentDir = join(dir, "agent"), privateDir = join(dir, "private");
+  const socket = join(privateDir, "hush.sock");
+  await Promise.all([cwd, agentDir, privateDir].map(path => mkdir(path, { mode: 0o700 })));
+  let app, wire;
+  t.after(async () => {
+    wire?.close();
+    await app?.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  app = await startBackend({ cwd, agentDir, socket, idleMs: 10_000,
+    ephemeral: true, faux: false, model: { provider: "faux", modelId: "faux-1" } });
+  const faux = fauxProvider();
+  app.runtime.setProvider(faux.provider);
+  wire = await dial(socket);
+  ok(await wire.send("hello", { versions: [1], capabilities: { nativeStop: [1] } }));
+  const threadId = String(app.root.id);
+
+  for (const [label, errorMessage] of [
+    ["mistral-403-guardrail", '403: {"message":"Provider returned error","code":403,"metadata":{"raw":"{\\"object\\":\\"error\\",\\"message\\":\\"Request blocked by guardrail policy\\",\\"type\\":\\"guardrail_violation\\"}"}}'],
+    ["openrouter-404-zdr", '404: {"message":"Provider returned error","code":404,"metadata":{"raw":"ZDR violation (guardrail)"}}'],
+    ["openrouter-400-invalid", '400: {"message":"Provider returned error","code":400,"metadata":{"raw":"{\\"error\\":{\\"type\\":\\"invalid_request_error\\",\\"message\\":\\"bad request\\"}}"}}'],
+  ]) {
+    let attempts = 0;
+    faux.setResponses(Array(5).fill(() => {
+      attempts++;
+      return fauxAssistantMessage("", { stopReason: "error", errorMessage });
+    }));
+    const receipt = ok(await wire.send("submit", { threadId, text: label, requestId: label, whenBusy: "reject" }));
+    const sub = await app.harness.submission(Number(receipt.submissionId), context);
+    const result = await sub.wait(context);
+    assert.equal(result.status, "unanswered", label);
+    assert.equal(result.reason, "model_error", label);
+    assert.equal(attempts, 1, `${label} must fail on attempt 1 without retrying`);
+  }
+
+  // Genuine transient 503 inside the same OpenRouter wrapper still retries and recovers.
+  let transientAttempts = 0;
+  faux.setResponses([
+    () => { transientAttempts++; return fauxAssistantMessage("", { stopReason: "error", errorMessage: '503: {"message":"Provider returned error","code":503}' }); },
+    () => { transientAttempts++; return fauxAssistantMessage("Recovered from 503."); },
+  ]);
+  const r503 = ok(await wire.send("submit", { threadId, text: "recover-503", requestId: "recover-503", whenBusy: "reject" }));
+  const s503 = await app.harness.submission(Number(r503.submissionId), context);
+  assert.equal((await s503.wait(context)).status, "done");
+  assert.equal(transientAttempts, 2, "503 wrapped in Provider returned error must still retry");
+
+  // Context overflow 400 must never be misclassified as a permanent rejection (compaction handles it).
+  assert.equal(
+    isPermanentProviderError(fauxAssistantMessage("", {
+      stopReason: "error",
+      errorMessage: '400: {"message":"Provider returned error","code":400,"metadata":{"raw":"This model\'s maximum context length is 128000 tokens"}}',
+    })),
+    false,
+  );
 });

@@ -70,6 +70,7 @@ import { MetricsCollector } from "./metrics-telemetry.js";
 import { MetricsQueryService } from "./metrics-query.js";
 import { channelPrompt, startChannelRuntime, type ChannelAdapter, type ChannelRuntime } from "./channels/index.js";
 import { customizeCodingTools } from "./coding-tools.js";
+import { permanentErrorGuard } from "./retry-guard.js";
 
 const coding: Extension = customizeCodingTools(CodingTools);
 
@@ -232,7 +233,8 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
     const policy = modernStore && trust ? new ToolPolicy(() => h!, trust, cwd => resources.directory(cwd), protectedDirs,
       managedCheckouts(protectedDirs[1]!)) : undefined;
     const paneRouting = policy && !modelIssue ? new PaneRouting(new PaneRoutes()) : undefined;
-    const prompt = resources.extension(() => h, !!trust);
+    const rawPrompt = resources.extension(() => h, !!trust);
+    const prompt: Extension = { ...rawPrompt, hooks: [...rawPrompt.hooks ?? [], permanentErrorGuard()] };
     // Keep the prompt extension name so persisted threads get the same
     // request policy and the new loader without changing their selection.
     const withWorkspaceChanges: Extension = trust ? {
