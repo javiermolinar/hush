@@ -308,7 +308,8 @@ test("a run works inline steps, delegates a step and frees its steps when it set
       if (results.length === 4) return [call("plan_report", { steps: [{ stepId: "restore", status: "done", detail: "Not selected." }] })];
       if (results.length === 5) {
         assert.match(last, /Step restore is not selected in this run/);
-        return [call("plan_report", { steps: [{ stepId: "save", status: "done", detail: "Wrote prefs.txt." }] })];
+        // 616 characters as sent; the outcome keeps "Wrote prefs.txt." once whitespace collapses.
+        return [call("plan_report", { steps: [{ stepId: "save", status: "done", detail: `Wrote\n${" \t".repeat(300)}prefs.txt.` }] })];
       }
       assert.equal(last, "Recorded.");
       return "Saved preferences; the review is still running.";

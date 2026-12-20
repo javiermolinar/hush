@@ -1,7 +1,7 @@
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { planStepID, planStepLimit, planThinkingLevels, type PlanOutcome, type PlanStepDefinition } from "../../server/src/plan.js";
 import { WireError } from "../../server/src/wire.js";
-import { planDetailLimit, planPromptBytes, planRevisionLimit, reportSteps, savePlan, workspacePlan, workspacePlans, type PlanDraft } from "./plan.js";
+import { planPromptBytes, reportSteps, savePlan, workspacePlan, workspacePlans, type PlanDraft } from "./plan.js";
 
 const result = (text: string) => ({ output: [{ type: "text" as const, text }] });
 const failed = (text: string) => ({ ...result(text), isError: true });
@@ -10,19 +10,18 @@ export const isPlanTool = (name: string) => name === readPlanTool || name === sa
 const workspaceUnavailable = "The workspace is not authorized for plans.";
 export const planAuthorHint = "Write each plan step prompt as a self-contained outcome with a check. Set delegate (e.g. { read_only: true }, optional delegate.model) for subagent steps. Done steps stay done; add a new ID to redo work. Saving a plan does not authorize implementation: tell the user to open /plan. Report save conflicts instead of overwriting.";
 
-const stepID = { type: "string" } as const;
-const text = () => ({ type: "string" } as const);
+const str = { type: "string" } as const;
 const saveParameters = { type: "object", additionalProperties: false, required: ["baseRevision", "title", "steps"], properties: {
-  planId: { type: "string" },
-  baseRevision: { type: "integer", minimum: 0 }, title: text(),
+  planId: str,
+  baseRevision: { type: "integer", minimum: 0 }, title: str,
   steps: { type: "array", minItems: 1, items: {
     type: "object", additionalProperties: false, required: ["id", "title", "prompt"], properties: {
-      id: stepID, title: text(), prompt: text(),
-      requires: { type: "array", items: stepID },
+      id: str, title: str, prompt: str,
+      requires: { type: "array", items: str },
       delegate: { type: "object", additionalProperties: false, properties: {
-        read_only: { type: "boolean" }, worktree: { type: "string" },
-        pwd: { type: "string" }, thinking: { type: "string", enum: planThinkingLevels },
-        model: { type: "string" },
+        read_only: { type: "boolean" }, worktree: str,
+        pwd: str, thinking: { type: "string", enum: planThinkingLevels },
+        model: str,
       } },
     },
   } },
@@ -38,7 +37,7 @@ const titleText = (s: string) => !blank(s) && plainText(s, 4 * titleLimit) && [.
 const placeholderPrompt = /^(?:.|\.{3}|(?:TODO|TBD)[.:]?)$/iu;
 
 function checkSteps(steps: readonly PlanStepDefinition[]) {
-  if (!steps.length || steps.length > planStepLimit) return `A plan must have 1 to ${planStepLimit} steps.`;
+  if (steps.length > planStepLimit) return `A plan must have 1 to ${planStepLimit} steps.`;
   const prior = new Set<string>();
   for (const step of steps) {
     if (!planStepID(step.id) || prior.has(step.id) || step.requires?.some(dep => !prior.has(dep)) ||
@@ -61,7 +60,7 @@ function checkSteps(steps: readonly PlanStepDefinition[]) {
 export function planAuthor(directory: (cwd?: string) => string) {
   const read = defineTool({
     name: readPlanTool, description: "Read a workspace plan by planId (or list plans if omitted). Read-only.",
-    parameters: { type: "object", properties: { planId: { type: "string" } }, additionalProperties: false } as const,
+    parameters: { type: "object", properties: { planId: str }, additionalProperties: false } as const,
     callers: ["model"], replay: "safe", outputLimits: { maxBytes: 512 * 1024 },
     async execute({ planId }, api, ctx) {
       if (!api.env) return failed(workspaceUnavailable);
@@ -82,7 +81,6 @@ export function planAuthor(directory: (cwd?: string) => string) {
       if (!api.env) return failed(workspaceUnavailable);
       const draft = args as PlanDraft;
       if (draft.planId !== undefined && (!draft.planId || draft.planId.length > 64)) return failed("Invalid planId.");
-      if (draft.baseRevision > planRevisionLimit) return failed("The plan revision limit was reached.");
       const problem = checkSteps(draft.steps) ??
         (titleText(draft.title) ? undefined : `The plan needs a plain-text title of 1 to ${titleLimit} characters.`);
       if (problem) return failed(problem);
@@ -106,13 +104,13 @@ export function planAuthor(directory: (cwd?: string) => string) {
     parameters: { type: "object", required: ["steps"], additionalProperties: false, properties: { steps: {
       type: "array", minItems: 1, items: {
         type: "object", required: ["stepId", "status", "detail"], additionalProperties: false, properties: {
-          stepId: stepID, status: { type: "string", enum: ["done", "blocked"] }, detail: text(),
+          stepId: str, status: { type: "string", enum: ["done", "blocked"] }, detail: str,
         },
       },
     } } } as const,
     async execute({ steps }: { steps: PlanOutcome[] }, api, ctx) {
-      if (!steps.length || steps.length > planStepLimit || steps.some(s => !s.detail.trim() || s.detail.length > planDetailLimit))
-        return failed(`Report 1 to ${planStepLimit} steps with nonblank details up to ${planDetailLimit} characters.`);
+      // reportSteps rejects blank and over-long details after collapsing whitespace.
+      if (steps.length > planStepLimit) return failed(`Report at most ${planStepLimit} steps.`);
       const problem = await api.commit(tx => reportSteps(tx, api.conversationId, steps), ctx);
       return problem ? failed(problem) : result("Recorded.");
     },
