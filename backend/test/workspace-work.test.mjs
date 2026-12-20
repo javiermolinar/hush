@@ -88,20 +88,23 @@ test("Linux OverlayFS copy-up birth-time changes preserve identity without weake
   });
   const canonical = Buffer.from("/app");
   const realpathOp = async () => canonical;
+  // An execute-only directory can't be opened, so the probe falls back to bracketed lstat and statfs.
+  const executeOnly = async () => { throw Object.assign(new Error("EACCES"), { code: "EACCES" }); };
 
-  assert.equal(directoryBirth(123n, overlayFsMagic, "linux"), 0n);
-  assert.equal(directoryBirth(123n, 0xef53n, "linux"), 123n);
-  assert.equal(directoryBirth(123n, overlayFsMagic, "darwin"), 123n);
+  assert.equal(directoryBirth(123n, overlayFsMagic), 0n);
+  assert.equal(directoryBirth(123n, 0xef53n), 123n);
 
   // Simulated OverlayFS copy-up: lowerdir birthtime -> upperdir birthtime with constant dev/ino.
   const before = await resolveDirectoryIdentity("/app", {
     realpath: realpathOp,
+    open: executeOnly,
     lstat: async () => dirStat(51n, 59137068n, 1000n),
     statfs: async () => ({ type: overlayFsMagic }),
     platform: "linux",
   });
   const after = await resolveDirectoryIdentity("/app", {
     realpath: realpathOp,
+    open: executeOnly,
     lstat: async () => dirStat(51n, 59137068n, 2000n),
     statfs: async () => ({ type: overlayFsMagic }),
     platform: "linux",
@@ -112,6 +115,7 @@ test("Linux OverlayFS copy-up birth-time changes preserve identity without weake
   // Replaced directory on OverlayFS (new inode) still produces a distinct identity.
   const replaced = await resolveDirectoryIdentity("/app", {
     realpath: realpathOp,
+    open: executeOnly,
     lstat: async () => dirStat(51n, 59137069n, 3000n),
     statfs: async () => ({ type: overlayFsMagic }),
     platform: "linux",
@@ -123,6 +127,7 @@ test("Linux OverlayFS copy-up birth-time changes preserve identity without weake
   let calls = 0;
   await assert.rejects(resolveDirectoryIdentity("/app", {
     realpath: realpathOp,
+    open: executeOnly,
     lstat: async () => (++calls === 1 ? dirStat(51n, 59137068n, 1000n) : dirStat(51n, 59137069n, 2000n)),
     statfs: async () => ({ type: overlayFsMagic }),
     platform: "linux",
@@ -131,6 +136,7 @@ test("Linux OverlayFS copy-up birth-time changes preserve identity without weake
   calls = 0;
   await assert.rejects(resolveDirectoryIdentity("/app", {
     realpath: realpathOp,
+    open: executeOnly,
     lstat: async () => (++calls === 1 ? dirStat(51n, 59137068n, 1000n) : dirStat(52n, 59137068n, 2000n)),
     statfs: async () => ({ type: overlayFsMagic }),
     platform: "linux",
@@ -139,6 +145,7 @@ test("Linux OverlayFS copy-up birth-time changes preserve identity without weake
   calls = 0;
   await assert.rejects(resolveDirectoryIdentity("/app", {
     realpath: realpathOp,
+    open: executeOnly,
     lstat: async () => (++calls === 1 ? dirStat(51n, 59137068n, 1000n) : dirStat(51n, 59137068n, 1000n, false)),
     statfs: async () => ({ type: overlayFsMagic }),
     platform: "linux",
@@ -146,6 +153,7 @@ test("Linux OverlayFS copy-up birth-time changes preserve identity without weake
 
   await assert.rejects(resolveDirectoryIdentity("/app", {
     realpath: realpathOp,
+    open: executeOnly,
     lstat: async () => dirStat(51n, 59137068n, 1000n),
     statfs: async () => { throw Object.assign(new Error("ENOSYS"), { code: "ENOSYS" }); },
     platform: "linux",
@@ -167,12 +175,14 @@ test("Linux OverlayFS copy-up birth-time changes preserve identity without weake
   // Standard Linux filesystems and macOS keep birthtimeNs pinning intact.
   const ext4Before = await resolveDirectoryIdentity("/app", {
     realpath: realpathOp,
+    open: executeOnly,
     lstat: async () => dirStat(20n, 42n, 1000n),
     statfs: async () => ({ type: 0xef53n }),
     platform: "linux",
   });
   const ext4After = await resolveDirectoryIdentity("/app", {
     realpath: realpathOp,
+    open: executeOnly,
     lstat: async () => dirStat(20n, 42n, 2000n),
     statfs: async () => ({ type: 0xef53n }),
     platform: "linux",

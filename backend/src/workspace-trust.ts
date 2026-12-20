@@ -120,7 +120,7 @@ async function runWorkspaceGit(cwd: string, signal: AbortSignal, args: string[],
 // Linux OVERLAYFS_SUPER_MAGIC (<linux/magic.h>).
 export const overlayFsMagic = 0x794c7630n;
 
-export function directoryBirth(birthtimeNs: bigint, fsType?: bigint, platform: NodeJS.Platform = process.platform) {
+export function directoryBirth(birthtimeNs: bigint, fsType: bigint) {
   // On Linux OverlayFS, the first write inside a lower-layer directory copies
   // it up to the upper layer: dev and ino stay constant, while statx reports
   // the new upper inode's creation time as birthtimeNs. Omit birth only on
@@ -128,7 +128,7 @@ export function directoryBirth(birthtimeNs: bigint, fsType?: bigint, platform: N
   // inside containers keep birth pinning. Residual tradeoff on OverlayFS: if a
   // trusted directory is deleted and recreated with the same reused inode on
   // the same OverlayFS mount, birth cannot distinguish the replacement.
-  return platform === "linux" && fsType === overlayFsMagic ? 0n : birthtimeNs;
+  return fsType === overlayFsMagic ? 0n : birthtimeNs;
 }
 
 type DirectoryProbeOps = {
@@ -140,35 +140,33 @@ type DirectoryProbeOps = {
 };
 
 async function linuxOverlayFs(canonical: string, info: { dev: bigint; ino: bigint; birthtimeNs: bigint }, ops: {
-  openOp?: typeof open;
+  openOp: typeof open;
   lstatOp: typeof lstat;
   statfsOp: typeof statfs;
-}): Promise<{ dev: bigint; ino: bigint; birthtimeNs: bigint; fsType: bigint }> {
+}): Promise<Pick<DirectoryIdentity, "device" | "inode" | "birth">> {
   // Pin the directory descriptor first so stat and statfs(/proc/self/fd/<fd>)
   // inspect the exact same open inode without re-resolving `canonical`.
-  if (ops.openOp) {
-    let handle: Awaited<ReturnType<typeof open>> | undefined;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await ops.openOp(canonical, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    // Execute-only directories (mode 0111) cannot be opened O_RDONLY; fall
+    // back to bracketed lstat/statfs below. Reject symlinks/non-dirs/missing.
+    if (code !== "EACCES") throw error;
+  }
+  if (handle) {
     try {
-      handle = await ops.openOp(canonical, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      // Execute-only directories (mode 0111) cannot be opened O_RDONLY; fall
-      // back to bracketed lstat/statfs below. Reject symlinks/non-dirs/missing.
-      if (code !== "EACCES") throw error;
-    }
-    if (handle) {
+      const pinned = await handle.stat({ bigint: true });
+      if (!pinned.isDirectory()) throw failure("workspace");
       try {
-        const pinned = await handle.stat({ bigint: true });
-        if (!pinned.isDirectory()) throw failure("workspace");
-        try {
-          const fs = await ops.statfsOp(`/proc/self/fd/${handle.fd}`, { bigint: true });
-          return { dev: pinned.dev, ino: pinned.ino, birthtimeNs: pinned.birthtimeNs, fsType: fs.type };
-        } catch (error) {
-          // Only fall back if /proc is not mounted; propagate other errors.
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        }
-      } finally { await handle.close(); }
-    }
+        const fs = await ops.statfsOp(`/proc/self/fd/${handle.fd}`, { bigint: true });
+        return { device: pinned.dev, inode: pinned.ino, birth: directoryBirth(pinned.birthtimeNs, fs.type) };
+      } catch (error) {
+        // Only fall back if /proc is not mounted; propagate other errors.
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    } finally { await handle.close(); }
   }
   const fs = await ops.statfsOp(canonical, { bigint: true });
   if (fs.type === overlayFsMagic) {
@@ -178,13 +176,13 @@ async function linuxOverlayFs(canonical: string, info: { dev: bigint; ino: bigin
     const after = await ops.lstatOp(canonical, { bigint: true });
     if (!after.isDirectory() || after.dev !== info.dev || after.ino !== info.ino) throw failure("workspace");
   }
-  return { dev: info.dev, ino: info.ino, birthtimeNs: info.birthtimeNs, fsType: fs.type };
+  return { device: info.dev, inode: info.ino, birth: directoryBirth(info.birthtimeNs, fs.type) };
 }
 
 export async function resolveDirectoryIdentity(path: string, ops: DirectoryProbeOps = {}): Promise<DirectoryIdentity> {
   if (!validPath(path)) throw failure("workspace");
   const realpathOp = ops.realpath ?? realpath;
-  const openOp = ops.open ?? (ops.lstat || ops.statfs ? undefined : open);
+  const openOp = ops.open ?? open;
   const lstatOp = ops.lstat ?? lstat;
   const statfsOp = ops.statfs ?? statfs;
   const platform = ops.platform ?? process.platform;
@@ -193,14 +191,9 @@ export async function resolveDirectoryIdentity(path: string, ops: DirectoryProbe
     if (!validPath(canonical) || !isAbsolute(canonical)) throw failure("workspace");
     const info = await lstatOp(canonical, { bigint: true });
     if (!info.isDirectory()) throw failure("workspace");
-    let dev = info.dev, ino = info.ino, birth = info.birthtimeNs;
-    if (platform === "linux") {
-      const probed = await linuxOverlayFs(canonical, info, { openOp, lstatOp, statfsOp });
-      dev = probed.dev;
-      ino = probed.ino;
-      birth = directoryBirth(probed.birthtimeNs, probed.fsType, platform);
-    }
-    return { path: canonical, device: dev, inode: ino, birth };
+    const identity = platform === "linux" ? await linuxOverlayFs(canonical, info, { openOp, lstatOp, statfsOp })
+      : { device: info.dev, inode: info.ino, birth: info.birthtimeNs };
+    return { path: canonical, ...identity };
   } catch { throw failure("workspace"); }
 }
 
