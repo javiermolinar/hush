@@ -6,8 +6,8 @@ import type { Extension, ToolExecutionResult, ToolRegistration } from "@earendil
 export const defaultBashTimeoutSec = 300;
 
 const codingOrder = ["read", "bash", "edit", "write"];
-const maxEditDiffBytes = 8 * 1024;
-const maxEditDiffLines = 160;
+// An edit diff run keeps this many lines at each end when its middle is elided.
+const runEnds = 2;
 const bashHeadBytes = 15 * 1024;
 const bashTailBytes = 30 * 1024;
 const bashHeadLines = 600;
@@ -32,39 +32,28 @@ export function collapseProgressBars(text: string): string {
   }).join("\n");
 }
 
-function takeHead(text: string, maxBytes: number, maxLines: number): string {
+// Whole lines from the head or the tail of text, within both budgets. A first
+// line over the byte budget on its own is cut to its first or last maxBytes
+// bytes; decoding turns a split character into U+FFFD, never a lone surrogate.
+function takeLines(text: string, from: "head" | "tail", maxBytes: number, maxLines: number): string {
   const lines = text.split("\n");
+  if (from === "tail") lines.reverse();
   const kept: string[] = [];
   let bytes = 0;
   for (const line of lines) {
     if (kept.length >= maxLines) break;
     const cost = Buffer.byteLength(line) + (kept.length ? 1 : 0);
     if (bytes + cost > maxBytes) {
-      if (!kept.length) kept.push(Buffer.from(line).subarray(0, maxBytes).toString("utf8").toWellFormed());
+      if (!kept.length) {
+        const buf = Buffer.from(line);
+        kept.push((from === "head" ? buf.subarray(0, maxBytes) : buf.subarray(buf.length - maxBytes)).toString("utf8"));
+      }
       break;
     }
     kept.push(line);
     bytes += cost;
   }
-  return kept.join("\n");
-}
-
-function takeTail(text: string, maxBytes: number, maxLines: number): string {
-  const lines = text.split("\n");
-  const kept: string[] = [];
-  let bytes = 0;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (kept.length >= maxLines) break;
-    const line = lines[i]!;
-    const cost = Buffer.byteLength(line) + (kept.length ? 1 : 0);
-    if (bytes + cost > maxBytes) {
-      if (!kept.length) kept.push(Buffer.from(line).subarray(Math.max(0, Buffer.byteLength(line) - maxBytes)).toString("utf8").toWellFormed());
-      break;
-    }
-    kept.push(line);
-    bytes += cost;
-  }
-  kept.reverse();
+  if (from === "tail") kept.reverse();
   return kept.join("\n");
 }
 
@@ -86,7 +75,7 @@ async function readSpill(path: string, retainedBytes: number): Promise<{ text: s
       if (!bytesRead) return undefined;
       offset += bytesRead;
     }
-    const text = buf.toString("utf8").toWellFormed();
+    const text = buf.toString("utf8");
     if (whole) return { text, whole };
     // The read stops inside the omitted middle: keep whole lines.
     const end = text.lastIndexOf("\n");
@@ -110,25 +99,56 @@ export async function formatHeadTailOutput(tailText: string, fullOutputPath: str
     // exceeds them together, so the marker always stands for omitted output.
     const full = collapseProgressBars(spill.text);
     if (Buffer.byteLength(full) <= bashHeadBytes + 1 + bashTailBytes && full.split("\n").length <= bashHeadLines + bashTailLines) return full;
-    return `${takeHead(full, bashHeadBytes, bashHeadLines)}\n\n${marker}\n\n${takeTail(full, bashTailBytes, bashTailLines)}`;
+    return `${takeLines(full, "head", bashHeadBytes, bashHeadLines)}\n\n${marker}\n\n${takeLines(full, "tail", bashTailBytes, bashTailLines)}`;
   }
-  const head = takeHead(collapseProgressBars(spill.text), bashHeadBytes, bashHeadLines);
+  const head = takeLines(collapseProgressBars(spill.text), "head", bashHeadBytes, bashHeadLines);
   if (!head) return undefined;
-  return `${head}\n\n${marker}\n\n${takeTail(collapseProgressBars(tailText), bashTailBytes, bashTailLines)}`;
+  return `${head}\n\n${marker}\n\n${takeLines(collapseProgressBars(tailText), "tail", bashTailBytes, bashTailLines)}`;
 }
 
-export function formatEditDiff(diff: string): string {
-  const lines = diff.split("\n");
-  const kept: string[] = [];
-  let bytes = 0, truncated = false;
-  for (const line of lines) {
-    if (kept.length >= maxEditDiffLines) { truncated = true; break; }
-    const cost = Buffer.byteLength(line) + (kept.length ? 1 : 0);
-    if (bytes + cost > maxEditDiffBytes) { truncated = true; break; }
-    kept.push(line);
-    bytes += cost;
+type EditText = { oldText: string; newText: string };
+// A removed or added line of pi's edit diff: its sign, padded line number and one space.
+const changedLine = /^[-+] *\d+ /;
+// Text with pi's line endings between newlines, so one such text found in
+// another starts and ends at line boundaries there.
+const wholeLines = (text: string) => `\n${text.replace(/\r\n?/g, "\n")}\n`;
+
+// pi's edit diff repeats the call's text as numbered `-` (oldText) and `+`
+// (newText) lines. Shorten a long run to its ends when the omitted lines are
+// whole lines of one edit's text, so the model loses only lines it sent. A
+// loose match shows the file's real text in `-` lines; such a run stays whole.
+export function formatEditDiff(diff: string, edits: readonly EditText[]): string {
+  const sent = { "-": edits.map(e => wholeLines(e.oldText)), "+": edits.map(e => wholeLines(e.newText)) };
+  const lines = diff.split("\n"), out: string[] = [];
+  for (let i = 0; i < lines.length;) {
+    const sign = lines[i]![0];
+    let end = i + 1;
+    if (sign === "-" || sign === "+") while (end < lines.length && lines[end]![0] === sign) end++;
+    const run = lines.slice(i, end);
+    const marker = (sign === "-" || sign === "+") && elision(run, sent[sign]);
+    if (marker) out.push(...run.slice(0, runEnds), marker, ...run.slice(-runEnds));
+    else for (const line of run) out.push(line);
+    i = end;
   }
-  return truncated ? `${kept.join("\n")}\n[diff truncated]` : kept.join("\n");
+  return out.join("\n");
+}
+
+// The marker line standing for a run's middle, when the run is long and its
+// middle lines are consecutive whole lines of one of the texts the call sent.
+function elision(run: readonly string[], sent: readonly string[]): string | undefined {
+  const prefix = changedLine.exec(run[0]!)?.[0];
+  if (!prefix || run.length <= 2 * runEnds + 1) return undefined;
+  const middle = wholeLines(run.slice(runEnds, -runEnds).map(line => line.replace(changedLine, "")).join("\n"));
+  if (!sent.some(text => text.includes(middle))) return undefined;
+  return `${prefix[0]}${" ".repeat(prefix.length - 2)} … ${run.length - 2 * runEnds} lines as sent …`;
+}
+
+// The call's edits. The harness runs pi's prepareArguments first, which
+// turns a single edit, a JSON string or top-level oldText/newText into this array.
+function sentEdits(args: unknown): EditText[] {
+  const edits = args && typeof args === "object" ? (args as { edits?: unknown }).edits : undefined;
+  return Array.isArray(edits) ? edits.filter((edit): edit is EditText => !!edit && typeof edit === "object" &&
+    typeof (edit as EditText).oldText === "string" && typeof (edit as EditText).newText === "string") : [];
 }
 
 // pi describes its timeout parameter as having no default; state the injected one.
@@ -180,25 +200,7 @@ function wrapEdit(tool: ToolRegistration): ToolRegistration {
       if (first?.type !== "text") return res;
       return {
         ...res,
-        output: [{ type: "text", text: `${first.text}\n\n${formatEditDiff(diff)}` }, ...res.output.slice(1)],
-      };
-    },
-  };
-}
-
-function wrapRead(tool: ToolRegistration): ToolRegistration {
-  return {
-    ...tool,
-    execute: async (args, api, ctx) => {
-      const res = await tool.execute(args, api, ctx) as ToolExecutionResult;
-      if (res.isError || !res.output?.length) return res;
-      const hasImage = res.output.some(block => block.type === "image");
-      const path = args && typeof args === "object" && typeof (args as { path?: unknown }).path === "string"
-        ? (args as { path: string }).path : undefined;
-      if (!hasImage || !path) return res;
-      return {
-        ...res,
-        output: [{ type: "text", text: `Image file: ${path}` }, ...res.output],
+        output: [{ type: "text", text: `${first.text}\n\n${formatEditDiff(diff, sentEdits(args))}` }, ...res.output.slice(1)],
       };
     },
   };
@@ -212,7 +214,6 @@ export function customizeCodingTools(base: Extension): Extension {
       .map(tool => {
         if (tool.name === "bash") return wrapBash(tool as ToolRegistration);
         if (tool.name === "edit") return wrapEdit(tool as ToolRegistration);
-        if (tool.name === "read") return wrapRead(tool as ToolRegistration);
         return tool;
       }),
   };

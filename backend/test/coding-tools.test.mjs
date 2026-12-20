@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { collapseProgressBars, customizeCodingTools, defaultBashTimeoutSec, formatEditDiff, formatHeadTailOutput } from "../../dist/backend/src/coding-tools.js";
+import { LocalEnvironment } from "../../dist/backend/src/resources.js";
 
 // Spill an output and return what the harness retains: its last 2000 lines, within 50 KB.
 async function spillOutput(t, text) {
@@ -56,6 +58,19 @@ test("formatHeadTailOutput returns a progress-bar output whole when it fits afte
   assert.equal(await formatHeadTailOutput(retained, path), `${Array.from({ length: 400 }, (_, i) => `step ${i}: 100%`).join("\n")}\n`);
 });
 
+test("formatHeadTailOutput byte-cuts a line too long for either budget", async t => {
+  const line = Array.from({ length: 100 * 1024 }, (_, i) => String.fromCharCode(97 + (i % 26))).join("");
+  const ascii = await spillOutput(t, line);
+  assert.equal(await formatHeadTailOutput(ascii.retained, ascii.path),
+    `${line.slice(0, 15 * 1024)}\n\n[... middle output omitted; full output: ${ascii.path} ...]\n\n${line.slice(-30 * 1024)}`);
+
+  // Both cuts split a four-byte character, which decodes to U+FFFD rather than a lone surrogate.
+  const wide = await spillOutput(t, `x${"\u{1F642}".repeat(25 * 1024)}y`);
+  const cut = await formatHeadTailOutput(wide.retained, wide.path);
+  assert.ok(cut.isWellFormed());
+  assert.match(cut, /^x\u{1F642}+\uFFFD+\n\n\[\.\.\. middle output omitted; full output: .+ \.\.\.\]\n\n\uFFFD+\u{1F642}+y$/u);
+});
+
 test("truncated bash results without a distinct head keep the harness's tail and warning", async () => {
   assert.equal(await formatHeadTailOutput("tail", "/nonexistent/hush-spill.log"), undefined);
   const results = [
@@ -76,7 +91,7 @@ test("the bash timeout parameter states the injected default", () => {
   assert.match(original.parameters.properties.timeout.description, /no default/, "pi's own schema is unchanged");
 });
 
-test("customizeCodingTools injects default bash timeout, appends edit diff, and labels read images", async () => {
+test("customizeCodingTools injects default bash timeout, appends edit diff, and passes read results through", async () => {
   let seenBashArgs;
   const fake = customizeCodingTools({
     name: "fake-coding",
@@ -128,10 +143,84 @@ test("customizeCodingTools injects default bash timeout, appends edit diff, and 
   assert.equal(editRes.details.diff, "-1 old\n+1 new");
 
   const readRes = await byName.read.execute({ path: "docs/chart.png" }, {}, {});
-  assert.equal(readRes.output[0].type, "text");
-  assert.equal(readRes.output[0].text, "Image file: docs/chart.png");
-  assert.equal(readRes.output[1].type, "image");
+  assert.deepEqual(readRes, { output: [{ type: "image", data: "AAAA", mimeType: "image/png" }] });
 
   const bigDiff = Array.from({ length: 200 }, (_, i) => `+${i} line`).join("\n");
-  assert.match(formatEditDiff(bigDiff), /\[diff truncated\]$/);
+  assert.equal(formatEditDiff(bigDiff, []), bigDiff, "without the call's edits a diff stays whole");
+});
+
+// Run the wrapped edit tool on a.ts. Returns the diff it shows and pi's full diff.
+async function editFile(t, content, edits) {
+  const dir = await mkdtemp("/tmp/hush-edit-");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "a.ts"), content);
+  const edit = customizeCodingTools(CodingTools).tools.find(tool => tool.name === "edit");
+  const res = await edit.execute({ path: "a.ts", edits }, { env: new LocalEnvironment(dir) }, context);
+  assert.notEqual(res.isError, true);
+  const text = res.output[0].text;
+  assert.match(text, /^Successfully replaced \d+ block\(s\) in a\.ts\.\n\n/);
+  return { shown: text.slice(text.indexOf("\n\n") + 2), full: res.details.diff };
+}
+
+const numbered = Array.from({ length: 400 }, (_, i) => `    const value${i + 1} = compute(${i + 1});`);
+const file = `${numbered.join("\n")}\n`;
+// From line 101's "value101" through line 250's "value250": it starts and ends mid-line.
+const longOld = file.slice(file.indexOf("value101 ="), file.indexOf("value250") + "value250".length);
+const longEdit = { oldText: longOld, newText: longOld.replaceAll("value", "result") };
+
+test("edit diffs elide long runs the call sent and keep line numbers and context", async t => {
+  const { shown, full } = await editFile(t, file, [longEdit]);
+  assert.ok(Buffer.byteLength(shown) <= 1024, `${Buffer.byteLength(shown)} bytes shown, ${Buffer.byteLength(full)} uncut`);
+  const lines = shown.split("\n");
+  assert.deepEqual(lines.map(line => line.slice(0, 5)), ["     ", "  97 ", "  98 ", "  99 ", " 100 ",
+    "-101 ", "-102 ", "-    ", "-249 ", "-250 ", "+101 ", "+102 ", "+    ", "+249 ", "+250 ", " 251 ", " 252 ", " 253 ", " 254 ", "     "]);
+  assert.equal(lines[7], "-    … 146 lines as sent …");
+  assert.equal(lines[12], "+    … 146 lines as sent …");
+  const fullLines = new Set(full.split("\n"));
+  assert.ok(lines.every((line, i) => i === 7 || i === 12 || fullLines.has(line)), "other lines are pi's own");
+
+  // pi diffs a CRLF file and CRLF edit texts with LF line endings, so they shorten the same way.
+  const crlf = text => text.replaceAll("\n", "\r\n");
+  const windows = await editFile(t, crlf(file), [{ oldText: crlf(longEdit.oldText), newText: crlf(longEdit.newText) }]);
+  assert.equal(windows.shown, shown);
+});
+
+test("edit diffs keep every hunk of a multi-edit call", async t => {
+  const short = { oldText: "value380 = compute(380)", newText: "value380 = computeFast(380)" };
+  const { shown } = await editFile(t, file, [longEdit, short]);
+  const lines = shown.split("\n");
+  assert.equal(lines.filter(line => line.endsWith("… 146 lines as sent …")).length, 2);
+  for (const line of ["-380     const value380 = compute(380);", "+380     const value380 = computeFast(380);", " 376     const value376 = compute(376);",
+    " 384     const value384 = compute(384);"]) assert.ok(lines.includes(line), line);
+});
+
+test("edit diffs keep a loosely matched run whole and leave short runs alone", async t => {
+  // The file has a curly apostrophe on line 115, oldText a straight one: pi matches loosely, and its
+  // `-` lines show the file's real text, which the call never sent.
+  const curly = file.replace('    const value115 = compute(115);', '    say("it’s line 115");');
+  const oldText = numbered.slice(100, 130).join("\n").replace('    const value115 = compute(115);', '    say("it\'s line 115");');
+  const newText = oldText.replaceAll("value", "result").replace("it's", "it is");
+  const loose = await editFile(t, curly, [{ oldText, newText }]);
+  const removed = loose.shown.split("\n").filter(line => /^- *\d/.test(line));
+  assert.equal(removed.length, 30);
+  assert.ok(removed.includes('-115     say("it’s line 115");'));
+  assert.match(loose.shown, /^\+    … 26 lines as sent …$/m, "the added lines came from newText");
+
+  // oldText has trailing spaces on line 108, the last omitted line; the file doesn't. The file's
+  // line is a prefix of a sent line, not a sent line, so the run stays whole.
+  const spaced = numbered.slice(100, 110).join("\n").replace("compute(108);", "compute(108);   ");
+  const trailing = await editFile(t, file, [{ oldText: spaced, newText: spaced.replaceAll("value", "result") }]);
+  const trailingRemoved = trailing.shown.split("\n").filter(line => /^- *\d/.test(line));
+  assert.equal(trailingRemoved.length, 10);
+  assert.ok(trailingRemoved.includes("-108     const value108 = compute(108);"));
+  assert.match(trailing.shown, /^\+    … 6 lines as sent …$/m, "newText's own trailing spaces still match");
+
+  const single = await editFile(t, file, [{ oldText: "compute(7)", newText: "compute(70)" }]);
+  assert.equal(single.shown, single.full);
+
+  // Five lines stay; six keep two at each end.
+  const run = n => Array.from({ length: n }, (_, i) => `+${String(i + 1).padStart(2)} line ${i + 1}`).join("\n");
+  const sent = [{ oldText: "x", newText: Array.from({ length: 6 }, (_, i) => `line ${i + 1}`).join("\n") }];
+  assert.equal(formatEditDiff(run(5), sent), run(5));
+  assert.equal(formatEditDiff(run(6), sent), ["+ 1 line 1", "+ 2 line 2", "+   … 2 lines as sent …", "+ 5 line 5", "+ 6 line 6"].join("\n"));
 });
