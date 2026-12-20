@@ -3,6 +3,7 @@ package v2
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"github.com/javiermolinar/hush/sdk"
+	"github.com/javiermolinar/hush/tui/internal/imgrender"
 	"github.com/javiermolinar/hush/tui/internal/text"
 	"github.com/javiermolinar/hush/tui/internal/theme"
 )
@@ -83,6 +85,7 @@ type Options struct {
 	PlusSelectedOnly          bool   // show "+" new-thread affordance only on the selected rail row
 	AutoOpenRunningSections   bool   // auto-open Plans/Agents rail sections when one starts running
 	StripPlanAlways           bool   // show an open plan on narrow strip line 2 even when none is running
+	ImageMode                 string // "auto" (default), "kitty", "blocks", or "none"
 	NoSaveTheme               bool   // skip writing ~/.hush/theme and ~/.hush/fills (used in tests)
 	CopyText                  func(string) error
 }
@@ -119,6 +122,8 @@ type Model struct {
 	leaderPending     string // "", "ctrl+x", or "ctrl+x i"
 	detailsOverridden bool   // true after explicit Ctrl+O so /config load does not reset it
 	disambiguated     bool   // true when terminal reports KeyboardEnhancementsMsg
+	useKittyImages    bool
+	nextKittyID       int
 	now               time.Time
 
 	nextToken         uint64
@@ -158,28 +163,43 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 	rail := NewRailModel(rKeys)
 	rail.SetPlusSelectedOnly(opts.PlusSelectedOnly)
 
+	useKitty := false
+	switch strings.ToLower(strings.TrimSpace(opts.ImageMode)) {
+	case "kitty":
+		useKitty = true
+	case "blocks", "none":
+		useKitty = false
+	default:
+		useKitty = imgrender.SupportsKitty()
+	}
+
 	m := &Model{
-		ctx:         life,
-		cancel:      cancel,
-		backend:     backend,
-		opts:        opts,
-		width:       140,
-		height:      40,
-		layout:      LayoutWide,
-		focus:       FocusComposer,
-		mainMode:    MainThread,
-		palette:     pal,
-		activeTheme: activeTheme,
-		fills:       fills,
-		store:       store,
-		rail:        rail,
-		threadView:  NewThreadViewModel(cKeys, rKeys, &pal),
-		planView:    NewPlanViewModel(DefaultPlanKeys(), &pal),
-		agentLog:    NewAgentLogModel(DefaultAgentLogKeys(), &pal),
-		overlay:     NewOverlayModel(),
-		cKeys:       cKeys,
-		rKeys:       rKeys,
-		now:         time.Now(),
+		ctx:            life,
+		cancel:         cancel,
+		backend:        backend,
+		opts:           opts,
+		width:          140,
+		height:         40,
+		layout:         LayoutWide,
+		focus:          FocusComposer,
+		mainMode:       MainThread,
+		palette:        pal,
+		activeTheme:    activeTheme,
+		fills:          fills,
+		store:          store,
+		rail:           rail,
+		threadView:     NewThreadViewModel(cKeys, rKeys, &pal),
+		planView:       NewPlanViewModel(DefaultPlanKeys(), &pal),
+		agentLog:       NewAgentLogModel(DefaultAgentLogKeys(), &pal),
+		overlay:        NewOverlayModel(),
+		cKeys:          cKeys,
+		rKeys:          rKeys,
+		useKittyImages: useKitty,
+		nextKittyID:    1 + rand.IntN(0x7fffff),
+		now:            time.Now(),
+	}
+	if strings.EqualFold(strings.TrimSpace(opts.ImageMode), "none") {
+		m.threadView.SetHideImages(true)
 	}
 	m.applySize()
 	return m
@@ -600,6 +620,63 @@ func (m *Model) loadDiffSummaryCmd(baseline string) tea.Cmd {
 	}
 }
 
+func (m *Model) allocKittyID() int {
+	m.nextKittyID++
+	if m.nextKittyID <= 0 || m.nextKittyID > 0xffffff {
+		m.nextKittyID = 1
+	}
+	return m.nextKittyID
+}
+
+func (m *Model) uploadKittyImageCmd(ref sdk.ImageRef) tea.Cmd {
+	if !m.useKittyImages {
+		return nil
+	}
+	asset := m.store.Images[ref]
+	if asset == nil || asset.Loading || asset.Err != "" || asset.Decoded.Img == nil {
+		return nil
+	}
+	maxCols := max(4, m.mainWidth()-7)
+	cols, rows := imgrender.PreviewCells(asset.Decoded, maxCols)
+	if cols <= 0 || rows <= 0 {
+		return nil
+	}
+	if asset.KittyUploaded && asset.KittyCols == cols && asset.KittyRows == rows {
+		return nil
+	}
+	oldID := asset.KittyID
+	id := m.allocKittyID()
+	payload := imgrender.KittyUpload(asset.Decoded, id, cols, rows)
+	if payload == "" {
+		return nil
+	}
+	if oldID > 0 {
+		payload = imgrender.KittyDelete(oldID) + payload
+	}
+	asset.KittyID = id
+	asset.KittyCols = cols
+	asset.KittyRows = rows
+	asset.KittyUploaded = true
+	m.store.ImagesRev++
+	return tea.Raw(payload)
+}
+
+func (m *Model) syncKittyImagesOnResize() tea.Cmd {
+	if !m.useKittyImages || len(m.store.Images) == 0 {
+		return nil
+	}
+	var cmds []tea.Cmd
+	for ref := range m.store.Images {
+		if cmd := m.uploadKittyImageCmd(ref); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	return tea.Batch(cmds...)
+}
+
 func (m *Model) fetchMissingImagesCmd() tea.Cmd {
 	if m.backend == nil {
 		return nil
@@ -1008,7 +1085,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		m.applySize()
-		return m, nil
+		return m, m.syncKittyImagesOnResize()
 
 	case tickMsg:
 		m.now = msg.now
@@ -1104,7 +1181,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case imageLoadedMsg:
 		m.store.ApplyImage(msg.ref, msg.img, msg.err)
-		return m, nil
+		return m, m.uploadKittyImageCmd(msg.ref)
 
 	case PasteImagePathMsg:
 		return m, m.loadPastedImageCmd(msg.Path)

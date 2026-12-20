@@ -20,6 +20,7 @@ func main() {
 		threadID         string
 		themeOpt         string
 		fillsOpt         string
+		imagesOpt        string
 		railKey          string
 		sortAttention    bool
 		plusSelectedOnly bool
@@ -32,6 +33,7 @@ func main() {
 	flags.StringVarP(&threadID, "thread", "t", "", "Open a specific durable thread ID")
 	flags.StringVar(&themeOpt, "theme", "", "Theme name override (e.g. panther, gruvbox, terminal)")
 	flags.StringVar(&fillsOpt, "fills", "", "Background fills mode: auto, on, or off")
+	flags.StringVar(&imagesOpt, "images", "auto", "Inline image mode: auto, kitty, blocks, or none")
 	flags.StringVar(&railKey, "rail-key", "tab", "Key on empty composer to focus the left rail")
 	flags.BoolVar(&sortAttention, "sort-attention", false, "Sort workspaces by attention urgency instead of fixed order")
 	flags.BoolVar(&plusSelectedOnly, "plus-selected-only", false, "Show '+' new-thread affordance only on the selected rail row")
@@ -101,6 +103,7 @@ func main() {
 		CWD:                       cwd,
 		ThemeName:                 themeOpt,
 		Fills:                     tuiv2.FillMode(fillsOpt),
+		ImageMode:                 imagesOpt,
 		RailKey:                   railKey,
 		SortWorkspacesByAttention: sortAttention,
 		PlusSelectedOnly:          plusSelectedOnly,

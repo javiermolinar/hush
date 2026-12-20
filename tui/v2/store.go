@@ -62,9 +62,13 @@ type LiveAgentInfo struct {
 
 // ImageAsset caches one fetched and decoded committed image preview.
 type ImageAsset struct {
-	Loading bool
-	Decoded imgrender.Decoded
-	Err     string
+	Loading       bool
+	Decoded       imgrender.Decoded
+	Err           string
+	KittyID       int
+	KittyCols     int
+	KittyRows     int
+	KittyUploaded bool
 }
 
 // RailPlansSummary holds the grouped plan rows rendered inside the rail's PLANS section.

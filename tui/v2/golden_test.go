@@ -619,7 +619,7 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 	})
 
 	t.Run("all_plans_grouped_by_workspace_and_threads_sorted_globally_and_images_render", func(t *testing.T) {
-		m, fb := newGoldenFixtureModel(t, Options{Fills: FillOn})
+		m, fb := newGoldenFixtureModel(t, Options{Fills: FillOn, ImageMode: "blocks"})
 		defer m.Close()
 		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
 
@@ -673,6 +673,29 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 		withImg := ansi.Strip(m.View().Content)
 		if !strings.Contains(withImg, "▣ image · 4×4 png") || !strings.Contains(withImg, "▀") {
 			t.Fatalf("expected inline image metadata and 2x half-block preview in transcript:\n%s", withImg)
+		}
+
+		// 3b. Kitty Graphics mode uploads virtual placement and renders Unicode placeholders.
+		mk, fbk := newGoldenFixtureModel(t, Options{Fills: FillOn, ImageMode: "kitty"})
+		defer mk.Close()
+		mk.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+		stk := fbk.states["3"]
+		stk.Window.Entries = append([]sdk.Entry(nil), fbk.entries["3"]...)
+		stk.Window.Entries[0].Messages[0].Blocks = append(
+			stk.Window.Entries[0].Messages[0].Blocks,
+			sdk.Block{Type: "omitted", Kind: "image"},
+		)
+		mk.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 9, State: stk}, mk.now)
+		_, kittyCmd := mk.Update(imageLoadedMsg{ref: ref, img: sdk.Image{MIMEType: "image/png", Data: pngBuf.Bytes()}})
+		if kittyCmd == nil {
+			t.Fatal("expected tea.Raw KittyUpload command on imageLoadedMsg in kitty mode")
+		}
+		if !mk.store.Images[ref].KittyUploaded || mk.store.Images[ref].KittyID <= 0 {
+			t.Fatalf("expected KittyUploaded=true, got %+v", mk.store.Images[ref])
+		}
+		kittyView := mk.View().Content
+		if !strings.ContainsRune(kittyView, '\U0010EEEE') {
+			t.Fatalf("expected Kitty Unicode placeholder rune in rendered view")
 		}
 
 		// 4. Pasting a local PNG path into composer attaches it as sdk.Image on submit.

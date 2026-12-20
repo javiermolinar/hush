@@ -60,6 +60,7 @@ type ThreadViewModel struct {
 	stopArmedAt     time.Time
 	composerFocused bool
 	showReasoning   bool
+	hideImages      bool
 	slashCursor     int
 	slashDismissed  bool
 	stagedImages    []stagedImage
@@ -150,6 +151,13 @@ func (tv *ThreadViewModel) SetShowReasoning(v bool) {
 }
 
 func (tv *ThreadViewModel) ShowReasoning() bool { return tv.showReasoning }
+
+func (tv *ThreadViewModel) SetHideImages(v bool) {
+	if tv.hideImages != v {
+		tv.hideImages = v
+		tv.lastRenderedSig = ""
+	}
+}
 
 func (tv *ThreadViewModel) ComposerEmpty() bool {
 	return strings.TrimSpace(tv.composer.Value()) == "" && len(tv.stagedImages) == 0
@@ -896,7 +904,7 @@ func (tv *ThreadViewModel) buildTranscriptLines(store *Store, entries []sdk.Entr
 		}
 		rows, ok := tv.cache[ck]
 		if !ok {
-			rows = renderEntry(store, e, burst, md, pal, bodyW, tv.showReasoning)
+			rows = renderEntry(store, e, burst, md, pal, bodyW, tv.showReasoning, tv.hideImages)
 			tv.cache[ck] = rows
 		}
 		appendBlock(rows)
@@ -937,7 +945,7 @@ func renderStoppedLine(pal *theme.Palette, tsMS uint64, bodyWidth int) string {
 	return joinLeftRight(left, stamp, bodyWidth)
 }
 
-func renderImageBlock(store *Store, ref sdk.ImageRef, pal *theme.Palette, bodyW int, indent string) []string {
+func renderImageBlock(store *Store, ref sdk.ImageRef, pal *theme.Palette, bodyW int, indent string, hide bool) []string {
 	asset := store.Images[ref]
 	if asset == nil || asset.Loading {
 		return []string{indent + pal.Ink(theme.RoleQuiet, "▣ image (loading…)")}
@@ -950,10 +958,18 @@ func renderImageBlock(store *Store, ref sdk.ImageRef, pal *theme.Palette, bodyW 
 		meta += " " + asset.Decoded.Format
 	}
 	out := []string{indent + pal.Ink(theme.RoleQuiet, meta)}
+	if hide {
+		return out
+	}
+	if asset.KittyUploaded && asset.KittyID > 0 && asset.KittyCols > 0 && asset.KittyRows > 0 {
+		for _, row := range imgrender.KittyPlaceholders(asset.KittyID, asset.KittyCols, asset.KittyRows) {
+			out = append(out, indent+row)
+		}
+		return out
+	}
 	if pal != nil && pal.TrueColor && !pal.NoColor {
 		maxCols := max(4, bodyW-text.Width(indent))
-		// Image pixels are content, not UI chrome fills — always use 2x
-		// half-block top+bottom RGB rendering on truecolor terminals.
+		// Fallback on non-Kitty terminals: 2x half-block top+bottom RGB rendering.
 		for _, row := range imgrender.HalfBlock(asset.Decoded, maxCols, true) {
 			out = append(out, indent+row)
 		}
@@ -961,7 +977,7 @@ func renderImageBlock(store *Store, ref sdk.ImageRef, pal *theme.Palette, bodyW 
 	return out
 }
 
-func renderEntry(store *Store, e sdk.Entry, burst *collapsedBurst, md markdown.Renderer, pal *theme.Palette, bodyW int, showReasoning bool) []string {
+func renderEntry(store *Store, e sdk.Entry, burst *collapsedBurst, md markdown.Renderer, pal *theme.Palette, bodyW int, showReasoning bool, hideImages bool) []string {
 	var out []string
 	if burst != nil {
 		for _, line := range burst.renderLines(pal, bodyW, showReasoning) {
@@ -990,7 +1006,7 @@ func renderEntry(store *Store, e sdk.Entry, burst *collapsedBurst, md markdown.R
 			}
 			for _, bi := range imgBlocks {
 				ref := sdk.ImageRef{ThreadID: store.ActiveThreadID, EntryID: e.ID, MessageIndex: mi, BlockIndex: bi}
-				out = append(out, renderImageBlock(store, ref, pal, bodyW, "  "+pal.Ink(theme.RoleAccent, "│ "))...)
+				out = append(out, renderImageBlock(store, ref, pal, bodyW, "  "+pal.Ink(theme.RoleAccent, "│ "), hideImages)...)
 			}
 
 		case "assistant":
@@ -1037,7 +1053,7 @@ func renderEntry(store *Store, e sdk.Entry, burst *collapsedBurst, md markdown.R
 			}
 			for _, bi := range imgBlocks {
 				ref := sdk.ImageRef{ThreadID: store.ActiveThreadID, EntryID: e.ID, MessageIndex: mi, BlockIndex: bi}
-				out = append(out, renderImageBlock(store, ref, pal, bodyW, "  ")...)
+				out = append(out, renderImageBlock(store, ref, pal, bodyW, "  ", hideImages)...)
 			}
 			if msg.StopReason == "aborted" {
 				out = append(out, "  "+renderStoppedLine(pal, msg.TimestampMS, bodyW))
