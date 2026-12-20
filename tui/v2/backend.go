@@ -25,6 +25,14 @@ type Backend interface {
 	WatchGitDiff(context.Context, sdk.ID) <-chan sdk.GitDiffUpdate
 	WatchGitDiffAt(context.Context, string) <-chan sdk.GitDiffUpdate
 	WatchIntro(context.Context, sdk.IntroScope) <-chan sdk.IntroUpdate
+	WatchPlans(context.Context, string, int) <-chan sdk.PlanListUpdate
+	WatchPlan(context.Context, string, string) <-chan sdk.PlanUpdate
+	WatchPlanActivity(context.Context, sdk.ID) <-chan sdk.PlanActivityUpdate
+	PlanHistory(context.Context, string, string, sdk.ID) (sdk.PlanHistoryPage, error)
+	SetPlanClosed(context.Context, string, string, bool) error
+	RunPlan(context.Context, sdk.ID, sdk.PlanSelection) (sdk.ID, error)
+	RunPlanInWorktree(context.Context, sdk.PlanWorktreeSource, sdk.PlanSelection) (sdk.PlanWorktreeRun, error)
+	WatchSubagents(context.Context, sdk.ID) <-chan sdk.SubagentUpdate
 }
 
 var _ Backend = (*sdk.Client)(nil)
@@ -80,6 +88,58 @@ type introMsg struct {
 
 type introClosedMsg struct{ token uint64 }
 
+type plansListMsg struct {
+	token  uint64
+	update sdk.PlanListUpdate
+}
+
+type plansListClosedMsg struct{ token uint64 }
+
+type planDetailMsg struct {
+	token  uint64
+	planID string
+	update sdk.PlanUpdate
+}
+
+type planDetailClosedMsg struct{ token uint64 }
+
+type planHistoryMsg struct {
+	planID string
+	before sdk.ID
+	page   sdk.PlanHistoryPage
+	err    error
+}
+
+type planActivityMsg struct {
+	token    uint64
+	threadID sdk.ID
+	update   sdk.PlanActivityUpdate
+}
+
+type planActivityClosedMsg struct{ token uint64 }
+
+type planActionMsg struct {
+	kind     string
+	threadID sdk.ID
+	err      error
+}
+
+type subagentsMsg struct {
+	token    uint64
+	threadID sdk.ID
+	update   sdk.SubagentUpdate
+}
+
+type subagentsClosedMsg struct{ token uint64 }
+
+type planSubagentsMsg struct {
+	token    uint64
+	threadID sdk.ID
+	update   sdk.SubagentUpdate
+}
+
+type planSubagentsClosedMsg struct{ token uint64 }
+
 type threadCreatedMsg struct {
 	row         sdk.ThreadDirectoryRow
 	workspaceID string
@@ -116,6 +176,37 @@ type ToggleShowAllThreadsMsg struct {
 	WorkspaceID string
 }
 type ToggleWorkspacesSectionMsg struct{}
+type TogglePlansSectionMsg struct{}
+type ToggleAgentsSectionMsg struct{}
+type OpenPlanMsg struct {
+	PlanID      string
+	FromRailKey string
+}
+type ClosePlanViewMsg struct{}
+type OpenPlansListMsg struct {
+	FromRailKey string
+}
+type OpenAgentLogMsg struct {
+	WorkerID    sdk.ID
+	ThreadID    sdk.ID
+	FromRailKey string
+}
+type CloseAgentLogMsg struct{}
+type PlanRefreshMsg struct{ PlanID string }
+type PlanHistoryRequestMsg struct {
+	PlanID string
+	Before sdk.ID
+}
+type PlanRunMsg struct {
+	PlanID   string
+	Revision uint64
+	StepIDs  []string
+	Worktree bool
+}
+type PlanToggleCloseMsg struct {
+	PlanID string
+	Closed bool
+}
 type CreateThreadMsg struct {
 	WorkspaceID string
 	CWD         string

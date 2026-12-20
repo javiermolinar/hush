@@ -9,6 +9,7 @@ type ComposerKeys struct {
 	Send          key.Binding
 	Newline       key.Binding
 	FocusRail     key.Binding
+	OpenPlans     key.Binding
 	NewThread     key.Binding
 	NextInput     key.Binding
 	PrevInput     key.Binding
@@ -38,6 +39,7 @@ func DefaultComposerKeys(railKey string) ComposerKeys {
 		Send:          key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "send")),
 		Newline:       key.NewBinding(key.WithKeys("shift+enter"), key.WithHelp("shift+enter", "newline")),
 		FocusRail:     key.NewBinding(key.WithKeys(railKey), key.WithHelp(railKey, "rail")),
+		OpenPlans:     key.NewBinding(key.WithKeys("ctrl+p"), key.WithHelp("ctrl+p", "plans")),
 		NewThread:     key.NewBinding(key.WithKeys("ctrl+n"), key.WithHelp("ctrl+n", "new thread")),
 		NextInput:     key.NewBinding(key.WithKeys("ctrl+j"), key.WithHelp("ctrl+j", "next ⏎")),
 		PrevInput:     key.NewBinding(key.WithKeys("ctrl+k"), key.WithHelp("ctrl+k", "prev ⏎")),
@@ -65,7 +67,7 @@ func (k ComposerKeys) ShortHelp() []key.Binding {
 func (k ComposerKeys) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
 		{k.Send, k.Newline, k.Stop},
-		{k.FocusRail, k.NewThread, k.NextInput, k.PrevInput},
+		{k.FocusRail, k.OpenPlans, k.NewThread, k.NextInput, k.PrevInput},
 		{k.PrevThread, k.NextThread, k.PrevWorkspace, k.NextWorkspace},
 		{k.ScrollUp, k.ScrollDown, k.ScrollTop, k.ScrollBottom},
 		{k.Help, k.Quit},
@@ -140,4 +142,72 @@ func (k HelpKeys) ShortHelp() []key.Binding {
 
 func (k HelpKeys) FullHelp() [][]key.Binding {
 	return [][]key.Binding{{k.Close, k.Hide}}
+}
+
+// PlanKeys defines key bindings active in the main-pane plan step view.
+type PlanKeys struct {
+	Up       key.Binding
+	Down     key.Binding
+	Open     key.Binding
+	Select   key.Binding
+	Worktree key.Binding
+	History  key.Binding
+	Refresh  key.Binding
+	Full     key.Binding
+	Close    key.Binding
+	Back     key.Binding
+	moveHint key.Binding
+}
+
+func DefaultPlanKeys() PlanKeys {
+	return PlanKeys{
+		Up:       key.NewBinding(key.WithKeys("up"), key.WithHelp("↑", "up")),
+		Down:     key.NewBinding(key.WithKeys("down"), key.WithHelp("↓", "down")),
+		Open:     key.NewBinding(key.WithKeys("enter"), key.WithHelp("↵", "open step")),
+		Select:   key.NewBinding(key.WithKeys("space"), key.WithHelp("space", "select")),
+		Worktree: key.NewBinding(key.WithKeys("w"), key.WithHelp("w", "worktree")),
+		History:  key.NewBinding(key.WithKeys("h"), key.WithHelp("h", "history")),
+		Refresh:  key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "refresh")),
+		Full:     key.NewBinding(key.WithKeys("f"), key.WithHelp("f", "full")),
+		Close:    key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "close")),
+		Back:     key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back to thread")),
+		moveHint: key.NewBinding(key.WithKeys("up", "down"), key.WithHelp("↑↓", "move")),
+	}
+}
+
+func (k PlanKeys) ShortHelp() []key.Binding {
+	return []key.Binding{k.Open, k.moveHint, k.History, k.Refresh, k.Full, k.Back}
+}
+
+func (k PlanKeys) FullHelp() [][]key.Binding {
+	return [][]key.Binding{
+		{k.Up, k.Down, k.Open, k.Select},
+		{k.Worktree, k.History, k.Refresh, k.Full},
+		{k.Close, k.Back},
+	}
+}
+
+// AgentLogKeys defines key bindings active when viewing a subagent's live log.
+type AgentLogKeys struct {
+	Up     key.Binding
+	Down   key.Binding
+	Follow key.Binding
+	Back   key.Binding
+}
+
+func DefaultAgentLogKeys() AgentLogKeys {
+	return AgentLogKeys{
+		Up:     key.NewBinding(key.WithKeys("pgup", "up"), key.WithHelp("↑/pgup", "scroll")),
+		Down:   key.NewBinding(key.WithKeys("pgdown", "down"), key.WithHelp("↓/pgdn", "scroll")),
+		Follow: key.NewBinding(key.WithKeys("end"), key.WithHelp("end", "follow")),
+		Back:   key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back to thread")),
+	}
+}
+
+func (k AgentLogKeys) ShortHelp() []key.Binding {
+	return []key.Binding{k.Up, k.Down, k.Follow, k.Back}
+}
+
+func (k AgentLogKeys) FullHelp() [][]key.Binding {
+	return [][]key.Binding{{k.Up, k.Down, k.Follow, k.Back}}
 }

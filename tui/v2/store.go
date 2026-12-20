@@ -49,6 +49,27 @@ type ThreadInfo struct {
 	Archived      bool
 }
 
+// LiveAgentInfo pairs a subagent row with its parent thread/workspace metadata
+// and observed elapsed time so rail, status line, and plan step view stay in sync.
+type LiveAgentInfo struct {
+	Worker        sdk.Subagent
+	ThreadID      sdk.ID
+	ThreadTitle   string
+	WorkspaceName string
+	StartedAt     time.Time
+}
+
+// RailPlansSummary holds the grouped plan rows rendered inside the rail's PLANS section.
+type RailPlansSummary struct {
+	ThisRunning  []sdk.PlanSummary
+	ThisPartial  []sdk.PlanSummary
+	ThisPending  int
+	OtherRunning []sdk.PlanSummary
+	RunningCount int
+	OpenCount    int
+	ClosedCount  int
+}
+
 // ContextMeter describes the active thread's context window occupancy.
 type ContextMeter struct {
 	Known     bool
@@ -78,6 +99,28 @@ type Store struct {
 	ExpandedWorkspaceCollapsed bool
 	ShowAllThreadsWorkspace    map[string]bool
 	WorkspacesSectionCollapsed bool
+	PlansSectionExpanded       bool
+	AgentsSectionExpanded      bool
+	AutoOpenRunningSections    bool
+	plansAutoOpened            bool
+	agentsAutoOpened           bool
+
+	Plans                    []sdk.PlanSummary
+	PlansMore                bool
+	PlansErr                 error
+	ActivePlanID             string
+	ActivePlan               *sdk.Plan
+	ActivePlanErr            error
+	ActivePlanHistory        []sdk.PlanRunRecord
+	ActivePlanHistoryNext    sdk.ID
+	ActivePlanHistoryLoading bool
+	ActivePlanActivity       *sdk.PlanActivityRun
+
+	Subagents         []sdk.Subagent
+	SubagentUsage     sdk.Usage
+	PlanSubagents     []sdk.Subagent
+	PlanSubagentOwner sdk.ID
+	SubagentStartedAt map[sdk.ID]time.Time
 
 	ActiveState     *sdk.State
 	Transcript      *sdk.Transcript
@@ -113,6 +156,7 @@ func NewStore(launchCWD string) *Store {
 		lastSeenMS:              make(map[sdk.ID]uint64),
 		unread:                  make(map[sdk.ID]bool),
 		attentionFromIntro:      make(map[sdk.ID]bool),
+		SubagentStartedAt:       make(map[sdk.ID]time.Time),
 	}
 }
 
@@ -427,6 +471,9 @@ func (s *Store) SetActiveThread(id sdk.ID) {
 	s.ActiveState = nil
 	s.GitDiff = nil
 	s.GitDiffErr = nil
+	s.Subagents = nil
+	s.SubagentUsage = sdk.Usage{}
+	s.ActivePlanActivity = nil
 	s.RunTaskID = ""
 	s.RunStartedAt = time.Time{}
 	s.StoppedTaskID = ""
@@ -729,10 +776,311 @@ func (s *Store) ContextUsage() ContextMeter {
 }
 
 func (s *Store) SpendUsage() sdk.Usage {
-	if s.ActiveState == nil {
-		return sdk.Usage{}
+	var u sdk.Usage
+	if s.ActiveState != nil {
+		u = s.ActiveState.Usage
 	}
-	return s.ActiveState.Usage
+	u.InputTokens += s.SubagentUsage.InputTokens
+	u.OutputTokens += s.SubagentUsage.OutputTokens
+	u.CacheReadTokens += s.SubagentUsage.CacheReadTokens
+	u.CacheWriteTokens += s.SubagentUsage.CacheWriteTokens
+	u.TotalTokens += s.SubagentUsage.TotalTokens
+	u.CostUSD += s.SubagentUsage.CostUSD
+	return u
+}
+
+// ApplyPlans updates the store-wide plan catalog from ext.plan.list.
+func (s *Store) ApplyPlans(update sdk.PlanListUpdate) {
+	if update.Err != nil {
+		s.PlansErr = update.Err
+		return
+	}
+	s.Plans = slices.Clone(update.Plans)
+	s.PlansMore = update.More
+	s.PlansErr = nil
+	if s.AutoOpenRunningSections && !s.plansAutoOpened {
+		for _, p := range s.Plans {
+			if !p.Closed && p.Done < p.Total && p.Running {
+				s.PlansSectionExpanded = true
+				s.plansAutoOpened = true
+				break
+			}
+		}
+	}
+}
+
+// ApplyPlanDetail updates the currently viewed plan document from ext.plan.get.
+func (s *Store) ApplyPlanDetail(planID string, update sdk.PlanUpdate) {
+	if planID != s.ActivePlanID {
+		return
+	}
+	if update.Err != nil {
+		s.ActivePlanErr = update.Err
+		return
+	}
+	cp := update.Snapshot.Plan
+	s.ActivePlan = &cp
+	s.ActivePlanErr = nil
+}
+
+// ApplyPlanHistory updates run history pages for the currently viewed plan.
+func (s *Store) ApplyPlanHistory(planID string, before sdk.ID, page sdk.PlanHistoryPage) {
+	if planID != s.ActivePlanID {
+		return
+	}
+	s.ActivePlanHistoryLoading = false
+	if before == "" {
+		s.ActivePlanHistory = slices.Clone(page.Runs)
+	} else {
+		s.ActivePlanHistory = append(s.ActivePlanHistory, page.Runs...)
+	}
+	s.ActivePlanHistoryNext = page.Next
+}
+
+// ApplyPlanActivity updates the active thread's latest/running plan run strip.
+func (s *Store) ApplyPlanActivity(threadID sdk.ID, update sdk.PlanActivityUpdate) {
+	if threadID != s.ActiveThreadID {
+		return
+	}
+	if update.Err != nil {
+		return
+	}
+	s.ActivePlanActivity = update.Run
+}
+
+// ApplySubagents updates the active thread's subagent roster and cumulative spend.
+func (s *Store) ApplySubagents(threadID sdk.ID, update sdk.SubagentUpdate, now time.Time) {
+	if threadID != s.ActiveThreadID {
+		return
+	}
+	if update.Err != nil {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	s.Subagents = slices.Clone(update.Workers)
+	s.SubagentUsage = update.Usage
+	s.trackSubagentStarts(update.Workers, now)
+	if s.AutoOpenRunningSections && !s.agentsAutoOpened && s.LiveSubagentCount() > 0 {
+		s.AgentsSectionExpanded = true
+		s.agentsAutoOpened = true
+	}
+}
+
+// ApplyPlanSubagents updates the subagent roster for an active plan run's thread.
+func (s *Store) ApplyPlanSubagents(threadID sdk.ID, update sdk.SubagentUpdate, now time.Time) {
+	if threadID != s.PlanSubagentOwner || update.Err != nil {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	s.PlanSubagents = slices.Clone(update.Workers)
+	s.trackSubagentStarts(update.Workers, now)
+}
+
+func (s *Store) trackSubagentStarts(workers []sdk.Subagent, now time.Time) {
+	for _, w := range workers {
+		if w.Active() {
+			if _, ok := s.SubagentStartedAt[w.ID]; !ok {
+				s.SubagentStartedAt[w.ID] = now
+			}
+		}
+	}
+}
+
+// FocusedWorkspaceCWD returns the canonical directory for the focused workspace.
+func (s *Store) FocusedWorkspaceCWD() string {
+	if ws := s.workspaceByID[s.FocusedWorkspaceID]; ws != nil && ws.CWD != "" {
+		return ws.CWD
+	}
+	if s.ActiveState != nil && s.ActiveState.Agent.CWD != "" {
+		return s.ActiveState.Agent.CWD
+	}
+	return s.LaunchCWD
+}
+
+// PlanMatchesFocusedWorkspace reports whether planWorkspace belongs to the focused workspace.
+func (s *Store) PlanMatchesFocusedWorkspace(planWorkspace string) bool {
+	if planWorkspace == "" {
+		return false
+	}
+	cleanPlan := filepath.Clean(planWorkspace)
+	if cwd := s.FocusedWorkspaceCWD(); cwd != "" && samePath(cleanPlan, cwd) {
+		return true
+	}
+	if ws := s.workspaceByID[s.FocusedWorkspaceID]; ws != nil {
+		for _, id := range ws.Threads {
+			if info := s.Threads[id]; info != nil && info.Checkout != nil && info.Checkout.CWD != "" {
+				if samePath(cleanPlan, info.Checkout.CWD) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// PlanWorkspaceLabel returns a short display name for a plan's workspace path.
+func (s *Store) PlanWorkspaceLabel(planWorkspace string) string {
+	if planWorkspace == "" {
+		return ""
+	}
+	clean := filepath.Clean(planWorkspace)
+	for _, ws := range s.Workspaces {
+		if ws.CWD != "" && samePath(ws.CWD, clean) {
+			return ws.Name
+		}
+		for _, id := range ws.Threads {
+			if info := s.Threads[id]; info != nil && info.Checkout != nil && info.Checkout.CWD != "" && samePath(info.Checkout.CWD, clean) {
+				return ws.Name
+			}
+		}
+	}
+	return workspaceBaseName(clean, "workspace")
+}
+
+// RailPlans computes the exact groupings and counts for the rail's PLANS section.
+// Closed and Complete (done == total) plans never appear in the open rail rows.
+func (s *Store) RailPlans() RailPlansSummary {
+	var out RailPlansSummary
+	for _, p := range s.Plans {
+		if p.Closed {
+			out.ClosedCount++
+			continue
+		}
+		if p.Total > 0 && p.Done >= p.Total {
+			continue // Complete plans never show in the rail.
+		}
+		out.OpenCount++
+		if p.Running {
+			out.RunningCount++
+		}
+		if s.PlanMatchesFocusedWorkspace(p.Workspace) {
+			switch {
+			case p.Running:
+				out.ThisRunning = append(out.ThisRunning, p)
+			case p.Done > 0:
+				out.ThisPartial = append(out.ThisPartial, p)
+			default:
+				out.ThisPending++
+			}
+		} else if p.Running {
+			out.OtherRunning = append(out.OtherRunning, p)
+		}
+	}
+	return out
+}
+
+// LiveSubagents returns active workers (from active thread and active plan run,
+// deduplicated by worker ID) with workspace, thread, and elapsed metadata.
+func (s *Store) LiveSubagents() []LiveAgentInfo {
+	seen := make(map[sdk.ID]bool)
+	var out []LiveAgentInfo
+	appendWorkers := func(threadID sdk.ID, workers []sdk.Subagent) {
+		wsName, thTitle := s.threadContextLabels(threadID)
+		for _, w := range workers {
+			if !w.Active() || seen[w.ID] {
+				continue
+			}
+			seen[w.ID] = true
+			out = append(out, LiveAgentInfo{
+				Worker:        w,
+				ThreadID:      threadID,
+				ThreadTitle:   thTitle,
+				WorkspaceName: wsName,
+				StartedAt:     s.SubagentStartedAt[w.ID],
+			})
+		}
+	}
+	appendWorkers(s.ActiveThreadID, s.Subagents)
+	if s.PlanSubagentOwner.Valid() && s.PlanSubagentOwner != s.ActiveThreadID {
+		appendWorkers(s.PlanSubagentOwner, s.PlanSubagents)
+	}
+	return out
+}
+
+// AllKnownSubagents returns active workers first, then retained recent workers
+// from the active thread so the AGENTS section stays informative when opened.
+func (s *Store) AllKnownSubagents() []LiveAgentInfo {
+	out := s.LiveSubagents()
+	seen := make(map[sdk.ID]bool, len(out))
+	for _, a := range out {
+		seen[a.Worker.ID] = true
+	}
+	wsName, thTitle := s.threadContextLabels(s.ActiveThreadID)
+	for _, w := range s.Subagents {
+		if seen[w.ID] {
+			continue
+		}
+		seen[w.ID] = true
+		out = append(out, LiveAgentInfo{
+			Worker:        w,
+			ThreadID:      s.ActiveThreadID,
+			ThreadTitle:   thTitle,
+			WorkspaceName: wsName,
+			StartedAt:     s.SubagentStartedAt[w.ID],
+		})
+	}
+	return out
+}
+
+// LiveSubagentCount returns the exact count of currently active subagents.
+// Both the rail AGENTS header and the status line read this single method.
+func (s *Store) LiveSubagentCount() int {
+	return len(s.LiveSubagents())
+}
+
+// FindSubagent looks up a worker by ID across active thread and plan run rosters.
+func (s *Store) FindSubagent(id sdk.ID) (LiveAgentInfo, bool) {
+	for _, a := range s.AllKnownSubagents() {
+		if a.Worker.ID == id {
+			return a, true
+		}
+	}
+	if s.PlanSubagentOwner.Valid() {
+		wsName, thTitle := s.threadContextLabels(s.PlanSubagentOwner)
+		for _, w := range s.PlanSubagents {
+			if w.ID == id {
+				return LiveAgentInfo{
+					Worker:        w,
+					ThreadID:      s.PlanSubagentOwner,
+					ThreadTitle:   thTitle,
+					WorkspaceName: wsName,
+					StartedAt:     s.SubagentStartedAt[w.ID],
+				}, true
+			}
+		}
+	}
+	return LiveAgentInfo{}, false
+}
+
+// PlanWorkers returns the worker roster for the active plan's running thread.
+func (s *Store) PlanWorkers(run *sdk.PlanActiveRun) []sdk.Subagent {
+	if run == nil {
+		return nil
+	}
+	if run.ThreadID == s.ActiveThreadID {
+		return s.Subagents
+	}
+	if run.ThreadID == s.PlanSubagentOwner {
+		return s.PlanSubagents
+	}
+	return nil
+}
+
+func (s *Store) threadContextLabels(id sdk.ID) (wsName, thTitle string) {
+	if info := s.Threads[id]; info != nil {
+		wsName = info.WorkspaceName
+		thTitle = ThreadDisplayTitle(info)
+		return wsName, thTitle
+	}
+	wsName = s.ActiveWorkspaceName()
+	if id.Valid() {
+		thTitle = "#" + string(id)
+	}
+	return wsName, thTitle
 }
 
 func (s *Store) WorkspaceByID(id string) *Workspace {

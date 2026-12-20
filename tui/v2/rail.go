@@ -24,25 +24,49 @@ type railItemKind uint8
 
 const (
 	railSectionHeader railItemKind = iota
+	railSectionDivider
+	railSubheader
 	railWorkspaceRow
 	railThreadRow
 	railMoreThreadsRow
 	railEmptyHint
+	railPlansHeader
+	railPlanRow
+	railPlanPendingRow
+	railPlanClosedRow
+	railAgentsHeader
+	railAgentRow
+	railAgentSubRow
 )
 
 type railItem struct {
 	kind        railItemKind
 	workspaceID string
 	threadID    sdk.ID
+	planID      string
+	workerID    sdk.ID
 	label       string
+	rightLabel  string
 	hiddenCount int
+	running     bool
 }
 
 func (it railItem) selectable() bool {
-	return it.kind == railSectionHeader ||
-		it.kind == railWorkspaceRow ||
-		it.kind == railThreadRow ||
-		it.kind == railMoreThreadsRow
+	switch it.kind {
+	case railSectionHeader,
+		railWorkspaceRow,
+		railThreadRow,
+		railMoreThreadsRow,
+		railPlansHeader,
+		railPlanRow,
+		railPlanPendingRow,
+		railPlanClosedRow,
+		railAgentsHeader,
+		railAgentRow:
+		return true
+	default:
+		return false
+	}
 }
 
 func (it railItem) key() string {
@@ -55,12 +79,24 @@ func (it railItem) key() string {
 		return "th:" + string(it.threadID)
 	case railMoreThreadsRow:
 		return "more:" + it.workspaceID
+	case railPlansHeader:
+		return "sec:plans"
+	case railPlanRow:
+		return "plan:" + it.planID
+	case railPlanPendingRow:
+		return "plan:pending"
+	case railPlanClosedRow:
+		return "plan:closed"
+	case railAgentsHeader:
+		return "sec:agents"
+	case railAgentRow:
+		return "agent:" + string(it.workerID)
 	default:
 		return ""
 	}
 }
 
-// RailModel owns the flat-cursor left rail (Workspaces section in Phase 2–3).
+// RailModel owns the single flat-cursor left rail across WORKSPACES, PLANS, and AGENTS.
 type RailModel struct {
 	keys             RailKeys
 	items            []railItem
@@ -68,6 +104,8 @@ type RailModel struct {
 	scroll           int
 	lastBodyH        int
 	plusSelectedOnly bool
+	activePlanID     string
+	activeAgentID    sdk.ID
 }
 
 func NewRailModel(keys RailKeys) RailModel {
@@ -78,9 +116,12 @@ func (r *RailModel) SetPlusSelectedOnly(v bool) {
 	r.plusSelectedOnly = v
 }
 
+func (r *RailModel) SetActiveOverlay(planID string, agentID sdk.ID) {
+	r.activePlanID = planID
+	r.activeAgentID = agentID
+}
+
 // visibleThreadsForWorkspace returns the threads shown under an expanded workspace.
-// By default it shows the active thread, any running/attention threads, and up to
-// defaultVisibleThreads recent threads so other workspaces remain visible.
 func visibleThreadsForWorkspace(store *Store, ws *Workspace) (shown []sdk.ID, hidden int) {
 	if ws == nil || len(ws.Threads) == 0 {
 		return nil, 0
@@ -90,20 +131,17 @@ func visibleThreadsForWorkspace(store *Store, ws *Workspace) (shown []sdk.ID, hi
 	}
 
 	selected := make(map[sdk.ID]bool, defaultVisibleThreads+2)
-	// Always keep active thread and any attention thread (input, running, unread) visible.
 	for _, id := range ws.Threads {
 		if id == store.ActiveThreadID || store.ThreadAttention(id) != AttentionIdle {
 			selected[id] = true
 		}
 	}
-	// Fill remaining slots up to defaultVisibleThreads in recency order.
 	for _, id := range ws.Threads {
 		if len(selected) >= defaultVisibleThreads {
 			break
 		}
 		selected[id] = true
 	}
-	// Preserve recency order from ws.Threads.
 	shown = make([]sdk.ID, 0, len(selected))
 	for _, id := range ws.Threads {
 		if selected[id] {
@@ -120,9 +158,10 @@ func (r *RailModel) Sync(store *Store) {
 		prevKey = r.items[r.cursor].key()
 	}
 
-	items := make([]railItem, 0, 1+len(store.Workspaces)*2+defaultVisibleThreads)
-	items = append(items, railItem{kind: railSectionHeader, label: "WORKSPACES"})
+	items := make([]railItem, 0, 8+len(store.Workspaces)*2+defaultVisibleThreads)
 
+	// 1. WORKSPACES section (always open by default).
+	items = append(items, railItem{kind: railSectionHeader, label: "WORKSPACES"})
 	if !store.WorkspacesSectionCollapsed {
 		for _, ws := range store.Workspaces {
 			items = append(items, railItem{
@@ -167,6 +206,101 @@ func (r *RailModel) Sync(store *Store) {
 		}
 	}
 
+	// 2. PLANS section (collapsed by default).
+	plans := store.RailPlans()
+	items = append(items, railItem{kind: railSectionDivider})
+	items = append(items, railItem{kind: railPlansHeader, label: "PLANS"})
+	if store.PlansSectionExpanded {
+		hasThis := len(plans.ThisRunning) > 0 || len(plans.ThisPartial) > 0 || plans.ThisPending > 0
+		if hasThis {
+			wsLabel := store.ActiveWorkspaceName()
+			if wsLabel == "" {
+				wsLabel = "workspace"
+			}
+			items = append(items, railItem{kind: railSubheader, label: wsLabel})
+			for _, p := range plans.ThisRunning {
+				items = append(items, railItem{
+					kind:       railPlanRow,
+					planID:     p.ID,
+					label:      text.OneLine(p.Title),
+					rightLabel: fmt.Sprintf("%d/%d", p.Done, p.Total),
+					running:    true,
+				})
+			}
+			for _, p := range plans.ThisPartial {
+				items = append(items, railItem{
+					kind:       railPlanRow,
+					planID:     p.ID,
+					label:      text.OneLine(p.Title),
+					rightLabel: fmt.Sprintf("%d/%d", p.Done, p.Total),
+				})
+			}
+			if plans.ThisPending > 0 {
+				items = append(items, railItem{
+					kind:        railPlanPendingRow,
+					label:       fmt.Sprintf("+%d pending", plans.ThisPending),
+					hiddenCount: plans.ThisPending,
+				})
+			}
+		}
+		if len(plans.OtherRunning) > 0 {
+			items = append(items, railItem{kind: railSubheader, label: "other · running"})
+			for _, p := range plans.OtherRunning {
+				items = append(items, railItem{
+					kind:       railPlanRow,
+					planID:     p.ID,
+					label:      text.OneLine(p.Title),
+					rightLabel: store.PlanWorkspaceLabel(p.Workspace),
+					running:    true,
+				})
+			}
+		}
+		if !hasThis && len(plans.OtherRunning) == 0 && plans.ClosedCount == 0 {
+			items = append(items, railItem{kind: railEmptyHint, label: "no open plans"})
+		}
+		if plans.ClosedCount > 0 {
+			items = append(items, railItem{
+				kind:        railPlanClosedRow,
+				label:       fmt.Sprintf("%d closed · ctrl+p", plans.ClosedCount),
+				hiddenCount: plans.ClosedCount,
+			})
+		}
+	}
+
+	// 3. AGENTS section (collapsed by default).
+	items = append(items, railItem{kind: railSectionDivider})
+	items = append(items, railItem{kind: railAgentsHeader, label: "AGENTS"})
+	if store.AgentsSectionExpanded {
+		agents := store.AllKnownSubagents()
+		if len(agents) == 0 {
+			items = append(items, railItem{kind: railEmptyHint, label: "no active agents"})
+		} else {
+			for _, a := range agents {
+				items = append(items, railItem{
+					kind:     railAgentRow,
+					workerID: a.Worker.ID,
+					threadID: a.ThreadID,
+					label:    text.OneLine(a.Worker.Title),
+					running:  a.Worker.Active(),
+				})
+				sub := a.WorkspaceName
+				if a.ThreadTitle != "" {
+					if sub != "" {
+						sub += " · "
+					}
+					sub += a.ThreadTitle
+				}
+				if sub != "" {
+					items = append(items, railItem{
+						kind:     railAgentSubRow,
+						workerID: a.Worker.ID,
+						label:    sub,
+					})
+				}
+			}
+		}
+	}
+
 	r.items = items
 
 	// Restore cursor to same item, else active thread, else first selectable row.
@@ -190,6 +324,20 @@ func (r *RailModel) Sync(store *Store) {
 	}
 	r.cursor = r.firstSelectable()
 	r.ensureVisible(r.lastBodyH)
+}
+
+// FocusByKey places the rail cursor back onto the exact row key (e.g. after Esc from Plan view).
+func (r *RailModel) FocusByKey(targetKey string) {
+	if targetKey == "" {
+		return
+	}
+	for i, it := range r.items {
+		if it.selectable() && it.key() == targetKey {
+			r.cursor = i
+			r.ensureVisible(r.lastBodyH)
+			return
+		}
+	}
 }
 
 // FocusActiveThread moves the rail cursor onto the active thread if visible.
@@ -237,9 +385,6 @@ func (r *RailModel) HandleClick(x, y, width int, store *Store) tea.Cmd {
 	if y < railHeaderRows {
 		return nil
 	}
-	if r.lastBodyH > 0 && y-railHeaderRows >= r.lastBodyH {
-		return nil
-	}
 	idx := r.scroll + (y - railHeaderRows)
 	if idx < 0 || idx >= len(r.items) {
 		return nil
@@ -249,12 +394,19 @@ func (r *RailModel) HandleClick(x, y, width int, store *Store) tea.Cmd {
 		return nil
 	}
 	r.cursor = idx
+	return r.activateItem(it, x, width, true, store)
+}
+
+func (r *RailModel) activateItem(it railItem, clickX, width int, isClick bool, store *Store) tea.Cmd {
 	switch it.kind {
 	case railSectionHeader:
 		return func() tea.Msg { return ToggleWorkspacesSectionMsg{} }
+	case railPlansHeader:
+		return func() tea.Msg { return TogglePlansSectionMsg{} }
+	case railAgentsHeader:
+		return func() tea.Msg { return ToggleAgentsSectionMsg{} }
 	case railWorkspaceRow:
-		// Clicking the "+" affordance on the right side of an expanded workspace creates a thread.
-		if it.workspaceID == store.ExpandedWorkspaceID && x >= width-3 {
+		if isClick && it.workspaceID == store.ExpandedWorkspaceID && clickX >= width-3 {
 			ws := store.WorkspaceByID(it.workspaceID)
 			cwd := ""
 			if ws != nil {
@@ -272,6 +424,15 @@ func (r *RailModel) HandleClick(x, y, width int, store *Store) tea.Cmd {
 	case railMoreThreadsRow:
 		wsID := it.workspaceID
 		return func() tea.Msg { return ToggleShowAllThreadsMsg{WorkspaceID: wsID} }
+	case railPlanRow:
+		id, from := it.planID, it.key()
+		return func() tea.Msg { return OpenPlanMsg{PlanID: id, FromRailKey: from} }
+	case railPlanPendingRow, railPlanClosedRow:
+		from := it.key()
+		return func() tea.Msg { return OpenPlansListMsg{FromRailKey: from} }
+	case railAgentRow:
+		wid, tid, from := it.workerID, it.threadID, it.key()
+		return func() tea.Msg { return OpenAgentLogMsg{WorkerID: wid, ThreadID: tid, FromRailKey: from} }
 	}
 	return nil
 }
@@ -314,27 +475,67 @@ func (r RailModel) Update(msg tea.Msg, store *Store) (RailModel, tea.Cmd) {
 	case key.Matches(k, r.keys.Expand):
 		if r.cursor >= 0 && r.cursor < len(r.items) {
 			it := r.items[r.cursor]
-			if it.kind == railSectionHeader && store.WorkspacesSectionCollapsed {
-				return r, func() tea.Msg { return ToggleWorkspacesSectionMsg{} }
-			}
-			if it.kind == railMoreThreadsRow {
+			switch it.kind {
+			case railSectionHeader:
+				if store.WorkspacesSectionCollapsed {
+					return r, func() tea.Msg { return ToggleWorkspacesSectionMsg{} }
+				}
+				return r, nil
+			case railPlansHeader:
+				if !store.PlansSectionExpanded {
+					return r, func() tea.Msg { return TogglePlansSectionMsg{} }
+				}
+				return r, nil
+			case railAgentsHeader:
+				if !store.AgentsSectionExpanded {
+					return r, func() tea.Msg { return ToggleAgentsSectionMsg{} }
+				}
+				return r, nil
+			case railMoreThreadsRow:
 				wsID := it.workspaceID
 				return r, func() tea.Msg { return ToggleShowAllThreadsMsg{WorkspaceID: wsID} }
+			case railWorkspaceRow:
+				if store.ExpandedWorkspaceID != it.workspaceID {
+					id := it.workspaceID
+					return r, func() tea.Msg { return ExpandWorkspaceMsg{WorkspaceID: id, Expanded: true} }
+				}
+				return r, nil
 			}
-		}
-		if ws := r.SelectedWorkspace(store); ws != nil && store.ExpandedWorkspaceID != ws.ID {
-			id := ws.ID
-			return r, func() tea.Msg { return ExpandWorkspaceMsg{WorkspaceID: id, Expanded: true} }
 		}
 		return r, nil
 	case key.Matches(k, r.keys.Collapse):
 		if r.cursor >= 0 && r.cursor < len(r.items) {
 			it := r.items[r.cursor]
-			if it.kind == railSectionHeader && !store.WorkspacesSectionCollapsed {
-				return r, func() tea.Msg { return ToggleWorkspacesSectionMsg{} }
-			}
-			if it.kind == railThreadRow || it.kind == railMoreThreadsRow {
-				// Jump to parent workspace row.
+			switch it.kind {
+			case railSectionHeader:
+				if !store.WorkspacesSectionCollapsed {
+					return r, func() tea.Msg { return ToggleWorkspacesSectionMsg{} }
+				}
+			case railPlansHeader:
+				if store.PlansSectionExpanded {
+					return r, func() tea.Msg { return TogglePlansSectionMsg{} }
+				}
+			case railAgentsHeader:
+				if store.AgentsSectionExpanded {
+					return r, func() tea.Msg { return ToggleAgentsSectionMsg{} }
+				}
+			case railPlanRow, railPlanPendingRow, railPlanClosedRow:
+				for i := r.cursor - 1; i >= 0; i-- {
+					if r.items[i].kind == railPlansHeader {
+						r.cursor = i
+						r.ensureVisible(r.lastBodyH)
+						break
+					}
+				}
+			case railAgentRow:
+				for i := r.cursor - 1; i >= 0; i-- {
+					if r.items[i].kind == railAgentsHeader {
+						r.cursor = i
+						r.ensureVisible(r.lastBodyH)
+						break
+					}
+				}
+			case railThreadRow, railMoreThreadsRow:
 				for i := r.cursor - 1; i >= 0; i-- {
 					if r.items[i].kind == railWorkspaceRow && r.items[i].workspaceID == it.workspaceID {
 						r.cursor = i
@@ -342,11 +543,11 @@ func (r RailModel) Update(msg tea.Msg, store *Store) (RailModel, tea.Cmd) {
 						break
 					}
 				}
-				return r, nil
-			}
-			if it.kind == railWorkspaceRow && store.ExpandedWorkspaceID == it.workspaceID {
-				id := it.workspaceID
-				return r, func() tea.Msg { return ExpandWorkspaceMsg{WorkspaceID: id, Expanded: false} }
+			case railWorkspaceRow:
+				if store.ExpandedWorkspaceID == it.workspaceID {
+					id := it.workspaceID
+					return r, func() tea.Msg { return ExpandWorkspaceMsg{WorkspaceID: id, Expanded: false} }
+				}
 			}
 		}
 		return r, nil
@@ -354,22 +555,7 @@ func (r RailModel) Update(msg tea.Msg, store *Store) (RailModel, tea.Cmd) {
 		if r.cursor < 0 || r.cursor >= len(r.items) {
 			return r, nil
 		}
-		it := r.items[r.cursor]
-		switch it.kind {
-		case railSectionHeader:
-			return r, func() tea.Msg { return ToggleWorkspacesSectionMsg{} }
-		case railThreadRow:
-			id := it.threadID
-			return r, func() tea.Msg { return SwitchThreadMsg{ThreadID: id} }
-		case railWorkspaceRow:
-			expanded := store.ExpandedWorkspaceID != it.workspaceID
-			id := it.workspaceID
-			return r, func() tea.Msg { return ExpandWorkspaceMsg{WorkspaceID: id, Expanded: expanded} }
-		case railMoreThreadsRow:
-			wsID := it.workspaceID
-			return r, func() tea.Msg { return ToggleShowAllThreadsMsg{WorkspaceID: wsID} }
-		}
-		return r, nil
+		return r, r.activateItem(r.items[r.cursor], 0, 0, false, store)
 	case key.Matches(k, r.keys.NewThread):
 		if ws := r.SelectedWorkspace(store); ws != nil {
 			wsID, cwd := ws.ID, ws.CWD
@@ -432,13 +618,11 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 	}
 	out := make([]string, 0, height)
 
-	// Top brand + connection status row.
 	out = append(out, renderRailBrand(store, pal, width, now))
 	if height == 1 {
 		return out
 	}
 
-	// Quiet divider below brand.
 	out = append(out, pal.Ink(theme.RoleQuiet, strings.Repeat("─", width)))
 	bodyHeight := height - railHeaderRows
 	r.lastBodyH = bodyHeight
@@ -498,7 +682,15 @@ func renderRailBrand(store *Store, pal *theme.Palette, width int, now time.Time)
 }
 
 func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Palette, width int, focused bool, now time.Time) string {
+	isSelected := focused && idx == r.cursor
+
 	switch it.kind {
+	case railSectionDivider:
+		return pal.Ink(theme.RoleQuiet, strings.Repeat("─", width))
+
+	case railSubheader:
+		return text.Fit("   "+pal.Ink(theme.RoleQuiet, text.Truncate(it.label, max(1, width-4))), width)
+
 	case railSectionHeader:
 		arrow := "▾"
 		if store.WorkspacesSectionCollapsed {
@@ -507,7 +699,7 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 		left := " " + pal.Ink(theme.RoleQuiet, arrow) + " " + pal.Ink(theme.RoleStrong, it.label)
 		right := pal.Ink(theme.RoleQuiet, strconv.Itoa(len(store.Workspaces))) + " "
 		row := joinLeftRight(left, right, width)
-		if focused && idx == r.cursor {
+		if isSelected {
 			return pal.PaintSelectedRow(row, true)
 		}
 		return row
@@ -515,7 +707,6 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 	case railWorkspaceRow:
 		ws := store.WorkspaceByID(it.workspaceID)
 		expanded := it.workspaceID == store.ExpandedWorkspaceID
-		isSelected := focused && idx == r.cursor
 
 		var right string
 		if expanded {
@@ -540,7 +731,7 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 		}
 
 		rightW := text.Width(right)
-		nameRoom := max(1, width-rightW-4) // " ▾ " (3) + 1 gap
+		nameRoom := max(1, width-rightW-4)
 		name := text.Truncate(text.OneLine(it.label), nameRoom)
 		var left string
 		if expanded {
@@ -556,8 +747,7 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 
 	case railThreadRow:
 		info := store.Threads[it.threadID]
-		isActive := it.threadID == store.ActiveThreadID
-		isCursor := idx == r.cursor
+		isActive := it.threadID == store.ActiveThreadID && r.activePlanID == "" && !r.activeAgentID.Valid()
 		att := store.ThreadAttention(it.threadID)
 		glyph := threadAttentionGlyph(info, att, pal)
 
@@ -577,19 +767,19 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 			prefix = " " + pal.Ink(theme.RoleAccent, "›") + " "
 		}
 		badgeW := text.Width(badge)
-		titleRoom := max(1, width-6-badgeW) // prefix(3) + glyph(1) + space(1) + right margin(1)
+		titleRoom := max(1, width-6-badgeW)
 		title := text.Truncate(it.label, titleRoom)
 		switch {
 		case isActive:
 			title = pal.Ink(theme.RoleStrong, title)
-		case (focused && isCursor) || att == AttentionUnread || att == AttentionInput:
+		case isSelected || att == AttentionUnread || att == AttentionInput:
 			title = pal.Ink(theme.RoleNormal, title)
 		default:
 			title = pal.Ink(theme.RoleQuiet, title)
 		}
 		row := joinLeftRight(prefix+glyph+" "+title, badge, width)
 		switch {
-		case focused && isCursor:
+		case isSelected:
 			return pal.PaintSelectedRow(row, true)
 		case isActive:
 			return pal.PaintSelectedRow(row, false)
@@ -600,10 +790,137 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 	case railMoreThreadsRow:
 		label := text.Truncate(it.label, max(1, width-5))
 		row := text.Fit("   "+pal.Ink(theme.RoleQuiet, label), width)
-		if focused && idx == r.cursor {
+		if isSelected {
 			return pal.PaintSelectedRow(row, true)
 		}
 		return row
+
+	case railPlansHeader:
+		arrow := "▸"
+		if store.PlansSectionExpanded {
+			arrow = "▾"
+		}
+		plans := store.RailPlans()
+		var right string
+		switch {
+		case plans.RunningCount > 0:
+			right = pal.Ink(theme.RoleWarning, fmt.Sprintf("◐ %d", plans.RunningCount)) +
+				pal.Ink(theme.RoleQuiet, fmt.Sprintf(" · %d open", plans.OpenCount)) + " "
+		case plans.OpenCount > 0:
+			right = pal.Ink(theme.RoleQuiet, fmt.Sprintf("%d open", plans.OpenCount)) + " "
+		case plans.ClosedCount > 0:
+			right = pal.Ink(theme.RoleQuiet, fmt.Sprintf("%d closed", plans.ClosedCount)) + " "
+		}
+		left := " " + pal.Ink(theme.RoleQuiet, arrow) + " " + pal.Ink(theme.RoleStrong, it.label)
+		row := joinLeftRight(left, right, width)
+		if isSelected {
+			return pal.PaintSelectedRow(row, true)
+		}
+		return row
+
+	case railPlanRow:
+		isOpened := r.activePlanID != "" && r.activePlanID == it.planID
+		glyph := pal.Ink(theme.RoleQuiet, "○")
+		rightRole := theme.RoleQuiet
+		if it.running {
+			glyph = pal.Ink(theme.RoleWarning, "◐")
+			if strings.Contains(it.rightLabel, "/") {
+				rightRole = theme.RoleWarning
+			}
+		}
+		right := pal.Ink(rightRole, text.Truncate(it.rightLabel, 10)) + " "
+		prefix := "   "
+		if isOpened && !pal.Fills {
+			prefix = " " + pal.Ink(theme.RoleAccent, "›") + " "
+		}
+		titleRoom := max(1, width-text.Width(right)-6)
+		title := text.Truncate(it.label, titleRoom)
+		if isOpened || isSelected || it.running {
+			title = pal.Ink(theme.RoleNormal, title)
+		} else {
+			title = pal.Ink(theme.RoleQuiet, title)
+		}
+		row := joinLeftRight(prefix+glyph+" "+title, right, width)
+		switch {
+		case isSelected:
+			return pal.PaintSelectedRow(row, true)
+		case isOpened:
+			return pal.PaintSelectedRow(row, false)
+		default:
+			return row
+		}
+
+	case railPlanPendingRow:
+		label := text.Truncate(it.label, max(1, width-6))
+		row := text.Fit("     "+pal.Ink(theme.RoleQuiet, label), width)
+		if isSelected {
+			return pal.PaintSelectedRow(row, true)
+		}
+		return row
+
+	case railPlanClosedRow:
+		label := text.Truncate(it.label, max(1, width-4))
+		row := text.Fit("   "+pal.Ink(theme.RoleQuiet, label), width)
+		if isSelected {
+			return pal.PaintSelectedRow(row, true)
+		}
+		return row
+
+	case railAgentsHeader:
+		arrow := "▸"
+		if store.AgentsSectionExpanded {
+			arrow = "▾"
+		}
+		liveCount := store.LiveSubagentCount()
+		var right string
+		if liveCount > 0 {
+			right = pal.Ink(theme.RoleWarning, fmt.Sprintf("◐ %d", liveCount)) + " "
+		} else if len(store.Subagents) > 0 {
+			right = pal.Ink(theme.RoleQuiet, strconv.Itoa(len(store.Subagents))) + " "
+		}
+		left := " " + pal.Ink(theme.RoleQuiet, arrow) + " " + pal.Ink(theme.RoleStrong, it.label)
+		row := joinLeftRight(left, right, width)
+		if isSelected {
+			return pal.PaintSelectedRow(row, true)
+		}
+		return row
+
+	case railAgentRow:
+		isOpened := r.activeAgentID.Valid() && r.activeAgentID == it.workerID
+		info, _ := store.FindSubagent(it.workerID)
+		glyph := pal.Ink(theme.RoleQuiet, "○")
+		right := ""
+		switch {
+		case info.Worker.Active():
+			glyph = pal.Ink(theme.RoleWarning, "◐")
+			if !info.StartedAt.IsZero() {
+				right = pal.Ink(theme.RoleQuiet, FormatShortElapsed(now.Sub(info.StartedAt))) + " "
+			}
+		case info.Worker.Status == "ok":
+			glyph = pal.Ink(theme.RoleSuccess, "✓")
+		case info.Worker.Status != "":
+			glyph = pal.Ink(theme.RoleError, "✗")
+		}
+		titleRoom := max(1, width-text.Width(right)-4)
+		title := text.Truncate(it.label, titleRoom)
+		if isOpened || isSelected || info.Worker.Active() {
+			title = pal.Ink(theme.RoleNormal, title)
+		} else {
+			title = pal.Ink(theme.RoleQuiet, title)
+		}
+		row := joinLeftRight(" "+glyph+" "+title, right, width)
+		switch {
+		case isSelected:
+			return pal.PaintSelectedRow(row, true)
+		case isOpened:
+			return pal.PaintSelectedRow(row, false)
+		default:
+			return row
+		}
+
+	case railAgentSubRow:
+		sub := text.Truncate(it.label, max(1, width-4))
+		return text.Fit("   "+pal.Ink(theme.RoleQuiet, sub), width)
 
 	case railEmptyHint:
 		hint := text.Truncate(it.label, max(1, width-4))

@@ -24,6 +24,10 @@ type fakeBackend struct {
 	states      map[sdk.ID]sdk.State
 	gitDiffs    map[sdk.ID]sdk.GitDiffSummary
 	intro       sdk.IntroReport
+	plans       []sdk.PlanSummary
+	planDetails map[string]sdk.Plan
+	planHistory map[string][]sdk.PlanRunRecord
+	subagents   map[sdk.ID][]sdk.Subagent
 	submitted   []sdk.Input
 	aborted     []sdk.ID
 	createdCWDs []string
@@ -295,6 +299,73 @@ func (f *fakeBackend) WatchIntro(ctx context.Context, scope sdk.IntroScope) <-ch
 	return ch
 }
 
+func (f *fakeBackend) WatchPlans(ctx context.Context, _ string, _ int) <-chan sdk.PlanListUpdate {
+	ch := make(chan sdk.PlanListUpdate, 1)
+	f.mu.Lock()
+	plans := append([]sdk.PlanSummary(nil), f.plans...)
+	f.mu.Unlock()
+	ch <- sdk.PlanListUpdate{Plans: plans}
+	go func() {
+		<-ctx.Done()
+		close(ch)
+	}()
+	return ch
+}
+
+func (f *fakeBackend) WatchPlan(ctx context.Context, _, planID string) <-chan sdk.PlanUpdate {
+	ch := make(chan sdk.PlanUpdate, 1)
+	f.mu.Lock()
+	p, ok := f.planDetails[planID]
+	f.mu.Unlock()
+	if ok {
+		ch <- sdk.PlanUpdate{Snapshot: sdk.PlanSnapshot{Revision: "rev-plan-1", Plan: p}}
+	}
+	go func() {
+		<-ctx.Done()
+		close(ch)
+	}()
+	return ch
+}
+
+func (f *fakeBackend) WatchPlanActivity(ctx context.Context, _ sdk.ID) <-chan sdk.PlanActivityUpdate {
+	ch := make(chan sdk.PlanActivityUpdate, 1)
+	ch <- sdk.PlanActivityUpdate{}
+	go func() {
+		<-ctx.Done()
+		close(ch)
+	}()
+	return ch
+}
+
+func (f *fakeBackend) PlanHistory(_ context.Context, _, planID string, _ sdk.ID) (sdk.PlanHistoryPage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return sdk.PlanHistoryPage{Runs: append([]sdk.PlanRunRecord(nil), f.planHistory[planID]...)}, nil
+}
+
+func (f *fakeBackend) SetPlanClosed(_ context.Context, _, _ string, _ bool) error { return nil }
+
+func (f *fakeBackend) RunPlan(_ context.Context, _ sdk.ID, _ sdk.PlanSelection) (sdk.ID, error) {
+	return "801", nil
+}
+
+func (f *fakeBackend) RunPlanInWorktree(_ context.Context, _ sdk.PlanWorktreeSource, _ sdk.PlanSelection) (sdk.PlanWorktreeRun, error) {
+	return sdk.PlanWorktreeRun{RunID: "802", ThreadID: "803", Title: "worktree run"}, nil
+}
+
+func (f *fakeBackend) WatchSubagents(ctx context.Context, thread sdk.ID) <-chan sdk.SubagentUpdate {
+	ch := make(chan sdk.SubagentUpdate, 1)
+	f.mu.Lock()
+	workers := append([]sdk.Subagent(nil), f.subagents[thread]...)
+	f.mu.Unlock()
+	ch <- sdk.SubagentUpdate{Workers: workers}
+	go func() {
+		<-ctx.Done()
+		close(ch)
+	}()
+	return ch
+}
+
 func drainCmds(t *testing.T, m *Model, cmd tea.Cmd, steps int) {
 	t.Helper()
 	queue := []tea.Cmd{cmd}
@@ -418,8 +489,8 @@ func TestFocusRailNavigationAndThreadSwitch(t *testing.T) {
 		t.Fatalf("expected FocusRail after Tab on empty composer, got %v", m.Focus())
 	}
 
-	// Move down to collapsed "hush" workspace and expand with right arrow.
-	for range 4 {
+	// Move down to collapsed "hush" workspace (past thread "2") and expand with right arrow.
+	for range 2 {
 		m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	}
 	_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyRight})
@@ -1354,6 +1425,241 @@ func TestPhase3AttentionStatesCtrlJKAndConfigOptions(t *testing.T) {
 					t.Errorf("expected '+' hidden when PlusSelectedOnly=true and rail unfocused, got %q", railPart)
 				}
 			}
+		}
+	})
+}
+
+func make26PlanFixture() ([]sdk.PlanSummary, map[string]sdk.Plan, map[string][]sdk.PlanRunRecord) {
+	plans := []sdk.PlanSummary{
+		// THIS WORKSPACE (/work/hush): 1 running, 2 partial, 4 pending = 7 open
+		{ID: "p-run-1", Title: "Apply review simplifications to workspace trust, plan tools and coding tools", Revision: 3, Workspace: "/work/hush", Total: 8, Done: 7, Running: true},
+		{ID: "p-part-1", Title: "Improve Hush delegate merge flow and bounded public log formatting", Revision: 2, Workspace: "/work/hush", Total: 5, Done: 4},
+		{ID: "p-part-2", Title: "Live activity dashboard and terminal notification coalescing", Revision: 1, Workspace: "/work/hush", Total: 7, Done: 1},
+		{ID: "p-pend-1", Title: "Pending plan one with a long descriptive title near sixty chars", Revision: 1, Workspace: "/work/hush", Total: 4, Done: 0},
+		{ID: "p-pend-2", Title: "Pending plan two with a long descriptive title near sixty chars", Revision: 1, Workspace: "/work/hush", Total: 3, Done: 0},
+		{ID: "p-pend-3", Title: "Pending plan three with a long descriptive title near sixty ch", Revision: 1, Workspace: "/work/hush", Total: 6, Done: 0},
+		{ID: "p-pend-4", Title: "Pending plan four with a long descriptive title near sixty chr", Revision: 1, Workspace: "/work/hush", Total: 2, Done: 0},
+		// OTHER workspaces: 1 running (canvas), 1 non-running open (tempo) -> total 9 open
+		{ID: "p-other-run", Title: "Infinite Canvas layout engine and GPU viewport stabilization", Revision: 4, Workspace: "/work/canvas", Total: 6, Done: 3, Running: true},
+		{ID: "p-other-idle", Title: "Tempo ingestion pipeline schema cleanup and query validation", Revision: 1, Workspace: "/work/tempo", Total: 5, Done: 2},
+	}
+	// 17 closed plans (total 9 + 17 = 26 plans)
+	for i := range 17 {
+		id := "p-closed-" + string(rune('a'+i))
+		plans = append(plans, sdk.PlanSummary{
+			ID:        id,
+			Title:     "Archived historical plan " + id + " with roughly sixty characters of text",
+			Revision:  1,
+			Workspace: "/work/hush",
+			Total:     4,
+			Done:      4,
+			Closed:    true,
+		})
+	}
+
+	ro := true
+	details := map[string]sdk.Plan{
+		"p-run-1": {
+			ID:        "p-run-1",
+			Revision:  3,
+			Title:     "Apply review simplifications to workspace trust, plan tools and coding tools",
+			Workspace: "/work/hush",
+			Steps: []sdk.PlanStep{
+				{ID: "s1", Title: "Audit trust prompts", Prompt: "Check all trust prompts.", Status: "done"},
+				{ID: "s2", Title: "Merge duplicate plan tools", Prompt: "Combine duplicate handlers.", Status: "done"},
+				{ID: "s3", Title: "Simplify review delegation", Prompt: "Use read-only delegate.", Status: "done"},
+				{ID: "s4", Title: "Drop unused coding flags", Prompt: "Remove dead options.", Status: "done"},
+				{ID: "s5", Title: "Update tool descriptions", Prompt: "Clarify tool specs.", Status: "done"},
+				{ID: "s6", Title: "Cover trust changes with tests", Prompt: "Add unit tests.", Status: "done"},
+				{ID: "s7", Title: "Run the full suite", Prompt: "Verify go test passes.", Status: "done"},
+				{
+					ID: "s8", Title: "Final review pass", Prompt: "Check the diff against the plan before closing.", Status: "pending",
+					Delegate: &sdk.PlanDelegate{ReadOnly: &ro, Model: "anthropic/claude-opus-4"},
+				},
+			},
+			Runs: []sdk.PlanActiveRun{{ID: "900", ThreadID: "3", StepIDs: []string{"s8"}}},
+		},
+	}
+	history := map[string][]sdk.PlanRunRecord{
+		"p-run-1": {
+			{ID: "900", Revision: 3, ThreadID: "3", StepIDs: []string{"s8"}, State: "running"},
+			{ID: "899", Revision: 2, ThreadID: "3", StepIDs: []string{"s6", "s7"}, State: "finished"},
+		},
+	}
+	return plans, details, history
+}
+
+func TestPhase4PlansAgentsAndPlanStepView(t *testing.T) {
+	t0 := time.Date(2026, 4, 10, 12, 0, 0, 0, time.UTC)
+	plans, details, history := make26PlanFixture()
+
+	setup := func(t *testing.T, opts Options) (*Model, *fakeBackend) {
+		t.Helper()
+		fb := newFakeBackend()
+		fb.plans = plans
+		fb.planDetails = details
+		fb.planHistory = history
+		fb.subagents = map[sdk.ID][]sdk.Subagent{
+			"3": {{
+				ID:       "701",
+				Title:    "reviewer",
+				CWD:      "/work/hush",
+				ReadOnly: true,
+				Status:   "reading",
+				Model:    "anthropic/claude-opus-4",
+				Thinking: "high",
+				Text:     "→ read plan r3\n→ diff 16 files\nComparing each hunk with its step...",
+			}},
+		}
+		if opts.CWD == "" {
+			opts.CWD = "/work/hush"
+		}
+		m := New(context.Background(), fb, opts)
+		m.now = t0
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+		m.Update(dirLoadedMsg{seq: m.dirSeq, threads: fb.threads, workspaces: fb.workspaces})
+		m.store.SetActiveThread("3")
+		st := fb.states["3"]
+		st.Window.Entries = fb.entries["3"]
+		m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 1, State: st}, t0)
+		m.store.ApplyPlans(sdk.PlanListUpdate{Plans: plans})
+		m.store.ApplySubagents("3", sdk.SubagentUpdate{Workers: fb.subagents["3"]}, t0)
+		m.now = t0.Add(66 * time.Second)
+		m.rail.Sync(m.store)
+		return m, fb
+	}
+
+	t.Run("collapsed_by_default_with_exact_counts_and_status_line_parity", func(t *testing.T) {
+		m, _ := setup(t, Options{})
+		defer m.Close()
+
+		if m.store.PlansSectionExpanded || m.store.AgentsSectionExpanded {
+			t.Fatal("expected PLANS and AGENTS collapsed by default")
+		}
+		v := m.View()
+		assertFrameGeometry(t, v.Content, 140, 34)
+		plain := ansi.Strip(v.Content)
+		for _, want := range []string{"▸ PLANS", "◐ 2 · 9 open", "▸ AGENTS", "◐ 1", "Subagents 1"} {
+			if !strings.Contains(plain, want) {
+				t.Errorf("expected %q in collapsed view:\n%s", want, plain)
+			}
+		}
+	})
+
+	t.Run("expanded_plans_and_agents_in_rail_hide_closed_and_truncate", func(t *testing.T) {
+		m, _ := setup(t, Options{})
+		defer m.Close()
+
+		m.store.PlansSectionExpanded = true
+		m.store.AgentsSectionExpanded = true
+		m.rail.Sync(m.store)
+
+		v := m.View()
+		assertFrameGeometry(t, v.Content, 140, 34)
+		plain := ansi.Strip(v.Content)
+		for _, want := range []string{
+			"▾ PLANS", "hush", "7/8", "4/5", "1/7", "+4 pending",
+			"other · running", "canvas", "17 closed · ctrl+p",
+			"▾ AGENTS", "reviewer", "hush · code look",
+		} {
+			if !strings.Contains(plain, want) {
+				t.Errorf("expected %q in expanded rail:\n%s", want, plain)
+			}
+		}
+		if strings.Contains(plain, "Archived historical plan") {
+			t.Errorf("closed plans must never appear in the rail:\n%s", plain)
+		}
+	})
+
+	t.Run("open_plan_from_rail_shows_steps_live_subagent_tail_history_full_and_restores_focus", func(t *testing.T) {
+		m, _ := setup(t, Options{})
+		defer m.Close()
+
+		m.store.PlansSectionExpanded = true
+		m.rail.Sync(m.store)
+		m.setFocus(FocusRail)
+		m.rail.FocusByKey("plan:p-run-1")
+
+		// Enter on plan opens MainPlan while rail remains visible.
+		_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		if cmd == nil {
+			t.Fatal("expected OpenPlanMsg on Enter")
+		}
+		op, ok := cmd().(OpenPlanMsg)
+		if !ok || op.PlanID != "p-run-1" || op.FromRailKey != "plan:p-run-1" {
+			t.Fatalf("unexpected OpenPlanMsg: %#v", op)
+		}
+		m.Update(op)
+		m.store.ApplyPlanDetail("p-run-1", sdk.PlanUpdate{Snapshot: sdk.PlanSnapshot{Revision: "r1", Plan: details["p-run-1"]}})
+		m.store.ApplyPlanHistory("p-run-1", "", sdk.PlanHistoryPage{Runs: history["p-run-1"]})
+		m.planView.Open("p-run-1", op.FromRailKey, m.store.ActivePlan)
+
+		if m.Mode() != MainPlan {
+			t.Fatalf("expected MainPlan mode, got %v", m.Mode())
+		}
+		v := m.View()
+		assertFrameGeometry(t, v.Content, 140, 34)
+		plain := ansi.Strip(v.Content)
+		for _, want := range []string{
+			"WORKSPACES", "STEPS", "Final review pass", "running", "STEP 8 · RUNNING",
+			"Comparing each hunk with its step...", "▸ read plan r3", "↳ reviewer",
+		} {
+			if !strings.Contains(plain, want) {
+				t.Errorf("expected %q in plan step view:\n%s", want, plain)
+			}
+		}
+
+		// 'h' toggles run history, 'esc' returns from history to steps.
+		m.Update(tea.KeyPressMsg{Text: "h", Code: 'h'})
+		if !strings.Contains(ansi.Strip(m.View().Content), "RUN HISTORY") {
+			t.Fatal("expected RUN HISTORY after pressing h")
+		}
+		m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+		if !strings.Contains(ansi.Strip(m.View().Content), "STEP 8 · RUNNING") {
+			t.Fatal("expected Esc to leave history back to steps")
+		}
+
+		// 'f' toggles full detail view, 'f' again toggles back.
+		m.Update(tea.KeyPressMsg{Text: "f", Code: 'f'})
+		if !m.planView.fullDetail {
+			t.Fatal("expected f to enable fullDetail")
+		}
+		m.Update(tea.KeyPressMsg{Text: "f", Code: 'f'})
+		if m.planView.fullDetail {
+			t.Fatal("expected second f to disable fullDetail")
+		}
+
+		// Esc closes plan view back to MainThread AND returns rail focus to "plan:p-run-1".
+		_, closeCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+		drainCmds(t, m, closeCmd, 2)
+		if m.Mode() != MainThread {
+			t.Fatalf("expected MainThread after Esc, got %v", m.Mode())
+		}
+		if m.Focus() != FocusRail {
+			t.Fatalf("expected focus returned to FocusRail, got %v", m.Focus())
+		}
+		if got := m.rail.items[m.rail.cursor].key(); got != "plan:p-run-1" {
+			t.Fatalf("expected rail cursor restored to plan:p-run-1, got %q", got)
+		}
+	})
+
+	t.Run("ctrl_p_opens_all_26_plans_and_auto_open_running_option", func(t *testing.T) {
+		m, _ := setup(t, Options{AutoOpenRunningSections: true})
+		defer m.Close()
+
+		if !m.store.PlansSectionExpanded || !m.store.AgentsSectionExpanded {
+			t.Fatal("expected AutoOpenRunningSections=true to auto-open running PLANS and AGENTS")
+		}
+
+		m.Update(tea.KeyPressMsg{Code: 'p', Mod: tea.ModCtrl})
+		if m.Mode() != MainPlansList {
+			t.Fatalf("expected MainPlansList on ctrl+p, got %v", m.Mode())
+		}
+		v := m.View()
+		assertFrameGeometry(t, v.Content, 140, 34)
+		plain := ansi.Strip(v.Content)
+		if !strings.Contains(plain, "ALL PLANS") || !strings.Contains(plain, "26 total") {
+			t.Fatalf("expected ALL PLANS with 26 total:\n%s", plain)
 		}
 	})
 }

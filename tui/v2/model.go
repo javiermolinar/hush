@@ -50,6 +50,16 @@ const (
 	FocusRail
 )
 
+// MainMode identifies what is displayed in the main pane beside the rail.
+type MainMode uint8
+
+const (
+	MainThread MainMode = iota
+	MainPlan
+	MainPlansList
+	MainAgentLog
+)
+
 // FillMode controls background surface fills (auto, on, off).
 type FillMode = theme.FillMode
 
@@ -68,6 +78,7 @@ type Options struct {
 	RailKey                   string // key to move focus from empty composer to rail (default "tab")
 	SortWorkspacesByAttention bool   // sort workspaces by attention state instead of fixed order
 	PlusSelectedOnly          bool   // show "+" new-thread affordance only on the selected rail row
+	AutoOpenRunningSections   bool   // auto-open Plans/Agents rail sections when one starts running
 }
 
 // Model is the root Bubble Tea v2 model owning terminal size, layout mode,
@@ -78,10 +89,11 @@ type Model struct {
 	backend Backend
 	opts    Options
 
-	width  int
-	height int
-	layout LayoutMode
-	focus  FocusZone
+	width    int
+	height   int
+	layout   LayoutMode
+	focus    FocusZone
+	mainMode MainMode
 
 	palette     theme.Palette
 	activeTheme theme.NamedTheme
@@ -90,19 +102,28 @@ type Model struct {
 	store      *Store
 	rail       RailModel
 	threadView ThreadViewModel
+	planView   PlanViewModel
+	plansList  PlansListModel
+	agentLog   AgentLogModel
 	cKeys      ComposerKeys
 	rKeys      RailKeys
 
 	showHelp bool
 	now      time.Time
 
-	nextToken  uint64
-	dirSeq     uint64
-	dirWatch   watchLease[sdk.ThreadDirectoryUpdate]
-	dirWatchID []sdk.ID
-	threadFeed watchLease[sdk.StateUpdate]
-	gitFeed    watchLease[sdk.GitDiffUpdate]
-	introFeed  watchLease[sdk.IntroUpdate]
+	nextToken         uint64
+	dirSeq            uint64
+	dirWatch          watchLease[sdk.ThreadDirectoryUpdate]
+	dirWatchID        []sdk.ID
+	threadFeed        watchLease[sdk.StateUpdate]
+	gitFeed           watchLease[sdk.GitDiffUpdate]
+	introFeed         watchLease[sdk.IntroUpdate]
+	plansFeed         watchLease[sdk.PlanListUpdate]
+	plansFeedCWD      string
+	planFeed          watchLease[sdk.PlanUpdate]
+	planActivityFeed  watchLease[sdk.PlanActivityUpdate]
+	subagentsFeed     watchLease[sdk.SubagentUpdate]
+	planSubagentsFeed watchLease[sdk.SubagentUpdate]
 }
 
 // New constructs a v2 root model connected to backend.
@@ -122,6 +143,7 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 
 	store := NewStore(opts.CWD)
 	store.SortByAttention = opts.SortWorkspacesByAttention
+	store.AutoOpenRunningSections = opts.AutoOpenRunningSections
 	rail := NewRailModel(rKeys)
 	rail.SetPlusSelectedOnly(opts.PlusSelectedOnly)
 
@@ -134,12 +156,15 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 		height:      40,
 		layout:      LayoutWide,
 		focus:       FocusComposer,
+		mainMode:    MainThread,
 		palette:     pal,
 		activeTheme: activeTheme,
 		fills:       fills,
 		store:       store,
 		rail:        rail,
 		threadView:  NewThreadViewModel(cKeys, rKeys, &pal),
+		planView:    NewPlanViewModel(DefaultPlanKeys(), &pal),
+		agentLog:    NewAgentLogModel(DefaultAgentLogKeys(), &pal),
 		cKeys:       cKeys,
 		rKeys:       rKeys,
 		now:         time.Now(),
@@ -165,6 +190,7 @@ func (m *Model) Run() error {
 
 func (m *Model) Layout() LayoutMode { return m.layout }
 func (m *Model) Focus() FocusZone   { return m.focus }
+func (m *Model) Mode() MainMode     { return m.mainMode }
 func (m *Model) Store() *Store      { return m.store }
 
 func (m *Model) allocToken() uint64 {
@@ -177,6 +203,11 @@ func (m *Model) stopAllWatches() {
 	m.threadFeed.stop()
 	m.gitFeed.stop()
 	m.introFeed.stop()
+	m.plansFeed.stop()
+	m.planFeed.stop()
+	m.planActivityFeed.stop()
+	m.subagentsFeed.stop()
+	m.planSubagentsFeed.stop()
 }
 
 func (m *Model) Init() tea.Cmd {
@@ -187,6 +218,9 @@ func (m *Model) Init() tea.Cmd {
 		m.startIntroWatch(sdk.IntroScope{CWD: m.opts.CWD}),
 		tickEverySecond(),
 		dirRefreshEvery(),
+	}
+	if m.opts.CWD != "" {
+		cmds = append(cmds, m.startPlansWatch(m.opts.CWD))
 	}
 	if m.opts.ThreadID.Valid() {
 		cmds = append(cmds, m.switchThread(m.opts.ThreadID))
@@ -323,8 +357,183 @@ func (m *Model) switchThread(id sdk.ID) tea.Cmd {
 
 		// 5. Refresh directory watch list so active workspace threads are tracked.
 		cmds = append(cmds, m.syncDirectoryWatch())
+
+		// 6. Active thread subagents & plan activity watches.
+		cmds = append(cmds, m.startSubagentsWatch(id))
+		cmds = append(cmds, m.startPlanActivityWatch(id))
+
+		// 7. Ensure plans list watch tracks a trusted workspace directory.
+		if cwd := m.store.FocusedWorkspaceCWD(); cwd != "" {
+			cmds = append(cmds, m.startPlansWatch(cwd))
+		}
 	}
+	// Switching to a thread always returns main pane to the thread view.
+	m.closeSubViews()
 	return tea.Batch(cmds...)
+}
+
+func (m *Model) closeSubViews() {
+	m.mainMode = MainThread
+	m.planFeed.stop()
+	m.planSubagentsFeed.stop()
+	m.store.ActivePlanID = ""
+	m.store.ActivePlan = nil
+	m.store.ActivePlanErr = nil
+	m.store.PlanSubagentOwner = ""
+	m.store.PlanSubagents = nil
+	m.rail.SetActiveOverlay("", "")
+}
+
+func (m *Model) startPlansWatch(cwd string) tea.Cmd {
+	if m.backend == nil || cwd == "" {
+		return nil
+	}
+	if m.plansFeed.ch != nil && samePath(m.plansFeedCWD, cwd) {
+		return nil
+	}
+	m.plansFeed.stop()
+	m.plansFeedCWD = cwd
+	wctx, cancel := context.WithCancel(m.ctx)
+	tok := m.allocToken()
+	ch := m.backend.WatchPlans(wctx, cwd, 0)
+	m.plansFeed = watchLease[sdk.PlanListUpdate]{token: tok, cancel: cancel, ch: ch}
+	return nextFromChan(wctx, tok, ch,
+		func(t uint64, u sdk.PlanListUpdate) tea.Msg { return plansListMsg{token: t, update: u} },
+		func(t uint64) tea.Msg { return plansListClosedMsg{token: t} },
+	)
+}
+
+func (m *Model) startPlanDetailWatch(cwd, planID string) tea.Cmd {
+	if m.backend == nil || cwd == "" || planID == "" {
+		return nil
+	}
+	m.planFeed.stop()
+	wctx, cancel := context.WithCancel(m.ctx)
+	tok := m.allocToken()
+	ch := m.backend.WatchPlan(wctx, cwd, planID)
+	m.planFeed = watchLease[sdk.PlanUpdate]{token: tok, cancel: cancel, ch: ch}
+	return nextFromChan(wctx, tok, ch,
+		func(t uint64, u sdk.PlanUpdate) tea.Msg { return planDetailMsg{token: t, planID: planID, update: u} },
+		func(t uint64) tea.Msg { return planDetailClosedMsg{token: t} },
+	)
+}
+
+func (m *Model) startPlanActivityWatch(threadID sdk.ID) tea.Cmd {
+	if m.backend == nil || !threadID.Valid() {
+		return nil
+	}
+	m.planActivityFeed.stop()
+	wctx, cancel := context.WithCancel(m.ctx)
+	tok := m.allocToken()
+	ch := m.backend.WatchPlanActivity(wctx, threadID)
+	m.planActivityFeed = watchLease[sdk.PlanActivityUpdate]{token: tok, cancel: cancel, ch: ch}
+	return nextFromChan(wctx, tok, ch,
+		func(t uint64, u sdk.PlanActivityUpdate) tea.Msg {
+			return planActivityMsg{token: t, threadID: threadID, update: u}
+		},
+		func(t uint64) tea.Msg { return planActivityClosedMsg{token: t} },
+	)
+}
+
+func (m *Model) startSubagentsWatch(threadID sdk.ID) tea.Cmd {
+	if m.backend == nil || !threadID.Valid() {
+		return nil
+	}
+	m.subagentsFeed.stop()
+	wctx, cancel := context.WithCancel(m.ctx)
+	tok := m.allocToken()
+	ch := m.backend.WatchSubagents(wctx, threadID)
+	m.subagentsFeed = watchLease[sdk.SubagentUpdate]{token: tok, cancel: cancel, ch: ch}
+	return nextFromChan(wctx, tok, ch,
+		func(t uint64, u sdk.SubagentUpdate) tea.Msg {
+			return subagentsMsg{token: t, threadID: threadID, update: u}
+		},
+		func(t uint64) tea.Msg { return subagentsClosedMsg{token: t} },
+	)
+}
+
+func (m *Model) syncPlanSubagentsWatch(plan *sdk.Plan) tea.Cmd {
+	if m.backend == nil || plan == nil || len(plan.Runs) == 0 {
+		m.planSubagentsFeed.stop()
+		m.store.PlanSubagentOwner = ""
+		m.store.PlanSubagents = nil
+		return nil
+	}
+	runThread := plan.Runs[0].ThreadID
+	if !runThread.Valid() || runThread == m.store.ActiveThreadID {
+		m.planSubagentsFeed.stop()
+		m.store.PlanSubagentOwner = ""
+		m.store.PlanSubagents = nil
+		return nil
+	}
+	if m.store.PlanSubagentOwner == runThread && m.planSubagentsFeed.ch != nil {
+		return nil
+	}
+	m.planSubagentsFeed.stop()
+	m.store.PlanSubagentOwner = runThread
+	wctx, cancel := context.WithCancel(m.ctx)
+	tok := m.allocToken()
+	ch := m.backend.WatchSubagents(wctx, runThread)
+	m.planSubagentsFeed = watchLease[sdk.SubagentUpdate]{token: tok, cancel: cancel, ch: ch}
+	return nextFromChan(wctx, tok, ch,
+		func(t uint64, u sdk.SubagentUpdate) tea.Msg {
+			return planSubagentsMsg{token: t, threadID: runThread, update: u}
+		},
+		func(t uint64) tea.Msg { return planSubagentsClosedMsg{token: t} },
+	)
+}
+
+func (m *Model) loadPlanHistoryCmd(cwd, planID string, before sdk.ID) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	if b == nil || cwd == "" || planID == "" {
+		return nil
+	}
+	m.store.ActivePlanHistoryLoading = true
+	return func() tea.Msg {
+		page, err := b.PlanHistory(ctx, cwd, planID, before)
+		return planHistoryMsg{planID: planID, before: before, page: page, err: err}
+	}
+}
+
+func (m *Model) runPlanCmd(req PlanRunMsg) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	if b == nil {
+		return nil
+	}
+	sel := sdk.PlanSelection{
+		PlanID:    req.PlanID,
+		Revision:  req.Revision,
+		StepIDs:   req.StepIDs,
+		RequestID: newRequestID(),
+	}
+	threadID := m.store.ActiveThreadID
+	cwd := m.store.FocusedWorkspaceCWD()
+	return func() tea.Msg {
+		if req.Worktree {
+			src := sdk.PlanWorktreeSource{Thread: threadID}
+			if !src.Thread.Valid() {
+				src = sdk.PlanWorktreeSource{CWD: cwd}
+			}
+			res, err := b.RunPlanInWorktree(ctx, src, sel)
+			return planActionMsg{kind: "run-worktree", threadID: res.ThreadID, err: err}
+		}
+		_, err := b.RunPlan(ctx, threadID, sel)
+		return planActionMsg{kind: "run", threadID: threadID, err: err}
+	}
+}
+
+func (m *Model) togglePlanCloseCmd(planID string, closed bool) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	cwd := m.store.FocusedWorkspaceCWD()
+	if b == nil || cwd == "" {
+		return nil
+	}
+	return func() tea.Msg {
+		return planActionMsg{kind: "close", err: b.SetPlanClosed(ctx, cwd, planID, closed)}
+	}
 }
 
 func (m *Model) startGitDiffWatch(threadID sdk.ID, cwd string) tea.Cmd {
@@ -658,6 +867,125 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case plansListMsg:
+		if msg.token != m.plansFeed.token {
+			return m, nil
+		}
+		m.store.ApplyPlans(msg.update)
+		m.rail.Sync(m.store)
+		return m, nextFromChan(m.ctx, msg.token, m.plansFeed.ch,
+			func(t uint64, u sdk.PlanListUpdate) tea.Msg { return plansListMsg{token: t, update: u} },
+			func(t uint64) tea.Msg { return plansListClosedMsg{token: t} },
+		)
+
+	case plansListClosedMsg:
+		if msg.token == m.plansFeed.token {
+			m.plansFeed.ch = nil
+		}
+		return m, nil
+
+	case planDetailMsg:
+		if msg.token != m.planFeed.token {
+			return m, nil
+		}
+		m.store.ApplyPlanDetail(msg.planID, msg.update)
+		m.planView.SyncPlan(m.store.ActivePlan)
+		cmds := []tea.Cmd{
+			nextFromChan(m.ctx, msg.token, m.planFeed.ch,
+				func(t uint64, u sdk.PlanUpdate) tea.Msg {
+					return planDetailMsg{token: t, planID: msg.planID, update: u}
+				},
+				func(t uint64) tea.Msg { return planDetailClosedMsg{token: t} },
+			),
+		}
+		if cmd := m.syncPlanSubagentsWatch(m.store.ActivePlan); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		return m, tea.Batch(cmds...)
+
+	case planDetailClosedMsg:
+		if msg.token == m.planFeed.token {
+			m.planFeed.ch = nil
+		}
+		return m, nil
+
+	case planHistoryMsg:
+		if msg.err != nil {
+			m.store.ActivePlanHistoryLoading = false
+			m.store.Notice = "Plan history: " + text.OneLine(msg.err.Error())
+			m.store.NoticeRole = theme.RoleWarning
+		} else {
+			m.store.ApplyPlanHistory(msg.planID, msg.before, msg.page)
+		}
+		return m, nil
+
+	case planActivityMsg:
+		if msg.token != m.planActivityFeed.token {
+			return m, nil
+		}
+		m.store.ApplyPlanActivity(msg.threadID, msg.update)
+		return m, nextFromChan(m.ctx, msg.token, m.planActivityFeed.ch,
+			func(t uint64, u sdk.PlanActivityUpdate) tea.Msg {
+				return planActivityMsg{token: t, threadID: msg.threadID, update: u}
+			},
+			func(t uint64) tea.Msg { return planActivityClosedMsg{token: t} },
+		)
+
+	case planActivityClosedMsg:
+		if msg.token == m.planActivityFeed.token {
+			m.planActivityFeed.ch = nil
+		}
+		return m, nil
+
+	case planActionMsg:
+		if msg.err != nil {
+			m.store.Notice = "Plan: " + text.OneLine(msg.err.Error())
+			m.store.NoticeRole = theme.RoleError
+			return m, nil
+		}
+		if msg.kind == "run-worktree" && msg.threadID.Valid() {
+			return m, tea.Batch(m.loadDirectoryCmd(), m.switchThread(msg.threadID), m.setFocus(FocusComposer))
+		}
+		return m, nil
+
+	case subagentsMsg:
+		if msg.token != m.subagentsFeed.token {
+			return m, nil
+		}
+		m.store.ApplySubagents(msg.threadID, msg.update, m.now)
+		m.rail.Sync(m.store)
+		return m, nextFromChan(m.ctx, msg.token, m.subagentsFeed.ch,
+			func(t uint64, u sdk.SubagentUpdate) tea.Msg {
+				return subagentsMsg{token: t, threadID: msg.threadID, update: u}
+			},
+			func(t uint64) tea.Msg { return subagentsClosedMsg{token: t} },
+		)
+
+	case subagentsClosedMsg:
+		if msg.token == m.subagentsFeed.token {
+			m.subagentsFeed.ch = nil
+		}
+		return m, nil
+
+	case planSubagentsMsg:
+		if msg.token != m.planSubagentsFeed.token {
+			return m, nil
+		}
+		m.store.ApplyPlanSubagents(msg.threadID, msg.update, m.now)
+		m.rail.Sync(m.store)
+		return m, nextFromChan(m.ctx, msg.token, m.planSubagentsFeed.ch,
+			func(t uint64, u sdk.SubagentUpdate) tea.Msg {
+				return planSubagentsMsg{token: t, threadID: msg.threadID, update: u}
+			},
+			func(t uint64) tea.Msg { return planSubagentsClosedMsg{token: t} },
+		)
+
+	case planSubagentsClosedMsg:
+		if msg.token == m.planSubagentsFeed.token {
+			m.planSubagentsFeed.ch = nil
+		}
+		return m, nil
+
 	// Child-to-root intents.
 	case FocusRailMsg:
 		return m, m.setFocus(FocusRail)
@@ -689,6 +1017,95 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.rail.Sync(m.store)
 		return m, nil
 
+	case TogglePlansSectionMsg:
+		m.store.PlansSectionExpanded = !m.store.PlansSectionExpanded
+		m.rail.Sync(m.store)
+		return m, nil
+
+	case ToggleAgentsSectionMsg:
+		m.store.AgentsSectionExpanded = !m.store.AgentsSectionExpanded
+		m.rail.Sync(m.store)
+		return m, nil
+
+	case OpenPlanMsg:
+		cwd := m.store.FocusedWorkspaceCWD()
+		if cwd == "" {
+			cwd = m.opts.CWD
+		}
+		m.store.ActivePlanID = msg.PlanID
+		m.store.ActivePlan = nil
+		m.store.ActivePlanErr = nil
+		m.store.ActivePlanHistory = nil
+		m.mainMode = MainPlan
+		m.planView.Open(msg.PlanID, msg.FromRailKey, nil)
+		m.rail.SetActiveOverlay(msg.PlanID, "")
+		return m, tea.Batch(
+			m.setFocus(FocusComposer),
+			m.startPlanDetailWatch(cwd, msg.PlanID),
+			m.loadPlanHistoryCmd(cwd, msg.PlanID, ""),
+		)
+
+	case ClosePlanViewMsg:
+		fromKey := ""
+		if m.mainMode == MainPlan {
+			fromKey = m.planView.FromRailKey()
+		} else if m.mainMode == MainPlansList {
+			fromKey = m.plansList.FromRailKey()
+		}
+		m.closeSubViews()
+		m.rail.Sync(m.store)
+		if fromKey != "" {
+			m.rail.FocusByKey(fromKey)
+			return m, m.setFocus(FocusRail)
+		}
+		return m, m.setFocus(FocusComposer)
+
+	case OpenPlansListMsg:
+		m.closeSubViews()
+		m.mainMode = MainPlansList
+		m.plansList.Open(msg.FromRailKey)
+		return m, m.setFocus(FocusComposer)
+
+	case OpenAgentLogMsg:
+		m.closeSubViews()
+		m.mainMode = MainAgentLog
+		m.agentLog.Open(msg.WorkerID, msg.FromRailKey)
+		m.rail.SetActiveOverlay("", msg.WorkerID)
+		return m, m.setFocus(FocusComposer)
+
+	case CloseAgentLogMsg:
+		fromKey := m.agentLog.FromRailKey()
+		m.closeSubViews()
+		m.rail.Sync(m.store)
+		if fromKey != "" {
+			m.rail.FocusByKey(fromKey)
+			return m, m.setFocus(FocusRail)
+		}
+		return m, m.setFocus(FocusComposer)
+
+	case PlanRefreshMsg:
+		cwd := m.store.FocusedWorkspaceCWD()
+		if cwd == "" {
+			cwd = m.opts.CWD
+		}
+		return m, tea.Batch(
+			m.startPlanDetailWatch(cwd, msg.PlanID),
+			m.loadPlanHistoryCmd(cwd, msg.PlanID, ""),
+		)
+
+	case PlanHistoryRequestMsg:
+		cwd := m.store.FocusedWorkspaceCWD()
+		if cwd == "" {
+			cwd = m.opts.CWD
+		}
+		return m, m.loadPlanHistoryCmd(cwd, msg.PlanID, msg.Before)
+
+	case PlanRunMsg:
+		return m, m.runPlanCmd(msg)
+
+	case PlanToggleCloseMsg:
+		return m, m.togglePlanCloseCmd(msg.PlanID, msg.Closed)
+
 	case CreateThreadMsg:
 		m.store.Notice = "Creating thread…"
 		m.store.NoticeRole = theme.RoleQuiet
@@ -712,6 +1129,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.showHelp = true
 			m.store.Notice = ""
 			return m, nil
+		case "/plan":
+			m.closeSubViews()
+			m.mainMode = MainPlansList
+			m.plansList.Open("")
+			return m, m.setFocus(FocusComposer)
 		case "/new":
 			wsID, cwd := "", m.opts.CWD
 			if ws := m.store.WorkspaceByID(m.store.FocusedWorkspaceID); ws != nil {
@@ -787,6 +1209,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if key.Matches(msg, m.cKeys.OpenPlans) {
+			if m.mainMode == MainPlansList {
+				return m, func() tea.Msg { return ClosePlanViewMsg{} }
+			}
+			m.closeSubViews()
+			m.mainMode = MainPlansList
+			m.plansList.Open("")
+			return m, m.setFocus(FocusComposer)
+		}
 		if key.Matches(msg, m.cKeys.NewThread) {
 			ws := m.rail.SelectedWorkspace(m.store)
 			wsID, cwd := "", m.opts.CWD
@@ -829,6 +1260,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.rail, cmd = m.rail.Update(msg, m.store)
 		return m, cmd
 	}
+	switch m.mainMode {
+	case MainPlan:
+		var cmd tea.Cmd
+		m.planView, cmd = m.planView.Update(msg, m.store)
+		return m, cmd
+	case MainPlansList:
+		var cmd tea.Cmd
+		m.plansList, cmd = m.plansList.Update(msg, m.store)
+		return m, cmd
+	case MainAgentLog:
+		var cmd tea.Cmd
+		m.agentLog, cmd = m.agentLog.Update(msg)
+		return m, cmd
+	}
 	var cmd tea.Cmd
 	m.threadView, cmd = m.threadView.Update(msg, m.store, true)
 	return m, cmd
@@ -855,9 +1300,22 @@ func (m *Model) renderTooSmall() string {
 	return m.palette.Ink(theme.RoleQuiet, msg)
 }
 
+func (m *Model) renderMainPane(width, height int, compact bool) []string {
+	switch m.mainMode {
+	case MainPlan:
+		return m.planView.ViewLines(m.store, &m.palette, width, height, m.now)
+	case MainPlansList:
+		return m.plansList.ViewLines(m.store, &m.palette, width, height)
+	case MainAgentLog:
+		return m.agentLog.ViewLines(m.store, &m.palette, width, height, m.now)
+	default:
+		return m.threadView.ViewLines(m.store, &m.palette, m.focus, m.now, compact)
+	}
+}
+
 func (m *Model) renderWide() string {
 	railLines := m.rail.ViewLines(m.store, &m.palette, RailWidth, m.height, m.focus == FocusRail, m.now)
-	mainLines := m.threadView.ViewLines(m.store, &m.palette, m.focus, m.now, false)
+	mainLines := m.renderMainPane(m.mainWidth(), m.height, false)
 	if m.showHelp {
 		mainLines = overlayBottom(mainLines, m.threadView.RenderFullHelp(&m.palette, m.focus, m.mainWidth()))
 	}
@@ -879,7 +1337,7 @@ func (m *Model) renderWide() string {
 }
 
 func (m *Model) renderCompact() string {
-	mainLines := m.threadView.ViewLines(m.store, &m.palette, m.focus, m.now, true)
+	mainLines := m.renderMainPane(m.width, m.height, true)
 	// Phase 5 builds the full 2-line strip + dimmed drawer; in Phase 2, focusing
 	// the rail in narrow/tiny overlays the rail cleanly on the left so keyboard
 	// navigation already works at any terminal width.

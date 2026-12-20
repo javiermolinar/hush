@@ -843,6 +843,9 @@ func (tv *ThreadViewModel) renderStatusRule(store *Store, pal *theme.Palette, no
 	if model := store.ActiveModelLabel(); model != "" {
 		rightParts = append(rightParts, pal.Ink(theme.RoleQuiet, model))
 	}
+	if n := store.LiveSubagentCount(); n > 0 {
+		rightParts = append(rightParts, pal.Ink(theme.RoleQuiet, fmt.Sprintf("Subagents %d", n)))
+	}
 	if files, added, removed := store.DiffLineTotals(); files > 0 {
 		diff := pal.Ink(theme.RoleQuiet, fmt.Sprintf("± %d files", files))
 		if files == 1 {
