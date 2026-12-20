@@ -1196,3 +1196,164 @@ func TestClientSlashCommands(t *testing.T) {
 		}
 	})
 }
+
+func TestPhase3AttentionStatesCtrlJKAndConfigOptions(t *testing.T) {
+	t0 := time.Date(2026, 4, 10, 12, 0, 0, 0, time.UTC)
+
+	makeRows := func() ([]sdk.ThreadDirectoryRow, []*sdk.ThreadWorkspace) {
+		rows := []sdk.ThreadDirectoryRow{
+			{ID: "1", Title: "code look", Status: "done", LastMessageMS: 5000, Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/hush"}},
+			{ID: "2", Title: "install runta-dev", Status: "idle", LastMessageMS: 4500, Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/hush"}},
+			{ID: "3", Title: "ask user", Status: "parked", LastMessageMS: 4000, Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/francix"}},
+			{ID: "4", Title: "tempo job", Status: "running", LastMessageMS: 3500, Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/tempo"}},
+			{ID: "5", Title: "canvas run", Status: "running", LastMessageMS: 3000, Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/canvas"}},
+			{ID: "6", Title: "quiet notes", Status: "idle", LastMessageMS: 2000, Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/scratch"}},
+			{ID: "7", Title: "failed deploy", Status: "failed", LastMessageMS: 1000, Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/ops"}},
+		}
+		ws := []*sdk.ThreadWorkspace{
+			{ID: "git:/work/hush/.git", Name: "hush"},
+			{ID: "git:/work/hush/.git", Name: "hush"},
+			{ID: "git:/work/francix/.git", Name: "francix"},
+			{ID: "git:/work/tempo/.git", Name: "tempo"},
+			{ID: "git:/work/canvas/.git", Name: "canvas"},
+			{ID: "git:/work/scratch/.git", Name: "scratch"},
+			{ID: "git:/work/ops/.git", Name: "ops"},
+		}
+		return rows, ws
+	}
+
+	t.Run("collapsed_workspace_attention_badges_and_unread_lifecycle", func(t *testing.T) {
+		fb := newFakeBackend()
+		rows, ws := makeRows()
+		m := New(context.Background(), fb, Options{CWD: "/work/hush"})
+		defer m.Close()
+
+		m.now = t0
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+		m.Update(dirLoadedMsg{seq: m.dirSeq, threads: rows, workspaces: ws})
+		m.store.SetActiveThread("1")
+		m.rail.Sync(m.store)
+
+		// Advance clock 4 minutes and transition tempo job from running -> done (finished-unread).
+		m.now = t0.Add(4 * time.Minute)
+		m.store.ApplyDirectoryWatch(sdk.ThreadDirectoryReport{
+			Revision: 2,
+			Threads: []sdk.ThreadDirectoryRow{
+				{ID: "4", Title: "tempo job", Status: "done", LastMessageMS: 6000},
+			},
+		}, m.now)
+		m.rail.Sync(m.store)
+
+		in, run, unread := m.store.AttentionCounts()
+		if in != 2 || run != 1 || unread != 1 {
+			t.Fatalf("expected attention counts (2, 1, 1), got (%d, %d, %d)", in, run, unread)
+		}
+
+		plain := ansi.Strip(m.View().Content)
+		assertFrameGeometry(t, m.View().Content, 140, 30)
+		for _, want := range []string{"⏎ input", "✓ new", "◐ 4m", "⏎ 2 waiting · ctrl+j next"} {
+			if !strings.Contains(plain, want) {
+				t.Errorf("expected %q in view:\n%s", want, plain)
+			}
+		}
+		// Idle workspace "scratch" must not show any attention badge.
+		for _, line := range strings.Split(plain, "\n") {
+			if strings.Contains(line, "▸ scratch") {
+				railPart := strings.Split(line, "│")[0]
+				if strings.Contains(railPart, "input") || strings.Contains(railPart, "new") || strings.Contains(railPart, "◐") {
+					t.Errorf("idle workspace should be quiet, got %q", railPart)
+				}
+			}
+		}
+
+		// Switching to tempo thread "4" clears its unread state.
+		m.store.SetActiveThread("4")
+		m.rail.Sync(m.store)
+		if m.store.ThreadAttention("4") != AttentionIdle {
+			t.Fatalf("expected viewing unread thread 4 to clear unread state, got %v", m.store.ThreadAttention("4"))
+		}
+	})
+
+	t.Run("ctrl_j_and_ctrl_k_cycle_input_threads_and_alt_arrows_navigate", func(t *testing.T) {
+		fb := newFakeBackend()
+		rows, ws := makeRows()
+		m := New(context.Background(), fb, Options{CWD: "/work/hush"})
+		defer m.Close()
+
+		m.now = t0
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+		m.Update(dirLoadedMsg{seq: m.dirSeq, threads: rows, workspaces: ws})
+		m.store.SetActiveThread("1")
+		m.rail.Sync(m.store)
+
+		// ctrl+j jumps to first input thread ("3" in francix).
+		m.Update(tea.KeyPressMsg{Code: 'j', Mod: tea.ModCtrl})
+		if m.store.ActiveThreadID != "3" {
+			t.Fatalf("expected ctrl+j to jump to thread 3, got %q", m.store.ActiveThreadID)
+		}
+		// Second ctrl+j jumps to second input thread ("7" in ops).
+		m.Update(tea.KeyPressMsg{Code: 'j', Mod: tea.ModCtrl})
+		if m.store.ActiveThreadID != "7" {
+			t.Fatalf("expected second ctrl+j to jump to thread 7, got %q", m.store.ActiveThreadID)
+		}
+		// ctrl+k jumps back to "3".
+		m.Update(tea.KeyPressMsg{Code: 'k', Mod: tea.ModCtrl})
+		if m.store.ActiveThreadID != "3" {
+			t.Fatalf("expected ctrl+k to jump back to thread 3, got %q", m.store.ActiveThreadID)
+		}
+
+		// alt+up/down cycles threads inside hush.
+		m.store.SetActiveThread("1")
+		m.Update(tea.KeyPressMsg{Code: tea.KeyDown, Mod: tea.ModAlt})
+		if m.store.ActiveThreadID != "2" {
+			t.Fatalf("expected alt+down to move from thread 1 to 2, got %q", m.store.ActiveThreadID)
+		}
+		m.Update(tea.KeyPressMsg{Code: tea.KeyUp, Mod: tea.ModAlt})
+		if m.store.ActiveThreadID != "1" {
+			t.Fatalf("expected alt+up to move back to thread 1, got %q", m.store.ActiveThreadID)
+		}
+
+		// alt+right moves to next workspace (francix -> thread 3).
+		m.Update(tea.KeyPressMsg{Code: tea.KeyRight, Mod: tea.ModAlt})
+		if m.store.FocusedWorkspaceID != "git:/work/francix/.git" || m.store.ActiveThreadID != "3" {
+			t.Fatalf("expected alt+right to switch to francix/3, got %q/%q", m.store.FocusedWorkspaceID, m.store.ActiveThreadID)
+		}
+	})
+
+	t.Run("sort_by_attention_and_plus_selected_only_options", func(t *testing.T) {
+		fb := newFakeBackend()
+		rows, ws := makeRows()
+		m := New(context.Background(), fb, Options{
+			CWD:                       "/work/hush",
+			SortWorkspacesByAttention: true,
+			PlusSelectedOnly:          true,
+		})
+		defer m.Close()
+
+		m.now = t0
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+		m.Update(dirLoadedMsg{seq: m.dirSeq, threads: rows, workspaces: ws})
+		m.store.SetActiveThread("1")
+		m.rail.Sync(m.store)
+
+		// With SortWorkspacesByAttention, input workspaces (francix/ops) sort ahead of idle hush.
+		if len(m.store.Workspaces) < 2 {
+			t.Fatal("expected multiple workspaces")
+		}
+		firstAtt, _ := m.store.WorkspaceAttention(m.store.Workspaces[0], t0)
+		if firstAtt != AttentionInput {
+			t.Fatalf("expected first workspace to have AttentionInput when sorted by attention, got %v (%s)", firstAtt, m.store.Workspaces[0].Name)
+		}
+
+		// With PlusSelectedOnly and composer focused, expanded workspace row hides "+".
+		plain := ansi.Strip(m.View().Content)
+		for _, line := range strings.Split(plain, "\n") {
+			if strings.Contains(line, "▾ hush") {
+				railPart := strings.Split(line, "│")[0]
+				if strings.Contains(railPart, "+") {
+					t.Errorf("expected '+' hidden when PlusSelectedOnly=true and rail unfocused, got %q", railPart)
+				}
+			}
+		}
+	})
+}

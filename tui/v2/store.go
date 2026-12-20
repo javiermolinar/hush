@@ -18,6 +18,16 @@ const (
 	maxDirWatchThreads = 24
 )
 
+// AttentionKind classifies thread and workspace urgency in priority order.
+type AttentionKind uint8
+
+const (
+	AttentionIdle AttentionKind = iota
+	AttentionUnread
+	AttentionRunning
+	AttentionInput
+)
+
 // Workspace aggregates threads belonging to one canonical backend workspace.
 type Workspace struct {
 	ID      string
@@ -34,6 +44,7 @@ type ThreadInfo struct {
 	Title         string
 	Status        string
 	LastMessageMS uint64
+	RunStartedAt  time.Time
 	Checkout      *sdk.ThreadCheckout
 	Archived      bool
 }
@@ -83,6 +94,12 @@ type Store struct {
 	StoppedTaskID sdk.ID
 	StoppedAt     time.Time
 
+	initialDirLoaded   bool
+	lastSeenMS         map[sdk.ID]uint64
+	unread             map[sdk.ID]bool
+	attentionFromIntro map[sdk.ID]bool
+	SortByAttention    bool
+
 	Notice     string
 	NoticeRole theme.Role
 }
@@ -93,6 +110,9 @@ func NewStore(launchCWD string) *Store {
 		workspaceByID:           make(map[string]*Workspace),
 		Threads:                 make(map[sdk.ID]*ThreadInfo),
 		ShowAllThreadsWorkspace: make(map[string]bool),
+		lastSeenMS:              make(map[sdk.ID]uint64),
+		unread:                  make(map[sdk.ID]bool),
+		attentionFromIntro:      make(map[sdk.ID]bool),
 	}
 }
 
@@ -108,9 +128,12 @@ func (s *Store) ApplyHello(h sdk.Hello, err error) {
 }
 
 // ApplyDirectory updates workspace groupings and thread metadata from a full listing.
-func (s *Store) ApplyDirectory(rows []sdk.ThreadDirectoryRow, workspaces []*sdk.ThreadWorkspace) {
+func (s *Store) ApplyDirectory(rows []sdk.ThreadDirectoryRow, workspaces []*sdk.ThreadWorkspace, now time.Time) {
 	s.Connected = true
 	s.ConnectErr = ""
+	if now.IsZero() {
+		now = time.Now()
+	}
 
 	prevOrder := make(map[string]int, len(s.Workspaces))
 	for i, ws := range s.Workspaces {
@@ -152,9 +175,12 @@ func (s *Store) ApplyDirectory(rows []sdk.ThreadDirectoryRow, workspaces []*sdk.
 		}
 
 		info := s.Threads[row.ID]
+		prevStatus := ""
 		if info == nil {
 			info = &ThreadInfo{ID: row.ID}
 			s.Threads[row.ID] = info
+		} else {
+			prevStatus = info.Status
 		}
 		info.WorkspaceID = wsID
 		info.WorkspaceName = wsName
@@ -164,9 +190,12 @@ func (s *Store) ApplyDirectory(rows []sdk.ThreadDirectoryRow, workspaces []*sdk.
 		info.Checkout = row.Checkout
 		info.Archived = row.Archived
 
+		s.trackThreadTransition(info, prevStatus, now, !s.initialDirLoaded)
+
 		ws.Threads = append(ws.Threads, row.ID)
 		seenThreads[row.ID] = true
 	}
+	s.initialDirLoaded = true
 
 	// Ensure a synthetic launch workspace exists if the server has no threads yet
 	// or if the launch CWD isn't represented yet.
@@ -208,13 +237,20 @@ func (s *Store) ApplyDirectory(rows []sdk.ThreadDirectoryRow, workspaces []*sdk.
 		})
 	}
 
-	// Preserve stable workspace order for already-known workspaces; place new
-	// ones after them by most recent thread activity.
+	// Preserve stable workspace order for already-known workspaces (or sort by
+	// attention when SortByAttention is enabled).
 	ordered := make([]*Workspace, 0, len(nextWS))
 	for _, ws := range nextWS {
 		ordered = append(ordered, ws)
 	}
 	slices.SortFunc(ordered, func(a, b *Workspace) int {
+		if s.SortByAttention {
+			aa, _ := s.WorkspaceAttention(a, now)
+			ab, _ := s.WorkspaceAttention(b, now)
+			if aa != ab {
+				return cmp.Compare(ab, aa)
+			}
+		}
 		ia, oka := prevOrder[a.ID]
 		ib, okb := prevOrder[b.ID]
 		switch {
@@ -260,14 +296,18 @@ func (s *Store) ApplyDirectory(rows []sdk.ThreadDirectoryRow, workspaces []*sdk.
 }
 
 // ApplyDirectoryWatch merges incremental status/title updates from ext.threadDirectory.get.
-func (s *Store) ApplyDirectoryWatch(report sdk.ThreadDirectoryReport) {
+func (s *Store) ApplyDirectoryWatch(report sdk.ThreadDirectoryReport, now time.Time) {
 	s.Connected = true
 	s.ConnectErr = ""
+	if now.IsZero() {
+		now = time.Now()
+	}
 	for _, row := range report.Threads {
 		info := s.Threads[row.ID]
 		if info == nil {
 			continue
 		}
+		prevStatus := info.Status
 		if row.Title != "" {
 			info.Title = row.Title
 		}
@@ -281,7 +321,55 @@ func (s *Store) ApplyDirectoryWatch(report sdk.ThreadDirectoryReport) {
 			info.Checkout = row.Checkout
 		}
 		info.Archived = row.Archived
+		s.trackThreadTransition(info, prevStatus, now, false)
 	}
+	if s.SortByAttention {
+		s.resortWorkspacesByAttention(now)
+	}
+}
+
+func (s *Store) trackThreadTransition(info *ThreadInfo, prevStatus string, now time.Time, initialSeed bool) {
+	if info == nil {
+		return
+	}
+	// Track elapsed run start time client-side (Option A).
+	if info.Status == "running" {
+		if info.RunStartedAt.IsZero() {
+			info.RunStartedAt = now
+		}
+	} else {
+		info.RunStartedAt = time.Time{}
+	}
+
+	if initialSeed {
+		if info.LastMessageMS > s.lastSeenMS[info.ID] {
+			s.lastSeenMS[info.ID] = info.LastMessageMS
+		}
+		return
+	}
+
+	if info.ID == s.ActiveThreadID {
+		delete(s.unread, info.ID)
+		if info.LastMessageMS > s.lastSeenMS[info.ID] {
+			s.lastSeenMS[info.ID] = info.LastMessageMS
+		}
+		return
+	}
+
+	// Background thread finished or received a newer completed answer since last viewed.
+	finishedFromRun := prevStatus == "running" && (info.Status == "done" || info.Status == "idle")
+	newerDone := info.Status == "done" && info.LastMessageMS > s.lastSeenMS[info.ID]
+	if finishedFromRun || newerDone {
+		s.unread[info.ID] = true
+	}
+}
+
+func (s *Store) resortWorkspacesByAttention(now time.Time) {
+	slices.SortStableFunc(s.Workspaces, func(a, b *Workspace) int {
+		aa, _ := s.WorkspaceAttention(a, now)
+		ab, _ := s.WorkspaceAttention(b, now)
+		return cmp.Compare(ab, aa)
+	})
 }
 
 // AddCreatedThread inserts a newly created thread into its workspace immediately.
@@ -348,10 +436,16 @@ func (s *Store) SetActiveThread(id sdk.ID) {
 	s.OldestEntryID = nil
 	if id.Valid() {
 		s.Transcript = sdk.NewTranscript(id)
-		if info := s.Threads[id]; info != nil && info.WorkspaceID != "" {
-			s.FocusedWorkspaceID = info.WorkspaceID
-			s.ExpandedWorkspaceID = info.WorkspaceID
-			s.ExpandedWorkspaceCollapsed = false
+		delete(s.unread, id)
+		if info := s.Threads[id]; info != nil {
+			if info.LastMessageMS > s.lastSeenMS[id] {
+				s.lastSeenMS[id] = info.LastMessageMS
+			}
+			if info.WorkspaceID != "" {
+				s.FocusedWorkspaceID = info.WorkspaceID
+				s.ExpandedWorkspaceID = info.WorkspaceID
+				s.ExpandedWorkspaceCollapsed = false
+			}
 		}
 	} else {
 		s.Transcript = nil
@@ -409,13 +503,18 @@ func (s *Store) ApplySnapshot(snap sdk.Snapshot, now time.Time) {
 		switch {
 		case st.Run != nil || len(st.Compactions) > 0:
 			info.Status = "running"
+			info.RunStartedAt = s.RunStartedAt
 		case st.Failure != nil && st.Failure.Reason == "aborted":
 			info.Status = "stopped"
+			info.RunStartedAt = time.Time{}
 		case st.Failure != nil && st.Failure.Reason != "reset" && st.Failure.Reason != "nothing_to_answer":
 			info.Status = "failed"
+			info.RunStartedAt = time.Time{}
 		case len(st.Window.Entries) > 0 && info.Status == "running":
 			info.Status = "done"
+			info.RunStartedAt = time.Time{}
 		}
+		delete(s.unread, info.ID)
 		if st.Agent.CWD != "" && (info.Checkout == nil || info.Checkout.CWD == "") {
 			info.Checkout = &sdk.ThreadCheckout{Kind: "shared", CWD: st.Agent.CWD}
 		}
@@ -461,6 +560,12 @@ func (s *Store) ApplyIntro(report sdk.IntroReport) {
 	if report.Thread != nil && report.Thread.ID.Valid() && report.Thread.Title != "" {
 		if info := s.Threads[report.Thread.ID]; info != nil {
 			info.Title = report.Thread.Title
+		}
+	}
+	clear(s.attentionFromIntro)
+	for _, row := range report.Attention {
+		if row.ThreadID.Valid() {
+			s.attentionFromIntro[row.ThreadID] = true
 		}
 	}
 }
@@ -644,6 +749,166 @@ func (s *Store) WorkspaceHasRunning(ws *Workspace) bool {
 		}
 	}
 	return false
+}
+
+// ThreadAttention returns the derived attention state for one thread.
+func (s *Store) ThreadAttention(id sdk.ID) AttentionKind {
+	info := s.Threads[id]
+	if info == nil {
+		return AttentionIdle
+	}
+	if info.Status == "parked" || info.Status == "failed" || s.attentionFromIntro[id] {
+		return AttentionInput
+	}
+	if info.Status == "running" {
+		return AttentionRunning
+	}
+	if s.unread[id] {
+		return AttentionUnread
+	}
+	return AttentionIdle
+}
+
+// ThreadElapsed returns observed elapsed run duration for a running thread.
+func (s *Store) ThreadElapsed(id sdk.ID, now time.Time) time.Duration {
+	if id == s.ActiveThreadID && !s.RunStartedAt.IsZero() {
+		return max(0, now.Sub(s.RunStartedAt))
+	}
+	if info := s.Threads[id]; info != nil && !info.RunStartedAt.IsZero() {
+		return max(0, now.Sub(info.RunStartedAt))
+	}
+	return 0
+}
+
+// WorkspaceAttention aggregates all threads in a workspace by highest priority:
+// input (⏎) > running (◐) > unread (✓) > idle.
+func (s *Store) WorkspaceAttention(ws *Workspace, now time.Time) (AttentionKind, time.Duration) {
+	if ws == nil {
+		return AttentionIdle, 0
+	}
+	best := AttentionIdle
+	var longestRun time.Duration
+	for _, id := range ws.Threads {
+		att := s.ThreadAttention(id)
+		if att > best {
+			best = att
+		}
+		if att == AttentionRunning {
+			if d := s.ThreadElapsed(id, now); d > longestRun {
+				longestRun = d
+			}
+		}
+	}
+	return best, longestRun
+}
+
+// AttentionCounts returns store-wide thread counts for input, running, and unread.
+func (s *Store) AttentionCounts() (input, running, unread int) {
+	for _, ws := range s.Workspaces {
+		for _, id := range ws.Threads {
+			switch s.ThreadAttention(id) {
+			case AttentionInput:
+				input++
+			case AttentionRunning:
+				running++
+			case AttentionUnread:
+				unread++
+			}
+		}
+	}
+	return input, running, unread
+}
+
+// InputThreads lists all threads currently waiting on the user (⏎), in rail order.
+func (s *Store) InputThreads() []sdk.ID {
+	var out []sdk.ID
+	for _, ws := range s.Workspaces {
+		for _, id := range ws.Threads {
+			if s.ThreadAttention(id) == AttentionInput {
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
+// NextInputThread returns the next (delta=+1) or previous (delta=-1) thread
+// needing user attention, wrapping cleanly. Returns "" if none need input.
+func (s *Store) NextInputThread(delta int) sdk.ID {
+	list := s.InputThreads()
+	if len(list) == 0 {
+		return ""
+	}
+	if delta == 0 {
+		delta = 1
+	}
+	idx := slices.Index(list, s.ActiveThreadID)
+	if idx < 0 {
+		if delta < 0 {
+			return list[len(list)-1]
+		}
+		return list[0]
+	}
+	next := (idx + delta) % len(list)
+	if next < 0 {
+		next += len(list)
+	}
+	return list[next]
+}
+
+// AdjacentThread cycles to the next (+1) or previous (-1) thread in the focused workspace.
+func (s *Store) AdjacentThread(delta int) sdk.ID {
+	ws := s.workspaceByID[s.FocusedWorkspaceID]
+	if ws == nil || len(ws.Threads) == 0 {
+		return ""
+	}
+	idx := slices.Index(ws.Threads, s.ActiveThreadID)
+	if idx < 0 {
+		return ws.Threads[0]
+	}
+	next := (idx + delta) % len(ws.Threads)
+	if next < 0 {
+		next += len(ws.Threads)
+	}
+	return ws.Threads[next]
+}
+
+// AdjacentWorkspace cycles to the next (+1) or previous (-1) workspace and
+// returns its ID along with its top thread ID (if any).
+func (s *Store) AdjacentWorkspace(delta int) (string, sdk.ID) {
+	if len(s.Workspaces) == 0 {
+		return "", ""
+	}
+	idx := -1
+	for i, ws := range s.Workspaces {
+		if ws.ID == s.FocusedWorkspaceID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		ws := s.Workspaces[0]
+		if len(ws.Threads) > 0 {
+			return ws.ID, ws.Threads[0]
+		}
+		return ws.ID, ""
+	}
+	next := (idx + delta) % len(s.Workspaces)
+	if next < 0 {
+		next += len(s.Workspaces)
+	}
+	ws := s.Workspaces[next]
+	if len(ws.Threads) > 0 {
+		return ws.ID, ws.Threads[0]
+	}
+	return ws.ID, ""
+}
+
+// MarkUnread marks a non-active thread as finished-unread.
+func (s *Store) MarkUnread(id sdk.ID) {
+	if id.Valid() && id != s.ActiveThreadID {
+		s.unread[id] = true
+	}
 }
 
 func (s *Store) workspaceLastMS(ws *Workspace) uint64 {

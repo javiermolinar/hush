@@ -61,11 +61,13 @@ const (
 
 // Options configures the v2 TUI root model.
 type Options struct {
-	ThreadID  sdk.ID
-	CWD       string
-	ThemeName string
-	Fills     FillMode
-	RailKey   string // key to move focus from empty composer to rail (default "tab")
+	ThreadID                  sdk.ID
+	CWD                       string
+	ThemeName                 string
+	Fills                     FillMode
+	RailKey                   string // key to move focus from empty composer to rail (default "tab")
+	SortWorkspacesByAttention bool   // sort workspaces by attention state instead of fixed order
+	PlusSelectedOnly          bool   // show "+" new-thread affordance only on the selected rail row
 }
 
 // Model is the root Bubble Tea v2 model owning terminal size, layout mode,
@@ -118,6 +120,11 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 	cKeys := DefaultComposerKeys(opts.RailKey)
 	rKeys := DefaultRailKeys()
 
+	store := NewStore(opts.CWD)
+	store.SortByAttention = opts.SortWorkspacesByAttention
+	rail := NewRailModel(rKeys)
+	rail.SetPlusSelectedOnly(opts.PlusSelectedOnly)
+
 	m := &Model{
 		ctx:         life,
 		cancel:      cancel,
@@ -130,8 +137,8 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 		palette:     pal,
 		activeTheme: activeTheme,
 		fills:       fills,
-		store:       NewStore(opts.CWD),
-		rail:        NewRailModel(rKeys),
+		store:       store,
+		rail:        rail,
 		threadView:  NewThreadViewModel(cKeys, rKeys, &pal),
 		cKeys:       cKeys,
 		rKeys:       rKeys,
@@ -457,6 +464,31 @@ func (m *Model) setFocus(zone FocusZone) tea.Cmd {
 	return m.threadView.SetFocused(true)
 }
 
+func (m *Model) jumpAttentionInput(delta int) tea.Cmd {
+	id := m.store.NextInputThread(delta)
+	if !id.Valid() {
+		m.store.Notice = "No threads need input"
+		m.store.NoticeRole = theme.RoleQuiet
+		return nil
+	}
+	return tea.Batch(m.switchThread(id), m.setFocus(FocusComposer))
+}
+
+func (m *Model) jumpAdjacentWorkspace(delta int) tea.Cmd {
+	wsID, threadID := m.store.AdjacentWorkspace(delta)
+	if wsID == "" {
+		return nil
+	}
+	m.store.FocusedWorkspaceID = wsID
+	m.store.ExpandedWorkspaceID = wsID
+	m.store.ExpandedWorkspaceCollapsed = false
+	if threadID.Valid() && threadID != m.store.ActiveThreadID {
+		return m.switchThread(threadID)
+	}
+	m.rail.Sync(m.store)
+	return m.syncDirectoryWatch()
+}
+
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// 1. Terminal color / OSC messages.
 	if handled, cmd := m.palette.HandleTerminalMsg(msg, m.activeTheme, m.fills); handled {
@@ -492,7 +524,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.store.NoticeRole = theme.RoleWarning
 			return m, nil
 		}
-		m.store.ApplyDirectory(msg.threads, msg.workspaces)
+		m.store.ApplyDirectory(msg.threads, msg.workspaces, m.now)
 		m.rail.Sync(m.store)
 		var cmds []tea.Cmd
 		if !m.store.ActiveThreadID.Valid() {
@@ -509,7 +541,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.update.Err == nil {
-			m.store.ApplyDirectoryWatch(msg.update.Report)
+			m.store.ApplyDirectoryWatch(msg.update.Report, m.now)
 			m.rail.Sync(m.store)
 		}
 		return m, nextFromChan(m.ctx, msg.token, m.dirWatch.ch,
@@ -761,7 +793,33 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if ws != nil {
 				wsID, cwd = ws.ID, ws.CWD
 			}
+			m.store.Notice = "Creating thread…"
+			m.store.NoticeRole = theme.RoleQuiet
 			return m, m.createThreadCmd(wsID, cwd, "")
+		}
+		if key.Matches(msg, m.cKeys.NextInput) {
+			return m, m.jumpAttentionInput(1)
+		}
+		if key.Matches(msg, m.cKeys.PrevInput) {
+			return m, m.jumpAttentionInput(-1)
+		}
+		if m.focus == FocusComposer {
+			switch {
+			case key.Matches(msg, m.cKeys.PrevThread):
+				if id := m.store.AdjacentThread(-1); id.Valid() && id != m.store.ActiveThreadID {
+					return m, m.switchThread(id)
+				}
+				return m, nil
+			case key.Matches(msg, m.cKeys.NextThread):
+				if id := m.store.AdjacentThread(1); id.Valid() && id != m.store.ActiveThreadID {
+					return m, m.switchThread(id)
+				}
+				return m, nil
+			case key.Matches(msg, m.cKeys.PrevWorkspace):
+				return m, m.jumpAdjacentWorkspace(-1)
+			case key.Matches(msg, m.cKeys.NextWorkspace):
+				return m, m.jumpAdjacentWorkspace(1)
+			}
 		}
 	}
 

@@ -705,6 +705,8 @@ func (tv *ThreadViewModel) ViewLines(store *Store, pal *theme.Palette, focus Foc
 	lines = append(lines, tv.renderComposer(store, pal)...)
 
 	// 5. Bottom footer bar with matching horizontal rule above it (rail focus only).
+	inputCount, _, _ := store.AttentionCounts()
+	tv.composerKeys.ShowNextInputHint = inputCount > 0
 	if tv.footerRows() > 0 {
 		lines = append(lines, tv.RenderFooterRule(pal, tv.width))
 		lines = append(lines, tv.RenderFooter(pal, focus, tv.width))
@@ -831,6 +833,10 @@ func (tv *ThreadViewModel) renderStatusRule(store *Store, pal *theme.Palette, no
 		left = " " + pal.Ink(store.NoticeRole, text.OneLine(store.Notice))
 	case store.ConnectErr != "":
 		left = " " + pal.Ink(theme.RoleError, "Disconnected: "+store.ConnectErr)
+	default:
+		if input, _, _ := store.AttentionCounts(); input > 0 {
+			left = " " + pal.Ink(theme.RoleWarning, fmt.Sprintf("⏎ %d waiting", input)) + " " + pal.Ink(theme.RoleQuiet, "· ctrl+j next")
+		}
 	}
 
 	var rightParts []string

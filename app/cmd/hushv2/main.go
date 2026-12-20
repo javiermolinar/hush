@@ -15,12 +15,14 @@ import (
 
 func main() {
 	var (
-		socket   string
-		bundle   string
-		threadID string
-		themeOpt string
-		fillsOpt string
-		railKey  string
+		socket           string
+		bundle           string
+		threadID         string
+		themeOpt         string
+		fillsOpt         string
+		railKey          string
+		sortAttention    bool
+		plusSelectedOnly bool
 	)
 	flags := pflag.NewFlagSet("hushv2", pflag.ContinueOnError)
 	flags.StringVar(&socket, "socket", "", "Attach to an existing Hush backend Unix socket")
@@ -29,6 +31,8 @@ func main() {
 	flags.StringVar(&themeOpt, "theme", "", "Theme name override (e.g. panther, gruvbox, terminal)")
 	flags.StringVar(&fillsOpt, "fills", "", "Background fills mode: auto, on, or off")
 	flags.StringVar(&railKey, "rail-key", "tab", "Key on empty composer to focus the left rail")
+	flags.BoolVar(&sortAttention, "sort-attention", false, "Sort workspaces by attention urgency instead of fixed order")
+	flags.BoolVar(&plusSelectedOnly, "plus-selected-only", false, "Show '+' new-thread affordance only on the selected rail row")
 
 	if err := flags.Parse(os.Args[1:]); err != nil {
 		if err == pflag.ErrHelp {
@@ -89,11 +93,13 @@ func main() {
 	defer client.Close()
 
 	m := tuiv2.New(ctx, client, tuiv2.Options{
-		ThreadID:  initialThread,
-		CWD:       cwd,
-		ThemeName: themeOpt,
-		Fills:     tuiv2.FillMode(fillsOpt),
-		RailKey:   railKey,
+		ThreadID:                  initialThread,
+		CWD:                       cwd,
+		ThemeName:                 themeOpt,
+		Fills:                     tuiv2.FillMode(fillsOpt),
+		RailKey:                   railKey,
+		SortWorkspacesByAttention: sortAttention,
+		PlusSelectedOnly:          plusSelectedOnly,
 	})
 	if err := m.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)

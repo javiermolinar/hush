@@ -6,17 +6,26 @@ import (
 
 // ComposerKeys defines key bindings active when focus is in the composer.
 type ComposerKeys struct {
-	Send         key.Binding
-	Newline      key.Binding
-	FocusRail    key.Binding
-	NewThread    key.Binding
-	ScrollUp     key.Binding
-	ScrollDown   key.Binding
-	ScrollTop    key.Binding
-	ScrollBottom key.Binding
-	Stop         key.Binding
-	Help         key.Binding
-	Quit         key.Binding
+	Send          key.Binding
+	Newline       key.Binding
+	FocusRail     key.Binding
+	NewThread     key.Binding
+	NextInput     key.Binding
+	PrevInput     key.Binding
+	PrevThread    key.Binding
+	NextThread    key.Binding
+	PrevWorkspace key.Binding
+	NextWorkspace key.Binding
+	ScrollUp      key.Binding
+	ScrollDown    key.Binding
+	ScrollTop     key.Binding
+	ScrollBottom  key.Binding
+	Stop          key.Binding
+	Help          key.Binding
+	Quit          key.Binding
+
+	// ShowNextInputHint controls whether ctrl+j is advertised in the compact footer.
+	ShowNextInputHint bool
 }
 
 // DefaultComposerKeys constructs the composer keymap. railKey overrides the
@@ -26,28 +35,38 @@ func DefaultComposerKeys(railKey string) ComposerKeys {
 		railKey = "tab"
 	}
 	return ComposerKeys{
-		Send:         key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "send")),
-		Newline:      key.NewBinding(key.WithKeys("shift+enter"), key.WithHelp("shift+enter", "newline")),
-		FocusRail:    key.NewBinding(key.WithKeys(railKey), key.WithHelp(railKey, "rail")),
-		NewThread:    key.NewBinding(key.WithKeys("ctrl+n"), key.WithHelp("ctrl+n", "new thread")),
-		ScrollUp:     key.NewBinding(key.WithKeys("pgup", "shift+up"), key.WithHelp("pgup", "scroll up")),
-		ScrollDown:   key.NewBinding(key.WithKeys("pgdown", "shift+down"), key.WithHelp("pgdn", "scroll down")),
-		ScrollTop:    key.NewBinding(key.WithKeys("ctrl+home"), key.WithHelp("ctrl+home", "top")),
-		ScrollBottom: key.NewBinding(key.WithKeys("ctrl+end"), key.WithHelp("ctrl+end", "bottom")),
-		Stop:         key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "stop")),
-		Help:         key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "keys")),
-		Quit:         key.NewBinding(key.WithKeys("ctrl+c"), key.WithHelp("ctrl+c", "quit")),
+		Send:          key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "send")),
+		Newline:       key.NewBinding(key.WithKeys("shift+enter"), key.WithHelp("shift+enter", "newline")),
+		FocusRail:     key.NewBinding(key.WithKeys(railKey), key.WithHelp(railKey, "rail")),
+		NewThread:     key.NewBinding(key.WithKeys("ctrl+n"), key.WithHelp("ctrl+n", "new thread")),
+		NextInput:     key.NewBinding(key.WithKeys("ctrl+j"), key.WithHelp("ctrl+j", "next ⏎")),
+		PrevInput:     key.NewBinding(key.WithKeys("ctrl+k"), key.WithHelp("ctrl+k", "prev ⏎")),
+		PrevThread:    key.NewBinding(key.WithKeys("alt+up"), key.WithHelp("alt+↑", "prev thread")),
+		NextThread:    key.NewBinding(key.WithKeys("alt+down"), key.WithHelp("alt+↓", "next thread")),
+		PrevWorkspace: key.NewBinding(key.WithKeys("alt+left"), key.WithHelp("alt+←", "prev workspace")),
+		NextWorkspace: key.NewBinding(key.WithKeys("alt+right"), key.WithHelp("alt+→", "next workspace")),
+		ScrollUp:      key.NewBinding(key.WithKeys("pgup", "shift+up"), key.WithHelp("pgup", "scroll up")),
+		ScrollDown:    key.NewBinding(key.WithKeys("pgdown", "shift+down"), key.WithHelp("pgdn", "scroll down")),
+		ScrollTop:     key.NewBinding(key.WithKeys("ctrl+home"), key.WithHelp("ctrl+home", "top")),
+		ScrollBottom:  key.NewBinding(key.WithKeys("ctrl+end"), key.WithHelp("ctrl+end", "bottom")),
+		Stop:          key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "stop")),
+		Help:          key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "keys")),
+		Quit:          key.NewBinding(key.WithKeys("ctrl+c"), key.WithHelp("ctrl+c", "quit")),
 	}
 }
 
 func (k ComposerKeys) ShortHelp() []key.Binding {
+	if k.ShowNextInputHint {
+		return []key.Binding{k.FocusRail, k.NewThread, k.NextInput, k.Send, k.Help}
+	}
 	return []key.Binding{k.FocusRail, k.NewThread, k.Send, k.Help}
 }
 
 func (k ComposerKeys) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
 		{k.Send, k.Newline, k.Stop},
-		{k.FocusRail, k.NewThread},
+		{k.FocusRail, k.NewThread, k.NextInput, k.PrevInput},
+		{k.PrevThread, k.NextThread, k.PrevWorkspace, k.NextWorkspace},
 		{k.ScrollUp, k.ScrollDown, k.ScrollTop, k.ScrollBottom},
 		{k.Help, k.Quit},
 	}
@@ -61,6 +80,8 @@ type RailKeys struct {
 	Collapse  key.Binding
 	Open      key.Binding
 	NewThread key.Binding
+	NextInput key.Binding
+	PrevInput key.Binding
 	Back      key.Binding
 	Help      key.Binding
 	Quit      key.Binding
@@ -78,6 +99,8 @@ func DefaultRailKeys() RailKeys {
 		Collapse:  key.NewBinding(key.WithKeys("left"), key.WithHelp("←", "collapse")),
 		Open:      key.NewBinding(key.WithKeys("enter"), key.WithHelp("↵", "open")),
 		NewThread: key.NewBinding(key.WithKeys("+", "n"), key.WithHelp("+/n", "new")),
+		NextInput: key.NewBinding(key.WithKeys("ctrl+j"), key.WithHelp("ctrl+j", "next ⏎")),
+		PrevInput: key.NewBinding(key.WithKeys("ctrl+k"), key.WithHelp("ctrl+k", "prev ⏎")),
 		Back:      key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "close")),
 		Help:      key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "keys")),
 		Quit:      key.NewBinding(key.WithKeys("ctrl+c"), key.WithHelp("ctrl+c", "quit")),
@@ -93,8 +116,8 @@ func (k RailKeys) ShortHelp() []key.Binding {
 func (k RailKeys) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
 		{k.Up, k.Down, k.Expand, k.Collapse},
-		{k.Open, k.NewThread, k.Back},
-		{k.Help, k.Quit},
+		{k.Open, k.NewThread, k.NextInput, k.PrevInput},
+		{k.Back, k.Help, k.Quit},
 	}
 }
 

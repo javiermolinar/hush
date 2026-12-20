@@ -60,17 +60,22 @@ func (it railItem) key() string {
 	}
 }
 
-// RailModel owns the flat-cursor left rail (Workspaces section in Phase 2).
+// RailModel owns the flat-cursor left rail (Workspaces section in Phase 2–3).
 type RailModel struct {
-	keys       RailKeys
-	items      []railItem
-	cursor     int
-	scroll     int
-	lastBodyH  int
+	keys             RailKeys
+	items            []railItem
+	cursor           int
+	scroll           int
+	lastBodyH        int
+	plusSelectedOnly bool
 }
 
 func NewRailModel(keys RailKeys) RailModel {
 	return RailModel{keys: keys}
+}
+
+func (r *RailModel) SetPlusSelectedOnly(v bool) {
+	r.plusSelectedOnly = v
 }
 
 // visibleThreadsForWorkspace returns the threads shown under an expanded workspace.
@@ -85,17 +90,10 @@ func visibleThreadsForWorkspace(store *Store, ws *Workspace) (shown []sdk.ID, hi
 	}
 
 	selected := make(map[sdk.ID]bool, defaultVisibleThreads+2)
-	// Always keep active thread and running/parked/failed threads visible.
+	// Always keep active thread and any attention thread (input, running, unread) visible.
 	for _, id := range ws.Threads {
-		if id == store.ActiveThreadID {
+		if id == store.ActiveThreadID || store.ThreadAttention(id) != AttentionIdle {
 			selected[id] = true
-			continue
-		}
-		if info := store.Threads[id]; info != nil {
-			switch info.Status {
-			case "running", "parked", "failed":
-				selected[id] = true
-			}
 		}
 	}
 	// Fill remaining slots up to defaultVisibleThreads in recency order.
@@ -451,7 +449,7 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 	r.clampScroll(bodyHeight)
 	end := min(len(r.items), r.scroll+bodyHeight)
 	for i := r.scroll; i < end; i++ {
-		out = append(out, r.renderRow(i, r.items[i], store, pal, width, focused))
+		out = append(out, r.renderRow(i, r.items[i], store, pal, width, focused, now))
 	}
 	blank := text.Spaces(width)
 	for len(out) < height {
@@ -499,7 +497,7 @@ func renderRailBrand(store *Store, pal *theme.Palette, width int, now time.Time)
 	return joinLeftRight(left, right, width)
 }
 
-func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Palette, width int, focused bool) string {
+func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Palette, width int, focused bool, now time.Time) string {
 	switch it.kind {
 	case railSectionHeader:
 		arrow := "▾"
@@ -527,10 +525,18 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 					parts = append(parts, pal.Ink(theme.RoleQuiet, fmt.Sprintf("±%d", n)))
 				}
 			}
-			parts = append(parts, pal.Ink(theme.RoleAccent, "+"))
-			right = strings.Join(parts, " ") + " "
-		} else if store.WorkspaceHasRunning(ws) {
-			right = pal.Ink(theme.RoleWarning, "◐") + " "
+			if !r.plusSelectedOnly || isSelected {
+				parts = append(parts, pal.Ink(theme.RoleAccent, "+"))
+			}
+			if len(parts) > 0 {
+				right = strings.Join(parts, " ") + " "
+			}
+		} else {
+			if badge := workspaceAttentionBadge(store, ws, pal, now); badge != "" {
+				right = badge + " "
+			} else if isSelected && !r.plusSelectedOnly {
+				right = pal.Ink(theme.RoleAccent, "+") + " "
+			}
 		}
 
 		rightW := text.Width(right)
@@ -552,23 +558,36 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 		info := store.Threads[it.threadID]
 		isActive := it.threadID == store.ActiveThreadID
 		isCursor := idx == r.cursor
-		glyph := threadStatusGlyph(info, pal)
+		att := store.ThreadAttention(it.threadID)
+		glyph := threadAttentionGlyph(info, att, pal)
+
+		var badge string
+		if att == AttentionRunning && !isActive {
+			if d := store.ThreadElapsed(it.threadID, now); d >= time.Second {
+				badge = pal.Ink(theme.RoleQuiet, FormatShortElapsed(d)) + " "
+			}
+		} else if att == AttentionInput {
+			badge = pal.Ink(theme.RoleWarning, "input") + " "
+		} else if att == AttentionUnread {
+			badge = pal.Ink(theme.RoleSuccess, "new") + " "
+		}
 
 		prefix := "   "
 		if isActive && !pal.Fills {
 			prefix = " " + pal.Ink(theme.RoleAccent, "›") + " "
 		}
-		titleRoom := max(1, width-6) // prefix(3) + glyph(1) + space(1) + right margin(1)
+		badgeW := text.Width(badge)
+		titleRoom := max(1, width-6-badgeW) // prefix(3) + glyph(1) + space(1) + right margin(1)
 		title := text.Truncate(it.label, titleRoom)
 		switch {
 		case isActive:
 			title = pal.Ink(theme.RoleStrong, title)
-		case focused && isCursor:
+		case (focused && isCursor) || att == AttentionUnread || att == AttentionInput:
 			title = pal.Ink(theme.RoleNormal, title)
 		default:
 			title = pal.Ink(theme.RoleQuiet, title)
 		}
-		row := text.Fit(prefix+glyph+" "+title, width)
+		row := joinLeftRight(prefix+glyph+" "+title, badge, width)
 		switch {
 		case focused && isCursor:
 			return pal.PaintSelectedRow(row, true)
@@ -593,19 +612,43 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 	return text.Spaces(width)
 }
 
-func threadStatusGlyph(info *ThreadInfo, pal *theme.Palette) string {
+func workspaceAttentionBadge(store *Store, ws *Workspace, pal *theme.Palette, now time.Time) string {
+	att, elapsed := store.WorkspaceAttention(ws, now)
+	switch att {
+	case AttentionInput:
+		return pal.Ink(theme.RoleWarning, "⏎ input")
+	case AttentionRunning:
+		if elapsed >= time.Second {
+			return pal.Ink(theme.RoleWarning, "◐ "+FormatShortElapsed(elapsed))
+		}
+		return pal.Ink(theme.RoleWarning, "◐")
+	case AttentionUnread:
+		return pal.Ink(theme.RoleSuccess, "✓ new")
+	default:
+		return ""
+	}
+}
+
+func threadAttentionGlyph(info *ThreadInfo, att AttentionKind, pal *theme.Palette) string {
+	switch att {
+	case AttentionInput:
+		if info != nil && info.Status == "failed" {
+			return pal.Ink(theme.RoleError, "✗")
+		}
+		return pal.Ink(theme.RoleWarning, "⏎")
+	case AttentionRunning:
+		return pal.Ink(theme.RoleWarning, "◐")
+	case AttentionUnread:
+		return pal.Ink(theme.RoleSuccess, "✓")
+	}
 	if info == nil {
 		return pal.Ink(theme.RoleQuiet, "○")
 	}
 	switch info.Status {
-	case "running":
-		return pal.Ink(theme.RoleWarning, "◐")
-	case "parked":
-		return pal.Ink(theme.RoleWarning, "⏎")
-	case "failed":
-		return pal.Ink(theme.RoleError, "✗")
 	case "done":
 		return pal.Ink(theme.RoleSuccess, "✓")
+	case "failed":
+		return pal.Ink(theme.RoleError, "✗")
 	default:
 		return pal.Ink(theme.RoleQuiet, "○")
 	}
