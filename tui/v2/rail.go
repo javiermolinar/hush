@@ -612,13 +612,14 @@ func (r *RailModel) movePage(dir int) {
 }
 
 // ViewLines renders the rail as exactly height single-line rows of width cells.
-func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height int, focused bool, now time.Time) []string {
+// When drawer is true (narrow/tiny Tab drawer), the top bar shows "esc close".
+func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height int, focused bool, drawer bool, now time.Time) []string {
 	if width <= 0 || height <= 0 {
 		return nil
 	}
 	out := make([]string, 0, height)
 
-	out = append(out, renderRailBrand(store, pal, width, now))
+	out = append(out, renderRailBrand(store, pal, width, drawer, now))
 	if height == 1 {
 		return out
 	}
@@ -667,8 +668,12 @@ func (r *RailModel) ensureVisible(bodyHeight int) {
 	r.clampScroll(bodyHeight)
 }
 
-func renderRailBrand(store *Store, pal *theme.Palette, width int, now time.Time) string {
+func renderRailBrand(store *Store, pal *theme.Palette, width int, drawer bool, now time.Time) string {
 	left := " " + pal.Ink(theme.RoleStrong, "HUSH")
+	if drawer {
+		right := pal.Ink(theme.RoleQuiet, "esc close") + " "
+		return joinLeftRight(left, right, width)
+	}
 	var right string
 	switch {
 	case !store.Connected:

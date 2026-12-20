@@ -68,6 +68,17 @@ func Cut(s string, w int) string {
 	return ansi.Truncate(s, w, "")
 }
 
+// SliceCells strips ANSI styling from s and returns the cell range [left, right).
+func SliceCells(s string, left, right int) string {
+	if right <= left || right <= 0 {
+		return ""
+	}
+	if left < 0 {
+		left = 0
+	}
+	return ansi.Cut(ansi.Strip(s), left, right)
+}
+
 // Truncate truncates s to at most w terminal cells, appending "…" if clipped.
 func Truncate(s string, w int) string {
 	if w <= 0 {

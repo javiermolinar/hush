@@ -79,6 +79,7 @@ type Options struct {
 	SortWorkspacesByAttention bool   // sort workspaces by attention state instead of fixed order
 	PlusSelectedOnly          bool   // show "+" new-thread affordance only on the selected rail row
 	AutoOpenRunningSections   bool   // auto-open Plans/Agents rail sections when one starts running
+	StripPlanAlways           bool   // show an open plan on narrow strip line 2 even when none is running
 }
 
 // Model is the root Bubble Tea v2 model owning terminal size, layout mode,
@@ -144,6 +145,7 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 	store := NewStore(opts.CWD)
 	store.SortByAttention = opts.SortWorkspacesByAttention
 	store.AutoOpenRunningSections = opts.AutoOpenRunningSections
+	store.StripPlanAlways = opts.StripPlanAlways
 	rail := NewRailModel(rKeys)
 	rail.SetPlusSelectedOnly(opts.PlusSelectedOnly)
 
@@ -1300,7 +1302,7 @@ func (m *Model) renderTooSmall() string {
 	return m.palette.Ink(theme.RoleQuiet, msg)
 }
 
-func (m *Model) renderMainPane(width, height int, compact bool) []string {
+func (m *Model) renderMainPane(width, height int, layout LayoutMode, focus FocusZone) []string {
 	switch m.mainMode {
 	case MainPlan:
 		return m.planView.ViewLines(m.store, &m.palette, width, height, m.now)
@@ -1309,13 +1311,13 @@ func (m *Model) renderMainPane(width, height int, compact bool) []string {
 	case MainAgentLog:
 		return m.agentLog.ViewLines(m.store, &m.palette, width, height, m.now)
 	default:
-		return m.threadView.ViewLines(m.store, &m.palette, m.focus, m.now, compact)
+		return m.threadView.ViewLines(m.store, &m.palette, focus, m.now, layout)
 	}
 }
 
 func (m *Model) renderWide() string {
-	railLines := m.rail.ViewLines(m.store, &m.palette, RailWidth, m.height, m.focus == FocusRail, m.now)
-	mainLines := m.renderMainPane(m.mainWidth(), m.height, false)
+	railLines := m.rail.ViewLines(m.store, &m.palette, RailWidth, m.height, m.focus == FocusRail, false, m.now)
+	mainLines := m.renderMainPane(m.mainWidth(), m.height, LayoutWide, m.focus)
 	if m.showHelp {
 		mainLines = overlayBottom(mainLines, m.threadView.RenderFullHelp(&m.palette, m.focus, m.mainWidth()))
 	}
@@ -1337,10 +1339,9 @@ func (m *Model) renderWide() string {
 }
 
 func (m *Model) renderCompact() string {
-	mainLines := m.renderMainPane(m.width, m.height, true)
-	// Phase 5 builds the full 2-line strip + dimmed drawer; in Phase 2, focusing
-	// the rail in narrow/tiny overlays the rail cleanly on the left so keyboard
-	// navigation already works at any terminal width.
+	// Render underlying main pane at full terminal width so the Tab drawer
+	// truly overlays the left side while the remaining transcript is dimmed.
+	mainLines := m.renderMainPane(m.width, m.height, m.layout, m.focus)
 	rows := mainLines
 	if m.focus == FocusRail {
 		drawerW := min(RailWidth, m.width)
@@ -1349,7 +1350,7 @@ func (m *Model) renderCompact() string {
 		}
 		footerH := min(2, max(0, m.height-1))
 		railH := max(1, m.height-footerH)
-		railLines := m.rail.ViewLines(m.store, &m.palette, drawerW, railH, true, m.now)
+		railLines := m.rail.ViewLines(m.store, &m.palette, drawerW, railH, true, true, m.now)
 		div := m.palette.Ink(theme.RoleQuiet, "│")
 		rows = make([]string, m.height)
 		for y := range railH {
@@ -1359,11 +1360,12 @@ func (m *Model) renderCompact() string {
 				continue
 			}
 			rem := m.width - drawerW - 1
-			ml := ""
+			bgSlice := ""
 			if y < len(mainLines) {
-				ml = text.Fit(mainLines[y], rem)
+				bgSlice = text.SliceCells(mainLines[y], drawerW+1, m.width)
 			}
-			rows[y] = rl + div + ml
+			dimmed := m.palette.Ink(theme.RoleQuiet, text.Fit(bgSlice, rem))
+			rows[y] = rl + div + dimmed
 		}
 		if footerH == 2 {
 			rows[m.height-2] = m.threadView.RenderFooterRule(&m.palette, m.width)

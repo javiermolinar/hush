@@ -24,6 +24,7 @@ func main() {
 		sortAttention    bool
 		plusSelectedOnly bool
 		autoOpenRunning  bool
+		stripPlanAlways  bool
 	)
 	flags := pflag.NewFlagSet("hushv2", pflag.ContinueOnError)
 	flags.StringVar(&socket, "socket", "", "Attach to an existing Hush backend Unix socket")
@@ -35,6 +36,7 @@ func main() {
 	flags.BoolVar(&sortAttention, "sort-attention", false, "Sort workspaces by attention urgency instead of fixed order")
 	flags.BoolVar(&plusSelectedOnly, "plus-selected-only", false, "Show '+' new-thread affordance only on the selected rail row")
 	flags.BoolVar(&autoOpenRunning, "auto-open-running", false, "Auto-open Plans/Agents rail sections when one starts running")
+	flags.BoolVar(&stripPlanAlways, "strip-plan-always", false, "Always show an open plan on narrow strip line 2 even when idle")
 
 	if err := flags.Parse(os.Args[1:]); err != nil {
 		if err == pflag.ErrHelp {
@@ -103,6 +105,7 @@ func main() {
 		SortWorkspacesByAttention: sortAttention,
 		PlusSelectedOnly:          plusSelectedOnly,
 		AutoOpenRunningSections:   autoOpenRunning,
+		StripPlanAlways:           stripPlanAlways,
 	})
 	if err := m.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)

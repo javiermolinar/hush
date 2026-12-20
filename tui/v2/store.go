@@ -102,6 +102,7 @@ type Store struct {
 	PlansSectionExpanded       bool
 	AgentsSectionExpanded      bool
 	AutoOpenRunningSections    bool
+	StripPlanAlways            bool
 	plansAutoOpened            bool
 	agentsAutoOpened           bool
 
@@ -971,6 +972,35 @@ func (s *Store) RailPlans() RailPlansSummary {
 		}
 	}
 	return out
+}
+
+// StripPlan returns the plan to display on line 2 of the narrow strip.
+// By default it returns a running plan (focused workspace first, then other
+// workspaces). When StripPlanAlways is true, it falls back to the top open
+// plan of the focused workspace even while idle.
+func (s *Store) StripPlan() (*sdk.PlanSummary, bool) {
+	rp := s.RailPlans()
+	if len(rp.ThisRunning) > 0 {
+		p := rp.ThisRunning[0]
+		return &p, true
+	}
+	if len(rp.OtherRunning) > 0 {
+		p := rp.OtherRunning[0]
+		return &p, true
+	}
+	if s.StripPlanAlways {
+		if len(rp.ThisPartial) > 0 {
+			p := rp.ThisPartial[0]
+			return &p, false
+		}
+		for _, p := range s.Plans {
+			if !p.Closed && p.Done < p.Total && s.PlanMatchesFocusedWorkspace(p.Workspace) {
+				cp := p
+				return &cp, false
+			}
+		}
+	}
+	return nil, false
 }
 
 // LiveSubagents returns active workers (from active thread and active plan run,

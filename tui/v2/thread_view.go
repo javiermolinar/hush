@@ -42,9 +42,10 @@ type ThreadViewModel struct {
 	railKeys     RailKeys
 	helpKeys     HelpKeys
 
-	width    int
-	height   int
-	vpHeight int
+	width      int
+	height     int
+	vpHeight   int
+	headerRows int
 
 	cache           map[entryCacheKey][]string
 	cacheThreadID   sdk.ID
@@ -167,8 +168,9 @@ func (tv *ThreadViewModel) resizeInternal() {
 	cRows := tv.composerRows()
 	tv.composer.SetHeight(cRows)
 
-	// Chrome rows: top header (1) + header rule (1) + live rule (1) + composer (cRows) + optional footer (0 or 2).
-	chrome := 3 + cRows + tv.footerRows()
+	hRows := max(1, tv.headerRows)
+	// Chrome rows: top header (1 or 2) + header rule (1) + live rule (1) + composer (cRows) + optional footer (0 or 2).
+	chrome := hRows + 2 + cRows + tv.footerRows()
 	vpH := max(0, tv.height-chrome)
 	tv.vpHeight = vpH
 	tv.vp.SetWidth(tv.width)
@@ -675,15 +677,17 @@ func renderLiveTail(st *sdk.State, alreadyAborted bool, stoppedAtMS uint64, md m
 }
 
 // ViewLines renders the main pane as exactly height lines of exact width cells.
-func (tv *ThreadViewModel) ViewLines(store *Store, pal *theme.Palette, focus FocusZone, now time.Time, compactHeader bool) []string {
+func (tv *ThreadViewModel) ViewLines(store *Store, pal *theme.Palette, focus FocusZone, now time.Time, layout LayoutMode) []string {
 	tv.composerFocused = focus == FocusComposer
+	headerLines := tv.renderHeaderLines(store, pal, layout)
+	tv.headerRows = len(headerLines)
 	tv.resizeInternal()
 	tv.SyncTranscript(store, pal)
 
 	lines := make([]string, 0, tv.height)
 
-	// 1. Top header + rule.
-	lines = append(lines, tv.renderHeader(store, pal, compactHeader))
+	// 1. Top header (wide: 1 row, narrow: 1 or 2-line strip, tiny: 1-line breadcrumb) + rule.
+	lines = append(lines, headerLines...)
 	lines = append(lines, pal.Ink(theme.RoleQuiet, strings.Repeat("─", tv.width)))
 
 	// 2. Transcript viewport.
@@ -699,7 +703,7 @@ func (tv *ThreadViewModel) ViewLines(store *Store, pal *theme.Palette, focus Foc
 	}
 
 	// 3. Live status rule above composer.
-	lines = append(lines, tv.renderStatusRule(store, pal, now))
+	lines = append(lines, tv.renderStatusRule(store, pal, now, layout))
 
 	// 4. Composer rows.
 	lines = append(lines, tv.renderComposer(store, pal)...)
@@ -719,12 +723,107 @@ func (tv *ThreadViewModel) ViewLines(store *Store, pal *theme.Palette, focus Foc
 	return lines[:tv.height]
 }
 
-func (tv *ThreadViewModel) renderHeader(store *Store, pal *theme.Palette, compact bool) string {
+func (tv *ThreadViewModel) renderHeaderLines(store *Store, pal *theme.Palette, layout LayoutMode) []string {
+	switch layout {
+	case LayoutNarrow:
+		return tv.renderNarrowStrip(store, pal)
+	case LayoutTiny:
+		return []string{tv.renderTinyHeader(store, pal)}
+	default:
+		return []string{tv.renderWideHeader(store, pal)}
+	}
+}
+
+func renderAttentionCountsInline(store *Store, pal *theme.Palette) string {
+	input, running, unread := store.AttentionCounts()
+	var parts []string
+	if input > 0 {
+		parts = append(parts, pal.Ink(theme.RoleWarning, fmt.Sprintf("⏎%d", input)))
+	}
+	if running > 0 {
+		parts = append(parts, pal.Ink(theme.RoleWarning, fmt.Sprintf("◐%d", running)))
+	}
+	if unread > 0 {
+		parts = append(parts, pal.Ink(theme.RoleSuccess, fmt.Sprintf("✓%d", unread)))
+	}
+	return strings.Join(parts, " ")
+}
+
+func (tv *ThreadViewModel) renderNarrowStrip(store *Store, pal *theme.Palette) []string {
+	ws := store.ActiveWorkspaceName()
+	title := store.ActiveThreadTitle()
+
+	// Line 1: "workspace › thread", attention counts ("⏎1 ◐3 ✓1"), hint "tab ▸ rail".
+	railKey := tv.composerKeys.FocusRail.Help().Key
+	if railKey == "" {
+		railKey = "tab"
+	}
+	var rightParts []string
+	if counts := renderAttentionCountsInline(store, pal); counts != "" {
+		rightParts = append(rightParts, counts)
+	}
+	rightParts = append(rightParts, pal.Ink(theme.RoleQuiet, railKey+" ▸ rail"))
+	right := strings.Join(rightParts, "   ") + " "
+
+	crumb := title
+	if ws != "" {
+		crumb = ws + " › " + title
+	}
+	leftRoom := max(8, tv.width-text.Width(right)-2)
+	line1 := joinLeftRight(" "+pal.Ink(theme.RoleStrong, text.Truncate(crumb, leftRoom)), right, tv.width)
+
+	// Line 2 (only when a live plan / always-plan or live subagents exist):
+	// truncated plan name + "7/8" on left, "↳ N agents" on right.
+	plan, running := store.StripPlan()
+	liveAgents := store.LiveSubagentCount()
+	if plan == nil && liveAgents == 0 {
+		return []string{line1}
+	}
+
+	var agentRight string
+	if liveAgents == 1 {
+		agentRight = pal.Ink(theme.RoleQuiet, "↳ 1 agent") + " "
+	} else if liveAgents > 1 {
+		agentRight = pal.Ink(theme.RoleQuiet, fmt.Sprintf("↳ %d agents", liveAgents)) + " "
+	}
+
+	var planLeft string
+	if plan != nil {
+		glyph := pal.Ink(theme.RoleQuiet, "○")
+		fracRole := theme.RoleQuiet
+		if running {
+			glyph = pal.Ink(theme.RoleWarning, "◐")
+			fracRole = theme.RoleWarning
+		}
+		frac := fmt.Sprintf(" %d/%d", plan.Done, plan.Total)
+		nameRoom := max(8, tv.width-text.Width(agentRight)-text.Width(frac)-5)
+		planLeft = " " + glyph + " " + pal.Ink(theme.RoleNormal, text.Truncate(text.OneLine(plan.Title), nameRoom)) + pal.Ink(fracRole, frac)
+	}
+	line2 := joinLeftRight(planLeft, agentRight, tv.width)
+	return []string{line1, line2}
+}
+
+func (tv *ThreadViewModel) renderTinyHeader(store *Store, pal *theme.Palette) string {
+	ws := store.ActiveWorkspaceName()
+	title := store.ActiveThreadTitle()
+	crumb := title
+	if ws != "" {
+		crumb = ws + " › " + title
+	}
+	right := ""
+	if counts := renderAttentionCountsInline(store, pal); counts != "" {
+		right = counts + " "
+	}
+	leftRoom := max(4, tv.width-text.Width(right)-2)
+	return joinLeftRight(" "+pal.Ink(theme.RoleStrong, text.Truncate(crumb, leftRoom)), right, tv.width)
+}
+
+func (tv *ThreadViewModel) renderWideHeader(store *Store, pal *theme.Palette) string {
 	ws := store.ActiveWorkspaceName()
 	title := store.ActiveThreadTitle()
 	branch := store.ActiveBranchName()
 
-	// Right side: ctx meter + tokens/spend (+ rail hint in compact mode).
+	// Right side: ctx meter + tokens/spend.
 	var rightParts []string
 	ctx := store.ContextUsage()
 	if ctx.Known {
@@ -747,50 +846,35 @@ func (tv *ThreadViewModel) renderHeader(store *Store, pal *theme.Palette, compac
 			rightParts = append(rightParts, pal.Ink(theme.RoleQuiet, FormatCost(usage.CostUSD)))
 		}
 	}
-	if compact {
-		railKey := tv.composerKeys.FocusRail.Help().Key
-		if railKey == "" {
-			railKey = "tab"
-		}
-		rightParts = append(rightParts, pal.Ink(theme.RoleQuiet, railKey+" ▸ rail"))
-	}
 	right := ""
 	if len(rightParts) > 0 {
 		right = strings.Join(rightParts, pal.Ink(theme.RoleQuiet, " · ")) + " "
 	}
 
 	leftRoom := max(8, tv.width-text.Width(right)-2)
-	var left string
-	if compact && ws != "" {
-		crumb := ws + " › " + title
-		left = " " + pal.Ink(theme.RoleStrong, text.Truncate(crumb, leftRoom))
-	} else {
-		// Give title priority, then workspace, then a bounded branch name so
-		// long managed worktree branch names never crush the thread title.
-		wsMeta := ""
-		if ws != "" {
-			wsMeta = " · " + text.Truncate(ws, min(20, max(6, leftRoom/3)))
-		}
-		branchMeta := ""
-		if branch != "" && tv.width >= 80 {
-			maxBranch := min(26, max(10, leftRoom/3))
-			branchMeta = " · ⌥ " + text.Truncate(branch, maxBranch)
-		}
-		// Compute how much meta actually fits while leaving at least half
-		// the available header width (or 16 cols) for the title.
-		minTitle := min(leftRoom, max(16, leftRoom/2))
-		meta := ""
-		if wsMeta != "" && text.Width(wsMeta) <= leftRoom-minTitle {
-			meta = wsMeta
-		}
-		if branchMeta != "" && text.Width(meta+branchMeta) <= leftRoom-minTitle {
-			meta += branchMeta
-		}
-		titleRoom := max(8, leftRoom-text.Width(meta))
-		left = " " + pal.Ink(theme.RoleStrong, text.Truncate(title, titleRoom))
-		if meta != "" {
-			left += pal.Ink(theme.RoleQuiet, meta)
-		}
+	// Give title priority, then workspace, then a bounded branch name so
+	// long managed worktree branch names never crush the thread title.
+	wsMeta := ""
+	if ws != "" {
+		wsMeta = " · " + text.Truncate(ws, min(20, max(6, leftRoom/3)))
+	}
+	branchMeta := ""
+	if branch != "" && tv.width >= 80 {
+		maxBranch := min(26, max(10, leftRoom/3))
+		branchMeta = " · ⌥ " + text.Truncate(branch, maxBranch)
+	}
+	minTitle := min(leftRoom, max(16, leftRoom/2))
+	meta := ""
+	if wsMeta != "" && text.Width(wsMeta) <= leftRoom-minTitle {
+		meta = wsMeta
+	}
+	if branchMeta != "" && text.Width(meta+branchMeta) <= leftRoom-minTitle {
+		meta += branchMeta
+	}
+	titleRoom := max(8, leftRoom-text.Width(meta))
+	left := " " + pal.Ink(theme.RoleStrong, text.Truncate(title, titleRoom))
+	if meta != "" {
+		left += pal.Ink(theme.RoleQuiet, meta)
 	}
 	return joinLeftRight(left, right, tv.width)
 }
@@ -806,7 +890,7 @@ func ctxBar(pct int, pal *theme.Palette) string {
 	return pal.Ink(role, strings.Repeat("▰", filled)) + pal.Ink(theme.RoleQuiet, strings.Repeat("▱", cells-filled))
 }
 
-func (tv *ThreadViewModel) renderStatusRule(store *Store, pal *theme.Palette, now time.Time) string {
+func (tv *ThreadViewModel) renderStatusRule(store *Store, pal *theme.Palette, now time.Time, layout LayoutMode) string {
 	var left string
 	switch {
 	case !tv.stopArmedAt.IsZero() && now.Sub(tv.stopArmedAt) <= stopConfirmSpan:
@@ -843,12 +927,25 @@ func (tv *ThreadViewModel) renderStatusRule(store *Store, pal *theme.Palette, no
 	if model := store.ActiveModelLabel(); model != "" {
 		rightParts = append(rightParts, pal.Ink(theme.RoleQuiet, model))
 	}
-	if n := store.LiveSubagentCount(); n > 0 {
-		rightParts = append(rightParts, pal.Ink(theme.RoleQuiet, fmt.Sprintf("Subagents %d", n)))
+	if layout != LayoutWide {
+		if ctx := store.ContextUsage(); ctx.Known {
+			prefix := ""
+			if ctx.Estimated {
+				prefix = "~"
+			}
+			rightParts = append(rightParts, pal.Ink(theme.RoleQuiet, fmt.Sprintf("ctx %s%d%%", prefix, ctx.Percent)))
+		}
+	}
+	if layout == LayoutWide {
+		if n := store.LiveSubagentCount(); n > 0 {
+			rightParts = append(rightParts, pal.Ink(theme.RoleQuiet, fmt.Sprintf("Subagents %d", n)))
+		}
 	}
 	if files, added, removed := store.DiffLineTotals(); files > 0 {
 		diff := pal.Ink(theme.RoleQuiet, fmt.Sprintf("± %d files", files))
-		if files == 1 {
+		if layout != LayoutWide {
+			diff = pal.Ink(theme.RoleQuiet, fmt.Sprintf("±%d", files))
+		} else if files == 1 {
 			diff = pal.Ink(theme.RoleQuiet, "± 1 file")
 		}
 		if added > 0 || removed > 0 {

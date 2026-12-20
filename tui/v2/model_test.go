@@ -450,7 +450,7 @@ func TestLayoutModesAndFrameGeometry(t *testing.T) {
 			w:      50,
 			h:      20,
 			layout: LayoutTiny,
-			want:   []string{"waypoint", "ctx", "tab ▸ rail"},
+			want:   []string{"waypoint › 5-second timeout", "◐1", "ctx 31%"},
 		},
 	}
 
@@ -758,24 +758,31 @@ func TestFooterBarAndHeaderDeduplication(t *testing.T) {
 			composerLines := strings.Split(plainComposer, "\n")
 
 			headerLine := composerLines[0]
-			if !strings.Contains(headerLine, "ctx") {
-				t.Errorf("header in %s mode should include ctx, got %q", tc.name, headerLine)
-			}
-			if tc.layout == LayoutWide {
+			switch tc.layout {
+			case LayoutWide:
+				if !strings.Contains(headerLine, "ctx") {
+					t.Errorf("header in wide mode should include ctx, got %q", headerLine)
+				}
 				lowerHeader := strings.ToLower(headerLine)
 				if strings.Contains(lowerHeader, "tab") || strings.Contains(lowerHeader, "rail") {
 					t.Errorf("wide header must not contain tab/rail hint, got %q", headerLine)
 				}
-			} else {
-				ctxIdx := strings.Index(headerLine, "ctx")
-				hintIdx := strings.Index(headerLine, "tab ▸ rail")
-				if hintIdx < 0 {
-					t.Errorf("compact header in %s mode must contain 'tab ▸ rail', got %q", tc.name, headerLine)
-				} else if ctxIdx >= 0 && hintIdx <= ctxIdx {
-					t.Errorf("compact header in %s mode should place 'tab ▸ rail' after ctx, got %q", tc.name, headerLine)
+			case LayoutNarrow:
+				if !strings.Contains(headerLine, "tab ▸ rail") {
+					t.Errorf("narrow header must contain 'tab ▸ rail', got %q", headerLine)
 				}
 				if got := strings.Count(plainComposer, "tab ▸ rail"); got != 1 {
-					t.Errorf("expected 'tab ▸ rail' exactly once in %s composer view, got %d:\n%s", tc.name, got, plainComposer)
+					t.Errorf("expected 'tab ▸ rail' exactly once in narrow composer view, got %d:\n%s", got, plainComposer)
+				}
+				if !strings.Contains(composerLines[tc.h-2], "ctx 31%") {
+					t.Errorf("narrow status line should include ctx, got %q", composerLines[tc.h-2])
+				}
+			case LayoutTiny:
+				if strings.Contains(headerLine, "tab ▸ rail") {
+					t.Errorf("tiny header should show breadcrumb + counts only, got %q", headerLine)
+				}
+				if !strings.Contains(composerLines[tc.h-2], "ctx 31%") {
+					t.Errorf("tiny status line should include ctx, got %q", composerLines[tc.h-2])
 				}
 			}
 
@@ -821,8 +828,11 @@ func TestFooterBarAndHeaderDeduplication(t *testing.T) {
 					t.Errorf("expected rail footer hint %q on bottom row in %s mode, got %q", hint, tc.name, lastRailLine)
 				}
 			}
-			if tc.layout != LayoutTiny && !strings.Contains(railLines[tc.h-3], "you ›") {
-				t.Errorf("expected composer above footer rule on row %d in %s mode, got %q", tc.h-3, tc.name, railLines[tc.h-3])
+			if tc.layout == LayoutWide && !strings.Contains(railLines[tc.h-3], "you ›") {
+				t.Errorf("expected composer above footer rule on row %d in wide mode, got %q", tc.h-3, railLines[tc.h-3])
+			}
+			if tc.layout != LayoutWide && !strings.Contains(railLines[0], "esc close") {
+				t.Errorf("expected drawer header 'esc close' on row 0 in %s mode, got %q", tc.name, railLines[0])
 			}
 
 			// 3. Returning focus to composer restores full viewport height and removes footer cleanly.
@@ -1661,5 +1671,179 @@ func TestPhase4PlansAgentsAndPlanStepView(t *testing.T) {
 		if !strings.Contains(plain, "ALL PLANS") || !strings.Contains(plain, "26 total") {
 			t.Fatalf("expected ALL PLANS with 26 total:\n%s", plain)
 		}
+	})
+}
+
+func TestPhase5NarrowStripDrawerAndTinyMode(t *testing.T) {
+	t0 := time.Date(2026, 4, 10, 12, 0, 0, 0, time.UTC)
+	plans, details, history := make26PlanFixture()
+
+	setup := func(t *testing.T, opts Options) *Model {
+		t.Helper()
+		fb := newFakeBackend()
+		fb.plans = plans
+		fb.planDetails = details
+		fb.planHistory = history
+		fb.threads = []sdk.ThreadDirectoryRow{
+			{ID: "3", Title: "code look", Status: "running", LastMessageMS: 5000, Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/hush"}},
+			{ID: "4", Title: "ask user", Status: "parked", LastMessageMS: 4000, Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/francix"}},
+			{ID: "5", Title: "tempo job", Status: "done", LastMessageMS: 3500, Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/tempo"}},
+		}
+		fb.workspaces = []*sdk.ThreadWorkspace{
+			{ID: "git:/work/hush/.git", Name: "hush"},
+			{ID: "git:/work/francix/.git", Name: "francix"},
+			{ID: "git:/work/tempo/.git", Name: "tempo"},
+		}
+		fb.subagents = map[sdk.ID][]sdk.Subagent{
+			"3": {{ID: "701", Title: "reviewer", CWD: "/work/hush", ReadOnly: true, Status: "reading"}},
+		}
+		if opts.CWD == "" {
+			opts.CWD = "/work/hush"
+		}
+		m := New(context.Background(), fb, opts)
+		m.now = t0
+		m.Update(dirLoadedMsg{seq: m.dirSeq, threads: fb.threads, workspaces: fb.workspaces})
+		m.store.SetActiveThread("3")
+		m.store.MarkUnread("5")
+		st := fb.states["3"]
+		st.Window.Entries = fb.entries["3"]
+		m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 1, State: st}, t0)
+		m.store.ApplyPlans(sdk.PlanListUpdate{Plans: plans})
+		m.store.ApplySubagents("3", sdk.SubagentUpdate{Workers: fb.subagents["3"]}, t0)
+		m.rail.Sync(m.store)
+		return m
+	}
+
+	t.Run("narrow_two_line_strip_and_dimmed_tab_drawer", func(t *testing.T) {
+		m := setup(t, Options{})
+		defer m.Close()
+
+		// Configure dark OSC background so RoleQuiet emits a real dimmed RGB foreground.
+		m.Update(tea.BackgroundColorMsg{Color: color.NRGBA{R: 0x1e, G: 0x1e, B: 0x2e, A: 255}})
+		m.Update(tea.ForegroundColorMsg{Color: color.NRGBA{R: 0xcd, G: 0xd6, B: 0xf4, A: 255}})
+		m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+		if m.Layout() != LayoutNarrow {
+			t.Fatalf("expected LayoutNarrow at 80 cols, got %v", m.Layout())
+		}
+
+		v := m.View()
+		assertFrameGeometry(t, v.Content, 80, 24)
+		plain := ansi.Strip(v.Content)
+		lines := strings.Split(plain, "\n")
+
+		// Line 1: breadcrumb + attention counts + tab ▸ rail.
+		for _, want := range []string{"hush › code look", "⏎1", "◐1", "✓1", "tab ▸ rail"} {
+			if !strings.Contains(lines[0], want) {
+				t.Errorf("narrow line 1 missing %q: %q", want, lines[0])
+			}
+		}
+		// Line 2: live plan + 7/8 + ↳ 1 agent.
+		for _, want := range []string{"◐", "7/8", "↳ 1 agent"} {
+			if !strings.Contains(lines[1], want) {
+				t.Errorf("narrow line 2 missing %q: %q", want, lines[1])
+			}
+		}
+		if !strings.Contains(lines[2], "────") {
+			t.Errorf("expected divider on line 2 (index 2), got %q", lines[2])
+		}
+
+		// Tab opens rail drawer over left 26 cols with dimmed transcript on right.
+		_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+		drainCmds(t, m, cmd, 2)
+		if m.Focus() != FocusRail {
+			t.Fatal("expected FocusRail after Tab")
+		}
+		vd := m.View()
+		assertFrameGeometry(t, vd.Content, 80, 24)
+		drawerPlain := ansi.Strip(vd.Content)
+		drawerLines := strings.Split(drawerPlain, "\n")
+		if !strings.Contains(drawerLines[0], "HUSH") || !strings.Contains(drawerLines[0], "esc close") {
+			t.Errorf("expected drawer header 'HUSH ... esc close', got %q", drawerLines[0])
+		}
+		// Underlying strip line 1 right portion ("tab ▸ rail") remains visible behind drawer on the right side.
+		if !strings.Contains(drawerLines[0], "tab ▸ rail") {
+			t.Errorf("expected underlying right portion visible behind drawer, got %q", drawerLines[0])
+		}
+		// Verify dimmed background carries RoleQuiet ANSI prefix on the right slice.
+		rawLines := strings.Split(vd.Content, "\n")
+		quietStart := m.palette.Roles[theme.RoleQuiet].Ink.Start
+		if quietStart != "" && !strings.Contains(rawLines[0], quietStart) {
+			t.Errorf("expected dimmed background slice painted with RoleQuiet")
+		}
+		// Footer switches to rail hints.
+		if !strings.Contains(drawerLines[23], "↑↓ move") || !strings.Contains(drawerLines[23], "esc close") {
+			t.Errorf("expected rail footer hints when drawer open, got %q", drawerLines[23])
+		}
+
+		// Clicking outside drawer closes it back to composer.
+		m.Update(tea.MouseClickMsg{X: 40, Y: 5, Button: tea.MouseLeft})
+		if m.Focus() != FocusComposer {
+			t.Fatal("expected click outside drawer to close drawer")
+		}
+	})
+
+	t.Run("narrow_strip_line2_omitted_when_idle_unless_strip_plan_always", func(t *testing.T) {
+		// Idle plans only (no running plans, no active subagents).
+		idlePlans := []sdk.PlanSummary{
+			{ID: "p-part-1", Title: "Improve Hush delegate merge flow", Revision: 2, Workspace: "/work/hush", Total: 5, Done: 4},
+		}
+		mDefault := setup(t, Options{})
+		defer mDefault.Close()
+		mDefault.store.ApplyPlans(sdk.PlanListUpdate{Plans: idlePlans})
+		mDefault.store.ApplySubagents("3", sdk.SubagentUpdate{}, t0)
+		mDefault.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+		linesDefault := strings.Split(ansi.Strip(mDefault.View().Content), "\n")
+		if !strings.Contains(linesDefault[1], "────") {
+			t.Fatalf("expected 1-line strip (divider on row 1) when idle and StripPlanAlways=false, got row 1=%q", linesDefault[1])
+		}
+
+		mAlways := setup(t, Options{StripPlanAlways: true})
+		defer mAlways.Close()
+		mAlways.store.ApplyPlans(sdk.PlanListUpdate{Plans: idlePlans})
+		mAlways.store.ApplySubagents("3", sdk.SubagentUpdate{}, t0)
+		mAlways.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+		linesAlways := strings.Split(ansi.Strip(mAlways.View().Content), "\n")
+		if !strings.Contains(linesAlways[1], "4/5") {
+			t.Fatalf("expected open plan on line 2 when StripPlanAlways=true, got row 1=%q", linesAlways[1])
+		}
+	})
+
+	t.Run("tiny_mode_line1_only_and_full_width_drawer_plus_live_resize", func(t *testing.T) {
+		m := setup(t, Options{})
+		defer m.Close()
+
+		m.Update(tea.WindowSizeMsg{Width: 50, Height: 20})
+		if m.Layout() != LayoutTiny {
+			t.Fatalf("expected LayoutTiny at 50 cols, got %v", m.Layout())
+		}
+		v := m.View()
+		assertFrameGeometry(t, v.Content, 50, 20)
+		lines := strings.Split(ansi.Strip(v.Content), "\n")
+		if !strings.Contains(lines[0], "hush › code look") || !strings.Contains(lines[0], "⏎1") {
+			t.Errorf("tiny line 1 should show breadcrumb + counts, got %q", lines[0])
+		}
+		if !strings.Contains(lines[1], "────") {
+			t.Errorf("tiny mode must omit line-2 strip (divider on row 1), got %q", lines[1])
+		}
+
+		// Tab opens full-width drawer (no vertical split divider on row 0).
+		_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+		drainCmds(t, m, cmd, 2)
+		vd := m.View()
+		assertFrameGeometry(t, vd.Content, 50, 20)
+		drawerLines := strings.Split(ansi.Strip(vd.Content), "\n")
+		if strings.Contains(drawerLines[0], "│") {
+			t.Errorf("tiny drawer should occupy full width without split divider: %q", drawerLines[0])
+		}
+		if !strings.Contains(drawerLines[0], "HUSH") || !strings.Contains(drawerLines[0], "esc close") {
+			t.Errorf("tiny drawer header mismatch: %q", drawerLines[0])
+		}
+
+		// Live resize tiny -> wide keeps rail open seamlessly as fixed left rail.
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+		if m.Layout() != LayoutWide || m.Focus() != FocusRail {
+			t.Fatalf("expected LayoutWide+FocusRail after live resize, got %v/%v", m.Layout(), m.Focus())
+		}
+		assertFrameGeometry(t, m.View().Content, 140, 30)
 	})
 }
