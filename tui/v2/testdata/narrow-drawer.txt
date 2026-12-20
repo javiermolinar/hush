@@ -18,7 +18,7 @@
    other · running        │                                                     
    ◐ Infinite Can… canvas │                                                     
      +1 other open        │                                                     
-   17 closed · ctrl+p     │─────────── claude-opus-4 max  ctx 31%  ±2 +195 -126 
-──────────────────────────│                                                     
+──────────────────────────│─────────── claude-opus-4 max  ctx 31%  ±2 +195 -126 
+ ▸ AGENTS             ◐ 1 │                                                     
 ────────────────────────────────────────────────────────────────────────────────
  ↑↓ move · ←→ fold · ↵ open · esc close · +/n new · / filter · ? keys           

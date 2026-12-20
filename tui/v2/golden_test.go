@@ -846,4 +846,65 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 			t.Fatalf("expected exactly 3 prefix matches for /th, got %#v", thMatches)
 		}
 	})
+
+	t.Run("pinned_rail_sections_always_visible_with_30_workspaces", func(t *testing.T) {
+		m, fb := newGoldenFixtureModel(t, Options{})
+		defer m.Close()
+
+		// Populate 30 workspaces so WORKSPACES easily exceeds a 24-row terminal.
+		var rows []sdk.ThreadDirectoryRow
+		var wss []*sdk.ThreadWorkspace
+		for i := range 30 {
+			id := sdk.ID(string(rune('1'+i/10)) + string(rune('0'+i%10)) + "0")
+			name := "workspace-" + string(id)
+			rows = append(rows, sdk.ThreadDirectoryRow{
+				ID: id, Title: "Thread " + string(id), Status: "done",
+				LastMessageMS: uint64(50000 - i*100),
+				Checkout:      &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/" + name},
+			})
+			wss = append(wss, &sdk.ThreadWorkspace{ID: "git:/work/" + name + "/.git", Name: name})
+		}
+		m.Update(dirLoadedMsg{seq: m.dirSeq, threads: rows, workspaces: wss})
+		m.store.ApplyPlans(sdk.PlanListUpdate{Plans: fb.plans})
+		m.store.ApplySubagents(m.store.ActiveThreadID, sdk.SubagentUpdate{Workers: fb.subagents["3"]}, m.now)
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 24})
+		m.rail.Sync(m.store)
+
+		// 1. Even with 30 workspaces and PLANS/AGENTS collapsed, all 3 headers are visible.
+		v := m.View()
+		assertFrameGeometry(t, v.Content, 140, 24)
+		plain := ansi.Strip(v.Content)
+		for _, want := range []string{"WORKSPACES", "PLANS", "AGENTS"} {
+			if !strings.Contains(plain, want) {
+				t.Fatalf("expected pinned %q header visible with 30 workspaces:\n%s", want, plain)
+			}
+		}
+
+		// 2. Mouse wheel over WORKSPACES scrolls only WORKSPACES while PLANS & AGENTS stay pinned.
+		wsScrollBefore := m.rail.sections[0].scroll
+		m.Update(tea.MouseWheelMsg{X: 5, Y: 5, Button: tea.MouseWheelDown})
+		if m.rail.sections[0].scroll <= wsScrollBefore {
+			t.Fatalf("expected WORKSPACES section to scroll down independently, got %d -> %d", wsScrollBefore, m.rail.sections[0].scroll)
+		}
+
+		// 3. Clicking the pinned PLANS header at its actual rendered Y toggles PLANS open.
+		plansY := m.rail.sections[1].startY
+		_, clickCmd := m.Update(tea.MouseClickMsg{X: 5, Y: plansY, Button: tea.MouseLeft})
+		drainCmds(t, m, clickCmd, 2)
+		if !m.store.PlansSectionExpanded {
+			t.Fatalf("expected clicking pinned PLANS header at Y=%d to expand PLANS", plansY)
+		}
+
+		// 4. With all 3 sections open on a 24-row screen, all 3 headers remain visible.
+		m.store.AgentsSectionExpanded = true
+		m.rail.Sync(m.store)
+		vAll := m.View()
+		assertFrameGeometry(t, vAll.Content, 140, 24)
+		plainAll := ansi.Strip(vAll.Content)
+		for _, want := range []string{"WORKSPACES", "PLANS", "AGENTS"} {
+			if !strings.Contains(plainAll, want) {
+				t.Fatalf("expected %q header still visible with all 3 sections open:\n%s", want, plainAll)
+			}
+		}
+	})
 }

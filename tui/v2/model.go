@@ -1672,7 +1672,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if mouse.Button == tea.MouseWheelUp {
 				delta = -3
 			}
-			m.rail.ScrollBy(delta)
+			m.rail.ScrollByAt(delta, mouse.Y)
 			return m, nil
 		}
 		if m.overlay.Active() {

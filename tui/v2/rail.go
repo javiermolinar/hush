@@ -24,7 +24,6 @@ type railItemKind uint8
 
 const (
 	railSectionHeader railItemKind = iota
-	railSectionDivider
 	railSubheader
 	railWorkspaceRow
 	railThreadRow
@@ -96,12 +95,26 @@ func (it railItem) key() string {
 	}
 }
 
+type railSection struct {
+	headerIdx int
+	bodyStart int
+	bodyEnd   int
+	scroll    int
+	allocH    int
+	startY    int
+	endY      int
+}
+
 // RailModel owns the single flat-cursor left rail across WORKSPACES, PLANS, and AGENTS.
+// Each section has a pinned header and independent vertical viewport so a long list of
+// workspaces can never push PLANS or AGENTS off-screen.
 type RailModel struct {
 	keys             RailKeys
 	items            []railItem
+	sections         [3]railSection
+	renderedRows     []int
 	cursor           int
-	scroll           int
+	scroll           int // mirrors sections[0].scroll for WORKSPACES
 	lastBodyH        int
 	plusSelectedOnly bool
 	activePlanID     string
@@ -182,7 +195,14 @@ func (r *RailModel) Sync(store *Store) {
 
 	// 1. WORKSPACES section (always open by default).
 	filtering := strings.TrimSpace(r.filterQuery) != ""
+	var sec [3]railSection
+	for i := range sec {
+		sec[i].scroll = r.sections[i].scroll
+		sec[i].allocH = r.sections[i].allocH
+	}
+	sec[0].headerIdx = len(items)
 	items = append(items, railItem{kind: railSectionHeader, label: "WORKSPACES"})
+	sec[0].bodyStart = len(items)
 	if !store.WorkspacesSectionCollapsed || filtering {
 		for _, ws := range store.Workspaces {
 			wsMatches := r.matchesFilter(ws.Name)
@@ -250,10 +270,13 @@ func (r *RailModel) Sync(store *Store) {
 		}
 	}
 
+	sec[0].bodyEnd = len(items)
+
 	// 2. PLANS section (collapsed by default).
 	plans := store.RailPlans()
-	items = append(items, railItem{kind: railSectionDivider})
+	sec[1].headerIdx = len(items)
 	items = append(items, railItem{kind: railPlansHeader, label: "PLANS"})
+	sec[1].bodyStart = len(items)
 	if store.PlansSectionExpanded || filtering {
 		hasThis := len(plans.ThisRunning) > 0 || len(plans.ThisPartial) > 0 || plans.ThisPending > 0
 		if hasThis {
@@ -334,9 +357,12 @@ func (r *RailModel) Sync(store *Store) {
 		}
 	}
 
+	sec[1].bodyEnd = len(items)
+
 	// 3. AGENTS section (collapsed by default).
-	items = append(items, railItem{kind: railSectionDivider})
+	sec[2].headerIdx = len(items)
 	items = append(items, railItem{kind: railAgentsHeader, label: "AGENTS"})
+	sec[2].bodyStart = len(items)
 	if store.AgentsSectionExpanded || filtering {
 		agents := store.AllKnownSubagents()
 		if len(agents) == 0 && !filtering {
@@ -371,6 +397,8 @@ func (r *RailModel) Sync(store *Store) {
 		}
 	}
 
+	sec[2].bodyEnd = len(items)
+	r.sections = sec
 	r.items = items
 
 	// Restore cursor to same item, else active thread, else first selectable row.
@@ -439,23 +467,57 @@ func (r *RailModel) SelectedWorkspace(store *Store) *Workspace {
 	return nil
 }
 
-// ScrollBy scrolls the rail viewport by delta rows (used for mouse wheel).
+// ScrollBy scrolls the active section viewport by delta rows.
 func (r *RailModel) ScrollBy(delta int) {
-	bodyH := r.lastBodyH
-	if bodyH <= 0 || len(r.items) <= bodyH {
-		r.scroll = 0
-		return
-	}
-	maxScroll := max(0, len(r.items)-bodyH)
-	r.scroll = max(0, min(r.scroll+delta, maxScroll))
+	r.ScrollByAt(delta, -1)
 }
 
-// HandleClick processes a left mouse click at (x, y) inside the rail column.
+// ScrollByAt scrolls the section containing screen row mouseY (used for mouse wheel),
+// falling back to the section owning the cursor or WORKSPACES when mouseY < 0.
+func (r *RailModel) ScrollByAt(delta, mouseY int) {
+	secIdx := -1
+	if mouseY >= 0 {
+		for i, s := range r.sections {
+			if mouseY >= s.startY && mouseY < s.endY {
+				secIdx = i
+				break
+			}
+		}
+	}
+	if secIdx < 0 {
+		secIdx = r.sectionForItem(r.cursor)
+	}
+	if secIdx < 0 {
+		secIdx = 0
+	}
+	s := &r.sections[secIdx]
+	bodyLen := s.bodyEnd - s.bodyStart
+	if s.allocH <= 0 || bodyLen <= s.allocH {
+		s.scroll = 0
+		r.scroll = r.sections[0].scroll
+		return
+	}
+	maxScroll := max(0, bodyLen-s.allocH)
+	s.scroll = max(0, min(s.scroll+delta, maxScroll))
+	r.scroll = r.sections[0].scroll
+}
+
+// HandleClick processes a left mouse click at (x, y) inside the rail column,
+// hit-testing the exact rendered row map so independently scrolled sections match.
 func (r *RailModel) HandleClick(x, y, width int, store *Store) tea.Cmd {
 	if y < railHeaderRows {
 		return nil
 	}
-	idx := r.scroll + (y - railHeaderRows)
+	idx := -1
+	if y < len(r.renderedRows) {
+		idx = r.renderedRows[y]
+	} else {
+		// Fallback before first ViewLines render.
+		cand := y - railHeaderRows
+		if cand >= 0 && cand < len(r.items) {
+			idx = cand
+		}
+	}
 	if idx < 0 || idx >= len(r.items) {
 		return nil
 	}
@@ -727,58 +789,167 @@ func (r *RailModel) movePage(dir int) {
 	}
 }
 
+func (r *RailModel) sectionForItem(idx int) int {
+	if idx < 0 {
+		return -1
+	}
+	for i, s := range r.sections {
+		if idx == s.headerIdx || (idx >= s.bodyStart && idx < s.bodyEnd) {
+			return i
+		}
+	}
+	return -1
+}
+
+// allocateSectionHeights reserves all 3 section headers + 2 dividers (5 rows)
+// and distributes the remaining rows across open section bodies so WORKSPACES,
+// PLANS, and AGENTS headers can never be pushed off-screen.
+func (r *RailModel) allocateSectionHeights(bodyHeight int) [3]int {
+	var alloc [3]int
+	const pinnedChrome = 5 // WORKSPACES hdr (1) + div & PLANS hdr (2) + div & AGENTS hdr (2)
+	budget := max(0, bodyHeight-pinnedChrome)
+	if budget == 0 {
+		return alloc
+	}
+	var want [3]int
+	totalWant := 0
+	for i, s := range r.sections {
+		want[i] = max(0, s.bodyEnd-s.bodyStart)
+		totalWant += want[i]
+	}
+	if totalWant <= budget {
+		return want
+	}
+	// Reserve fair caps for AGENTS (up to 25%) and PLANS (up to 38%), leaving
+	// the remainder for WORKSPACES, then redistribute any unused surplus.
+	if want[2] > 0 {
+		alloc[2] = min(want[2], max(2, budget*25/100))
+	}
+	if want[1] > 0 {
+		alloc[1] = min(want[1], max(3, budget*38/100))
+	}
+	rem := max(0, budget-alloc[1]-alloc[2])
+	if want[0] > 0 {
+		alloc[0] = min(want[0], rem)
+	}
+	leftover := max(0, budget-alloc[0]-alloc[1]-alloc[2])
+	for _, i := range []int{0, 1, 2} {
+		if leftover <= 0 {
+			break
+		}
+		need := want[i] - alloc[i]
+		if need > 0 {
+			give := min(need, leftover)
+			alloc[i] += give
+			leftover -= give
+		}
+	}
+	return alloc
+}
+
 // ViewLines renders the rail as exactly height single-line rows of width cells.
-// When drawer is true (narrow/tiny Tab drawer), the top bar shows "esc close".
+// WORKSPACES, PLANS, and AGENTS headers are always visible; each section's body
+// scrolls independently within its allocated height budget.
 func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height int, focused bool, drawer bool, now time.Time) []string {
 	if width <= 0 || height <= 0 {
 		return nil
 	}
 	out := make([]string, 0, height)
+	rowMap := make([]int, 0, height)
+	appendRow := func(line string, itemIdx int) {
+		if len(out) < height {
+			out = append(out, line)
+			rowMap = append(rowMap, itemIdx)
+		}
+	}
 
-	out = append(out, r.renderBrand(store, pal, width, drawer, now))
+	appendRow(r.renderBrand(store, pal, width, drawer, now), -1)
 	if height == 1 {
+		r.renderedRows = rowMap
 		return out
 	}
 
-	out = append(out, pal.Ink(theme.RoleQuiet, strings.Repeat("─", width)))
+	appendRow(pal.Ink(theme.RoleQuiet, strings.Repeat("─", width)), -1)
 	bodyHeight := height - railHeaderRows
 	r.lastBodyH = bodyHeight
 	if bodyHeight <= 0 {
+		r.renderedRows = rowMap
 		return out
 	}
 
-	r.clampScroll(bodyHeight)
-	end := min(len(r.items), r.scroll+bodyHeight)
-	for i := r.scroll; i < end; i++ {
-		out = append(out, r.renderRow(i, r.items[i], store, pal, width, focused, now))
+	alloc := r.allocateSectionHeights(bodyHeight)
+	for i := range r.sections {
+		r.sections[i].allocH = alloc[i]
 	}
+	r.clampScroll(bodyHeight)
+
+	divider := pal.Ink(theme.RoleQuiet, strings.Repeat("─", width))
+	for secIdx := range r.sections {
+		s := &r.sections[secIdx]
+		if secIdx > 0 && bodyHeight >= 5 {
+			appendRow(divider, -1)
+		}
+		s.startY = len(out)
+		if s.headerIdx >= 0 && s.headerIdx < len(r.items) {
+			appendRow(r.renderRow(s.headerIdx, r.items[s.headerIdx], store, pal, width, focused, now), s.headerIdx)
+		}
+		bodyLen := max(0, s.bodyEnd-s.bodyStart)
+		vis := min(s.allocH, bodyLen)
+		for row := 0; row < vis; row++ {
+			idx := s.bodyStart + s.scroll + row
+			if idx >= s.bodyEnd || idx >= len(r.items) {
+				break
+			}
+			appendRow(r.renderRow(idx, r.items[idx], store, pal, width, focused, now), idx)
+		}
+		s.endY = len(out)
+	}
+
 	blank := text.Spaces(width)
 	for len(out) < height {
-		out = append(out, blank)
+		appendRow(blank, -1)
 	}
+	r.renderedRows = rowMap
 	return out[:height]
 }
 
 func (r *RailModel) clampScroll(bodyHeight int) {
-	if bodyHeight <= 0 || len(r.items) <= bodyHeight {
-		r.scroll = 0
-		return
+	if bodyHeight > 0 {
+		alloc := r.allocateSectionHeights(bodyHeight)
+		for i := range r.sections {
+			r.sections[i].allocH = alloc[i]
+		}
 	}
-	maxScroll := max(0, len(r.items)-bodyHeight)
-	r.scroll = max(0, min(r.scroll, maxScroll))
+	for i := range r.sections {
+		s := &r.sections[i]
+		bodyLen := max(0, s.bodyEnd-s.bodyStart)
+		if s.allocH <= 0 || bodyLen <= s.allocH {
+			s.scroll = 0
+			continue
+		}
+		maxScroll := max(0, bodyLen-s.allocH)
+		s.scroll = max(0, min(s.scroll, maxScroll))
+	}
+	r.scroll = r.sections[0].scroll
 }
 
 func (r *RailModel) ensureVisible(bodyHeight int) {
-	if bodyHeight <= 0 || len(r.items) <= bodyHeight {
-		r.scroll = 0
-		return
-	}
-	if r.cursor >= 0 {
-		if r.cursor < r.scroll {
-			r.scroll = r.cursor
+	if bodyHeight > 0 {
+		alloc := r.allocateSectionHeights(bodyHeight)
+		for i := range r.sections {
+			r.sections[i].allocH = alloc[i]
 		}
-		if r.cursor >= r.scroll+bodyHeight {
-			r.scroll = r.cursor - bodyHeight + 1
+	}
+	if secIdx := r.sectionForItem(r.cursor); secIdx >= 0 {
+		s := &r.sections[secIdx]
+		if r.cursor >= s.bodyStart && r.cursor < s.bodyEnd && s.allocH > 0 {
+			rel := r.cursor - s.bodyStart
+			if rel < s.scroll {
+				s.scroll = rel
+			}
+			if rel >= s.scroll+s.allocH {
+				s.scroll = rel - s.allocH + 1
+			}
 		}
 	}
 	r.clampScroll(bodyHeight)
@@ -812,9 +983,6 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 	isSelected := focused && idx == r.cursor
 
 	switch it.kind {
-	case railSectionDivider:
-		return pal.Ink(theme.RoleQuiet, strings.Repeat("─", width))
-
 	case railSubheader:
 		return text.Fit("   "+pal.Ink(theme.RoleQuiet, text.Truncate(it.label, max(1, width-4))), width)
 
