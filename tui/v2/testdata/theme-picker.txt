@@ -1,0 +1,34 @@
+ HUSH             ● up 4m │ Themes                                                                                                 on fills 
+──────────────────────────│─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ▾ WORKSPACES           5 │    terminal                                                                                             ● ✓ ◐ ✗ 
+ ▾ hush              ±2 + │› ✓ panther                                                                                              ● ✓ ◐ ✗ 
+ › ◐ code look            │    gruvbox                                                                                              ● ✓ ◐ ✗ 
+   ✓ install runta-dev    │    rose-pine                                                                                            ● ✓ ◐ ✗ 
+ ▸ francix        ⏎ input │    rose-pine-moon                                                                                       ● ✓ ◐ ✗ 
+ ▸ tempo            ✓ new │    keanu                                                                                                ● ✓ ◐ ✗ 
+ ▸ canvas            ◐ 4m │    kitt                                                                                                 ● ✓ ◐ ✗ 
+ ▸ scratch                │  Surface fills                                                                                               on 
+──────────────────────────│                                                                                                                 
+ ▸ PLANS     ◐ 2 · 9 open │                                                                                                                 
+──────────────────────────│                                                                                                                 
+ ▸ AGENTS             ◐ 1 │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                          │ ↑↓ preview  ←→ fills  ↵ apply  esc cancel                                                                       

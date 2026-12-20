@@ -1,6 +1,7 @@
 package v2
 
 import (
+	"cmp"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -694,18 +695,137 @@ func shortModelName(model string) string {
 	return model
 }
 
-// PlansListModel renders the full store-wide plan browser (ctrl+p / "N closed · ctrl+p"),
-// including open, pending, complete, and closed plans across all workspaces.
+// PlansListModel renders the full store-wide plan browser (ctrl+p / "N closed · ctrl+p")
+// as a collapsible workspace tree (focused workspace first, status-ordered inside).
 type PlansListModel struct {
-	cursor      int
+	cursor      int // index into rendered rows (workspace headers + visible plan rows)
 	scroll      int
 	fromRailKey string
+	expandedWS  map[string]bool
+	initialized bool
+}
+
+type planListRow struct {
+	isHeader bool
+	wsName   string
+	wsCount  int
+	expanded bool
+	plan     sdk.PlanSummary
+}
+
+func planStatusRank(p sdk.PlanSummary) int {
+	switch {
+	case !p.Closed && p.Running:
+		return 0
+	case !p.Closed && p.Done > 0 && p.Done < p.Total:
+		return 1
+	case !p.Closed && p.Done == 0:
+		return 2
+	case !p.Closed && p.Total > 0 && p.Done >= p.Total:
+		return 3
+	default:
+		return 4 // Closed
+	}
+}
+
+func (pl *PlansListModel) ensureDefaults(store *Store) {
+	if pl.expandedWS == nil {
+		pl.expandedWS = make(map[string]bool)
+	}
+	if pl.initialized {
+		return
+	}
+	pl.initialized = true
+	// Expand workspaces that have open plans when total plans fit comfortably;
+	// otherwise keep workspaces collapsed so every workspace is visible at once.
+	if len(store.Plans) <= 16 {
+		for _, p := range store.Plans {
+			label := store.PlanWorkspaceLabel(p.Workspace)
+			if label == "" {
+				label = "workspace"
+			}
+			pl.expandedWS[label] = true
+		}
+		return
+	}
+	if name := store.ActiveWorkspaceName(); name != "" {
+		pl.expandedWS[name] = true
+	}
+}
+
+func (pl *PlansListModel) buildRows(store *Store) []planListRow {
+	if len(store.Plans) == 0 {
+		return nil
+	}
+	pl.ensureDefaults(store)
+
+	type wsGroup struct {
+		label     string
+		isFocused bool
+		openCount int
+		plans     []sdk.PlanSummary
+	}
+	groupsByLabel := make(map[string]*wsGroup)
+	for _, p := range store.Plans {
+		label := store.PlanWorkspaceLabel(p.Workspace)
+		if label == "" {
+			label = "workspace"
+		}
+		g := groupsByLabel[label]
+		if g == nil {
+			g = &wsGroup{label: label}
+			groupsByLabel[label] = g
+		}
+		if store.PlanMatchesFocusedWorkspace(p.Workspace) {
+			g.isFocused = true
+		}
+		if !p.Closed && p.Done < p.Total {
+			g.openCount++
+		}
+		g.plans = append(g.plans, p)
+	}
+	groups := make([]*wsGroup, 0, len(groupsByLabel))
+	for _, g := range groupsByLabel {
+		slices.SortFunc(g.plans, func(a, b sdk.PlanSummary) int {
+			if c := cmp.Compare(planStatusRank(a), planStatusRank(b)); c != 0 {
+				return c
+			}
+			return cmp.Compare(strings.ToLower(a.Title), strings.ToLower(b.Title))
+		})
+		groups = append(groups, g)
+	}
+	slices.SortFunc(groups, func(a, b *wsGroup) int {
+		if a.isFocused != b.isFocused {
+			if a.isFocused {
+				return -1
+			}
+			return 1
+		}
+		if a.openCount != b.openCount {
+			return cmp.Compare(b.openCount, a.openCount)
+		}
+		return cmp.Compare(strings.ToLower(a.label), strings.ToLower(b.label))
+	})
+
+	rows := make([]planListRow, 0, len(store.Plans)+len(groups))
+	for _, g := range groups {
+		exp := pl.expandedWS[g.label]
+		rows = append(rows, planListRow{isHeader: true, wsName: g.label, wsCount: len(g.plans), expanded: exp})
+		if exp {
+			for _, p := range g.plans {
+				rows = append(rows, planListRow{wsName: g.label, plan: p})
+			}
+		}
+	}
+	return rows
 }
 
 func (pl *PlansListModel) Open(fromRailKey string) {
 	pl.cursor = 0
 	pl.scroll = 0
 	pl.fromRailKey = fromRailKey
+	pl.expandedWS = nil
+	pl.initialized = false
 }
 
 func (pl *PlansListModel) FromRailKey() string { return pl.fromRailKey }
@@ -715,6 +835,10 @@ func (pl PlansListModel) Update(msg tea.Msg, store *Store) (PlansListModel, tea.
 	if !ok {
 		return pl, nil
 	}
+	rows := pl.buildRows(store)
+	if pl.cursor >= len(rows) {
+		pl.cursor = max(0, len(rows)-1)
+	}
 	switch k.String() {
 	case "esc":
 		return pl, func() tea.Msg { return ClosePlanViewMsg{} }
@@ -723,12 +847,45 @@ func (pl PlansListModel) Update(msg tea.Msg, store *Store) (PlansListModel, tea.
 			pl.cursor--
 		}
 	case "down":
-		if pl.cursor+1 < len(store.Plans) {
+		if pl.cursor+1 < len(rows) {
 			pl.cursor++
 		}
+	case "pgup":
+		pl.cursor = max(0, pl.cursor-10)
+	case "pgdown":
+		if len(rows) > 0 {
+			pl.cursor = min(len(rows)-1, pl.cursor+10)
+		}
+	case "right":
+		if pl.cursor >= 0 && pl.cursor < len(rows) && rows[pl.cursor].isHeader {
+			pl.expandedWS[rows[pl.cursor].wsName] = true
+		}
+	case "left":
+		if pl.cursor >= 0 && pl.cursor < len(rows) {
+			r := rows[pl.cursor]
+			if r.isHeader {
+				delete(pl.expandedWS, r.wsName)
+			} else {
+				for i := pl.cursor - 1; i >= 0; i-- {
+					if rows[i].isHeader && rows[i].wsName == r.wsName {
+						pl.cursor = i
+						break
+					}
+				}
+			}
+		}
 	case "enter":
-		if pl.cursor >= 0 && pl.cursor < len(store.Plans) {
-			id := store.Plans[pl.cursor].ID
+		if pl.cursor >= 0 && pl.cursor < len(rows) {
+			r := rows[pl.cursor]
+			if r.isHeader {
+				if pl.expandedWS[r.wsName] {
+					delete(pl.expandedWS, r.wsName)
+				} else {
+					pl.expandedWS[r.wsName] = true
+				}
+				return pl, nil
+			}
+			id := r.plan.ID
 			from := pl.fromRailKey
 			return pl, func() tea.Msg { return OpenPlanMsg{PlanID: id, FromRailKey: from} }
 		}
@@ -740,8 +897,9 @@ func (pl *PlansListModel) ViewLines(store *Store, pal *theme.Palette, width, hei
 	if width <= 0 || height <= 0 {
 		return nil
 	}
-	if pl.cursor >= len(store.Plans) {
-		pl.cursor = max(0, len(store.Plans)-1)
+	rows := pl.buildRows(store)
+	if pl.cursor >= len(rows) {
+		pl.cursor = max(0, len(rows)-1)
 	}
 	lines := make([]string, 0, height)
 	lines = append(lines, joinLeftRight(
@@ -754,7 +912,7 @@ func (pl *PlansListModel) ViewLines(store *Store, pal *theme.Palette, width, hei
 	footerH := min(2, max(0, height-2))
 	bodyH := max(0, height-2-footerH)
 	if bodyH > 0 {
-		if len(store.Plans) == 0 {
+		if len(rows) == 0 {
 			lines = append(lines, text.Fit("  "+pal.Ink(theme.RoleQuiet, "No plans saved yet."), width))
 		} else {
 			if pl.cursor < pl.scroll {
@@ -763,21 +921,45 @@ func (pl *PlansListModel) ViewLines(store *Store, pal *theme.Palette, width, hei
 			if pl.cursor >= pl.scroll+bodyH {
 				pl.scroll = pl.cursor - bodyH + 1
 			}
-			end := min(len(store.Plans), pl.scroll+bodyH)
+			maxScroll := max(0, len(rows)-bodyH)
+			pl.scroll = max(0, min(pl.scroll, maxScroll))
+
+			end := min(len(rows), pl.scroll+bodyH)
 			for i := pl.scroll; i < end; i++ {
-				p := store.Plans[i]
+				r := rows[i]
+				isSel := i == pl.cursor
+				mark := "  "
+				if isSel {
+					mark = pal.Ink(theme.RoleCursor, "› ")
+				}
+				if r.isHeader {
+					arrow := "▸"
+					if r.expanded {
+						arrow = "▾"
+					}
+					row := joinLeftRight(
+						mark+pal.Ink(theme.RoleQuiet, arrow)+" "+pal.Ink(theme.RoleStrong, text.Truncate(r.wsName, max(8, width-14))),
+						pal.Ink(theme.RoleQuiet, fmt.Sprintf("%d", r.wsCount))+" ",
+						width,
+					)
+					if isSel {
+						row = pal.PaintSelectedRow(row, true)
+					}
+					lines = append(lines, row)
+					continue
+				}
+				p := r.plan
 				glyph, status := planSummaryBadge(p, pal)
-				wsName := store.PlanWorkspaceLabel(p.Workspace)
-				right := pal.Ink(theme.RoleQuiet, wsName) + "  " + status + " "
-				titleRoom := max(8, width-text.Width(right)-6)
+				right := status + " "
+				titleRoom := max(8, width-text.Width(right)-9)
 				title := text.Truncate(text.OneLine(p.Title), titleRoom)
 				if p.Closed {
 					title = pal.Ink(theme.RoleQuiet, title)
 				} else {
 					title = pal.Ink(theme.RoleNormal, title)
 				}
-				row := joinLeftRight("  "+glyph+" "+title, right, width)
-				if i == pl.cursor {
+				row := joinLeftRight(mark+"  "+glyph+" "+title, right, width)
+				if isSel {
 					row = pal.PaintSelectedRow(row, true)
 				}
 				lines = append(lines, row)
@@ -790,9 +972,9 @@ func (pl *PlansListModel) ViewLines(store *Store, pal *theme.Palette, width, hei
 	}
 	if footerH == 2 {
 		lines = append(lines, pal.Ink(theme.RoleQuiet, strings.Repeat("─", width)))
-		lines = append(lines, text.Fit(" "+pal.Ink(theme.RoleQuiet, "↑↓ move  ↵ open plan  esc back"), width))
+		lines = append(lines, text.Fit(" "+pal.Ink(theme.RoleQuiet, "↑↓ move  ←→ fold  ↵ open  esc back"), width))
 	} else if footerH == 1 {
-		lines = append(lines, text.Fit(" "+pal.Ink(theme.RoleQuiet, "↑↓ move  ↵ open  esc back"), width))
+		lines = append(lines, text.Fit(" "+pal.Ink(theme.RoleQuiet, "↑↓ move  ←→ fold  ↵ open  esc back"), width))
 	}
 	for len(lines) < height {
 		lines = append(lines, blank)

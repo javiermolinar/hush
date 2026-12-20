@@ -1,0 +1,34 @@
+ HUSH             ● up 4m │ ◐ Apply review simplifications to workspace trust, plan tools and coding tools                         7/8 · r3 
+──────────────────────────│─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ▾ WORKSPACES           5 │ STEPS                               ▰▰▰▰▰▰▰▱ │ STEP 8 · RUNNING                        reviewer · claude-opus-4 
+ ▾ hush              ±2 + │                                              │                                                                  
+   ◐ code look         4m │  ✓ Audit trust prompts                       │ Final review pass                                                
+   ✓ install runta-dev    │  ✓ Merge duplicate plan tools                │ Check the diff against the plan before closing.                  
+ ▸ francix        ⏎ input │  ✓ Simplify review delegation                │                                                                  
+ ▸ tempo            ✓ new │  ✓ Drop unused coding flags                  │ ▸ read plan r3                                                   
+ ▸ canvas            ◐ 4m │  ✓ Update tool descriptions                  │ ▸ diff 16 files                                                  
+ ▸ scratch                │  ✓ Cover trust changes with tests            │ │ Comparing each hunk with its step...                           
+──────────────────────────│  ✓ Run the full suite                        │                                                                  
+ ▾ PLANS     ◐ 2 · 9 open │› ◐ Final review pass                 running │                                                                  
+   hush                   │   ↳ reviewer · 4m 00s                        │                                                                  
+ › ◐ Apply review si… 7/8 │                                              │                                                                  
+   ○ Improve Hush de… 4/5 │                                              │                                                                  
+   ○ Live activity d… 1/7 │                                              │                                                                  
+     +4 pending           │                                              │                                                                  
+   other · running        │                                              │                                                                  
+   ◐ Infinite Can… canvas │                                              │                                                                  
+   17 closed · ctrl+p     │                                              │                                                                  
+──────────────────────────│                                              │                                                                  
+ ▸ AGENTS             ◐ 1 │                                              │                                                                  
+                          │                                              │                                                                  
+                          │                                              │                                                                  
+                          │                                              │                                                                  
+                          │                                              │                                                                  
+                          │                                              │                                                                  
+                          │                                              │                                                                  
+                          │                                              │                                                                  
+                          │                                              │                                                                  
+                          │                                              │                                                                  
+                          │                                              │                                                                  
+                          │─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                          │ ↵ open step  ↑↓ move  h history  r refresh  f full  esc back to thread                            ctx ▰▰▱▱▱ 31% 

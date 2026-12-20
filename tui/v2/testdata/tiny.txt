@@ -1,0 +1,20 @@
+ hush › code look                        ⏎1 ◐2 ✓1 
+──────────────────────────────────────────────────
+  │ Look at how the review simplifications touch  
+  │ workspace trust.                              
+                                                  
+  Waiting on the reviewer before changing         
+  anything.                                       
+                                                  
+  ── go ─ copy ───────────────────────────        
+    func VerifyGrant(cwd string) bool {           
+     return cwd != ""                             
+    }                                             
+  ────────────────────────────────────────        
+                                                  
+                                                  
+                                                  
+                                                  
+                                                  
+ ● Think…claude-opus-4 max  ctx 31%  ±2 +195 -126 
+ steer › Message…                                 

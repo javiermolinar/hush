@@ -1,0 +1,1190 @@
+package v2
+
+import (
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
+	"github.com/javiermolinar/hush/sdk"
+	"github.com/javiermolinar/hush/tui/internal/text"
+	"github.com/javiermolinar/hush/tui/internal/theme"
+)
+
+// OverlayKind identifies the active docked main-pane overlay.
+type OverlayKind uint8
+
+const (
+	OverlayNone OverlayKind = iota
+	OverlayPalette
+	OverlayThreadSwitcher
+	OverlayModelPicker
+	OverlayThinkingPicker
+	OverlaySettings
+	OverlayDiff
+	OverlayThemePicker
+)
+
+type themePreview struct {
+	theme theme.NamedTheme
+	fills theme.FillMode
+}
+
+type paletteAction struct {
+	id      string
+	slash   string
+	aliases []string
+	title   string
+	keys    string
+}
+
+var defaultPaletteActions = []paletteAction{
+	{id: "threads", slash: "/threads", title: "Switch threads", keys: "ctrl+t"},
+	{id: "plans", slash: "/plan", aliases: []string{"/plans"}, title: "Browse all plans", keys: "ctrl+p"},
+	{id: "diff", slash: "/diff", title: "Review git diff", keys: "ctrl+x i d"},
+	{id: "model", slash: "/model", aliases: []string{"/models"}, title: "Select model", keys: "ctrl+l"},
+	{id: "thinking", slash: "/thinking", title: "Select thinking level", keys: "shift+tab"},
+	{id: "config", slash: "/config", aliases: []string{"/settings"}, title: "Settings (model, thinking, reasoning)", keys: "ctrl+x i o"},
+	{id: "theme", slash: "/theme", aliases: []string{"/themes"}, title: "Themes & surface fills", keys: "ctrl+x i h"},
+	{id: "agents", slash: "/agents", aliases: []string{"/subagents"}, title: "Toggle agents rail section", keys: "ctrl+x i g"},
+	{id: "usage", slash: "/usage", title: "Show token usage & spend", keys: "ctrl+x i u"},
+	{id: "new", slash: "/new", title: "New thread in focused workspace", keys: "ctrl+n"},
+	{id: "details", slash: "/details", aliases: []string{"/reasoning"}, title: "Toggle thinking & tool details", keys: "ctrl+o"},
+	{id: "copy", slash: "/copy", title: "Copy last assistant answer", keys: "ctrl+x y"},
+	{id: "copy-code", slash: "/copy-code", title: "Copy last code block", keys: "ctrl+x c"},
+	{id: "help", slash: "/help", title: "Show all keyboard shortcuts", keys: "?"},
+	{id: "quit", slash: "/quit", aliases: []string{"/q", "/exit"}, title: "Quit Hush", keys: "ctrl+c"},
+}
+
+// matchSlashActions ranks exact matches first, then slash/alias prefix matches,
+// then substring matches against command name and description.
+func matchSlashActions(query string) []paletteAction {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" || q == "/" {
+		return defaultPaletteActions
+	}
+	if !strings.HasPrefix(q, "/") {
+		q = "/" + q
+	}
+	plain := strings.TrimPrefix(q, "/")
+	var exact, prefix, sub []paletteAction
+	for _, a := range defaultPaletteActions {
+		if a.slash == q || slices.Contains(a.aliases, q) {
+			exact = append(exact, a)
+			continue
+		}
+		isPrefix := strings.HasPrefix(a.slash, q)
+		if !isPrefix {
+			for _, al := range a.aliases {
+				if strings.HasPrefix(al, q) {
+					isPrefix = true
+					break
+				}
+			}
+		}
+		if isPrefix {
+			prefix = append(prefix, a)
+			continue
+		}
+		hay := strings.ToLower(a.slash + " " + strings.Join(a.aliases, " ") + " " + a.title + " " + a.keys)
+		if strings.Contains(hay, plain) {
+			sub = append(sub, a)
+		}
+	}
+	out := make([]paletteAction, 0, len(exact)+len(prefix)+len(sub))
+	out = append(out, exact...)
+	out = append(out, prefix...)
+	out = append(out, sub...)
+	return out
+}
+
+var allThinkingLevels = []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+var allFillModes = []theme.FillMode{theme.FillAuto, theme.FillOn, theme.FillOff}
+
+// OverlayModel manages docked overlays (palette, switcher, model, thinking,
+// settings, git diff, theme picker) without floating modals or raw styles.
+type OverlayModel struct {
+	kind   OverlayKind
+	query  string
+	cursor int
+	scroll int
+
+	// Model & settings state
+	catalog        *sdk.ModelCatalog
+	catalogLoading bool
+	catalogErr     string
+
+	threadsThisWSOnly bool
+	threadsExpandedWS map[string]bool
+
+	settings        *sdk.SettingsSnapshot
+	settingsLoading bool
+	settingsErr     string
+	settingsDefault bool // false = Thread scope, true = Default scope
+
+	// Diff viewer state
+	diffSummary  *sdk.GitDiffSummary
+	diffBaseline string
+	diffLoading  bool
+	diffErr      string
+	diffPatch    *sdk.GitDiffPatch
+	diffFileIdx  int
+	diffPatchVP  viewport.Model
+
+	// Theme picker state
+	themeChoices  []theme.NamedTheme
+	themeFillsIdx int
+	origTheme     themePreview
+}
+
+func NewOverlayModel() OverlayModel {
+	vp := viewport.New(viewport.WithWidth(80), viewport.WithHeight(16))
+	vp.MouseWheelEnabled = true
+	return OverlayModel{
+		diffBaseline: sdk.GitDiffHead,
+		diffPatchVP:  vp,
+	}
+}
+
+func (o *OverlayModel) Active() bool      { return o.kind != OverlayNone }
+func (o *OverlayModel) Kind() OverlayKind { return o.kind }
+
+func (o *OverlayModel) Close() {
+	o.kind = OverlayNone
+	o.query = ""
+	o.cursor = 0
+	o.scroll = 0
+	o.diffPatch = nil
+}
+
+func (o *OverlayModel) OpenPalette() {
+	o.Close()
+	o.kind = OverlayPalette
+}
+
+func (o *OverlayModel) OpenThreadSwitcher(store *Store) {
+	o.Close()
+	o.kind = OverlayThreadSwitcher
+	o.threadsThisWSOnly = false
+	o.threadsExpandedWS = make(map[string]bool)
+	if store != nil && store.FocusedWorkspaceID != "" {
+		ws := store.WorkspaceByID(store.FocusedWorkspaceID)
+		// Expand focused workspace immediately when it won't push sibling workspaces off-screen.
+		if ws != nil && (len(store.Workspaces) <= 1 || len(ws.Threads) <= 8) {
+			o.threadsExpandedWS[ws.ID] = true
+		}
+	}
+}
+
+func (o *OverlayModel) OpenModelPicker(defaultScope bool) {
+	o.Close()
+	o.kind = OverlayModelPicker
+	o.settingsDefault = defaultScope
+	o.catalogLoading = true
+	o.catalogErr = ""
+}
+
+func (o *OverlayModel) OpenThinkingPicker(defaultScope bool) {
+	o.Close()
+	o.kind = OverlayThinkingPicker
+	o.settingsDefault = defaultScope
+}
+
+func (o *OverlayModel) OpenSettings() {
+	o.Close()
+	o.kind = OverlaySettings
+	o.settingsDefault = false
+	o.settingsLoading = true
+	o.settingsErr = ""
+}
+
+func (o *OverlayModel) OpenDiff(initial *sdk.GitDiffSummary) {
+	o.Close()
+	o.kind = OverlayDiff
+	o.diffBaseline = sdk.GitDiffHead
+	o.diffSummary = initial
+	o.diffLoading = initial == nil
+	o.diffErr = ""
+	o.diffPatch = nil
+	o.diffFileIdx = 0
+}
+
+func (o *OverlayModel) OpenThemePicker(active theme.NamedTheme, fills theme.FillMode) {
+	o.Close()
+	o.kind = OverlayThemePicker
+	o.origTheme = themePreview{theme: active, fills: fills}
+	choices := make([]theme.NamedTheme, 0, 1+len(theme.Presets))
+	choices = append(choices, theme.NamedTheme{Name: theme.TerminalName})
+	for _, p := range theme.Presets {
+		choices = append(choices, p)
+	}
+	o.themeChoices = choices
+	o.themeFillsIdx = max(0, slices.Index(allFillModes, fills))
+	for i, c := range choices {
+		if c.Name == active.Name {
+			o.cursor = i
+			break
+		}
+	}
+}
+
+func (o *OverlayModel) SetCatalog(cat sdk.ModelCatalog, err error) {
+	o.catalogLoading = false
+	if err != nil {
+		o.catalogErr = text.OneLine(err.Error())
+		return
+	}
+	cp := cat
+	o.catalog = &cp
+	o.catalogErr = ""
+}
+
+func (o *OverlayModel) SetSettings(snap sdk.SettingsSnapshot, err error) {
+	o.settingsLoading = false
+	if err != nil {
+		o.settingsErr = text.OneLine(err.Error())
+		return
+	}
+	cp := snap
+	o.settings = &cp
+	o.settingsErr = ""
+}
+
+func (o *OverlayModel) SetDiffSummary(sum sdk.GitDiffSummary, err error) {
+	o.diffLoading = false
+	if err != nil {
+		o.diffErr = text.OneLine(err.Error())
+		return
+	}
+	cp := sum
+	o.diffSummary = &cp
+	o.diffBaseline = sum.Range
+	o.diffErr = ""
+	if o.cursor >= len(sum.Files) {
+		o.cursor = max(0, len(sum.Files)-1)
+	}
+}
+
+func (o *OverlayModel) SetDiffPatch(fileIndex int, patch sdk.GitDiffPatch, err error, pal *theme.Palette) {
+	o.diffLoading = false
+	if err != nil {
+		o.diffErr = text.OneLine(err.Error())
+		return
+	}
+	cp := patch
+	o.diffPatch = &cp
+	o.diffFileIdx = fileIndex
+	o.diffErr = ""
+	o.syncDiffPatchViewport(pal)
+}
+
+func (o *OverlayModel) syncDiffPatchViewport(pal *theme.Palette) {
+	if o.diffPatch == nil {
+		return
+	}
+	var rows []string
+	for _, l := range o.diffPatch.Lines {
+		gutter := "         "
+		switch l.Kind {
+		case "context":
+			gutter = fmt.Sprintf("%4d %4d", l.OldLine, l.NewLine)
+		case "add":
+			gutter = fmt.Sprintf("     %4d", l.NewLine)
+		case "remove":
+			gutter = fmt.Sprintf("%4d     ", l.OldLine)
+		}
+		prefix := " "
+		role := theme.RoleQuiet
+		switch l.Kind {
+		case "add":
+			prefix = "+"
+			role = theme.RoleSuccess
+		case "remove":
+			prefix = "-"
+			role = theme.RoleNormal
+		case "hunk":
+			prefix = ""
+			role = theme.RoleAccent
+		case "note":
+			prefix = ""
+			role = theme.RoleWarning
+		}
+		rows = append(rows, pal.Ink(theme.RoleQuiet, gutter)+" "+pal.Ink(role, prefix+text.SafeText(l.Text)))
+	}
+	if o.diffPatch.Truncated {
+		rows = append(rows, "", "  "+pal.Ink(theme.RoleWarning, "Preview truncated at backend line limit"))
+	}
+	o.diffPatchVP.SetContent(strings.Join(rows, "\n"))
+	o.diffPatchVP.GotoTop()
+}
+
+func (o OverlayModel) Update(msg tea.Msg, store *Store, pal *theme.Palette) (OverlayModel, tea.Cmd) {
+	if !o.Active() {
+		return o, nil
+	}
+	if wm, ok := msg.(tea.MouseWheelMsg); ok && o.kind == OverlayDiff && o.diffPatch != nil {
+		var cmd tea.Cmd
+		o.diffPatchVP, cmd = o.diffPatchVP.Update(wm)
+		return o, cmd
+	}
+	k, ok := msg.(tea.KeyPressMsg)
+	if !ok {
+		return o, nil
+	}
+
+	switch o.kind {
+	case OverlayPalette:
+		return o.updatePalette(k)
+	case OverlayThreadSwitcher:
+		return o.updateThreadSwitcher(k, store)
+	case OverlayModelPicker:
+		return o.updateModelPicker(k)
+	case OverlayThinkingPicker:
+		return o.updateThinkingPicker(k, store)
+	case OverlaySettings:
+		return o.updateSettings(k, store)
+	case OverlayDiff:
+		return o.updateDiff(k, pal)
+	case OverlayThemePicker:
+		return o.updateThemePicker(k)
+	}
+	return o, nil
+}
+
+func (o *OverlayModel) handleFilterKey(k tea.KeyPressMsg) bool {
+	switch k.String() {
+	case "backspace", "ctrl+h":
+		if len(o.query) > 0 {
+			r := []rune(o.query)
+			o.query = string(r[:len(r)-1])
+			o.cursor = 0
+			o.scroll = 0
+		}
+		return true
+	default:
+		if k.Text != "" && !strings.ContainsAny(k.Text, "\r\n\t") {
+			o.query += k.Text
+			o.cursor = 0
+			o.scroll = 0
+			return true
+		}
+	}
+	return false
+}
+
+func (o OverlayModel) filteredPalette() []paletteAction {
+	q := strings.ToLower(strings.TrimSpace(o.query))
+	if q == "" {
+		return defaultPaletteActions
+	}
+	var out []paletteAction
+	for _, a := range defaultPaletteActions {
+		if strings.Contains(strings.ToLower(a.title+" "+a.slash+" "+a.keys), q) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func (o OverlayModel) updatePalette(k tea.KeyPressMsg) (OverlayModel, tea.Cmd) {
+	items := o.filteredPalette()
+	switch k.String() {
+	case "esc":
+		return o, func() tea.Msg { return CloseOverlayMsg{} }
+	case "up":
+		if o.cursor > 0 {
+			o.cursor--
+		}
+		return o, nil
+	case "down":
+		if o.cursor+1 < len(items) {
+			o.cursor++
+		}
+		return o, nil
+	case "enter", "tab":
+		if o.cursor >= 0 && o.cursor < len(items) {
+			id := items[o.cursor].id
+			return o, func() tea.Msg { return RunPaletteActionMsg{ActionID: id} }
+		}
+		return o, nil
+	}
+	o.handleFilterKey(k)
+	return o, nil
+}
+
+type threadTreeRowKind uint8
+
+const (
+	threadTreeWS threadTreeRowKind = iota
+	threadTreeNewHere
+	threadTreeThread
+)
+
+type threadTreeRow struct {
+	kind        threadTreeRowKind
+	workspaceID string
+	wsName      string
+	wsCWD       string
+	wsCount     int
+	expanded    bool
+	thread      *ThreadInfo
+}
+
+func (o OverlayModel) buildThreadTree(store *Store) []threadTreeRow {
+	q := strings.ToLower(strings.TrimSpace(o.query))
+	filtering := q != ""
+
+	// Order workspaces: focused workspace first, then by most recent thread activity.
+	workspaces := make([]*Workspace, 0, len(store.Workspaces))
+	for _, ws := range store.Workspaces {
+		if o.threadsThisWSOnly && ws.ID != store.FocusedWorkspaceID {
+			continue
+		}
+		workspaces = append(workspaces, ws)
+	}
+	slices.SortStableFunc(workspaces, func(a, b *Workspace) int {
+		aF := a.ID == store.FocusedWorkspaceID
+		bF := b.ID == store.FocusedWorkspaceID
+		if aF != bF {
+			if aF {
+				return -1
+			}
+			return 1
+		}
+		la, lb := store.workspaceLastMS(a), store.workspaceLastMS(b)
+		if la != lb {
+			if la > lb {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+	})
+
+	var rows []threadTreeRow
+	for _, ws := range workspaces {
+		wsMatch := filtering && strings.Contains(strings.ToLower(ws.Name), q)
+		var matched []*ThreadInfo
+		for _, id := range ws.Threads {
+			info := store.Threads[id]
+			if info == nil {
+				continue
+			}
+			if !filtering || wsMatch || strings.Contains(strings.ToLower(ThreadDisplayTitle(info)+" "+string(id)), q) {
+				matched = append(matched, info)
+			}
+		}
+		if filtering && !wsMatch && len(matched) == 0 {
+			continue
+		}
+		expanded := filtering || o.threadsThisWSOnly || o.threadsExpandedWS[ws.ID]
+		rows = append(rows, threadTreeRow{
+			kind:        threadTreeWS,
+			workspaceID: ws.ID,
+			wsName:      ws.Name,
+			wsCWD:       ws.CWD,
+			wsCount:     len(matched),
+			expanded:    expanded,
+		})
+		if expanded {
+			if !filtering {
+				rows = append(rows, threadTreeRow{
+					kind:        threadTreeNewHere,
+					workspaceID: ws.ID,
+					wsName:      ws.Name,
+					wsCWD:       ws.CWD,
+				})
+			}
+			for _, info := range matched {
+				rows = append(rows, threadTreeRow{
+					kind:        threadTreeThread,
+					workspaceID: ws.ID,
+					wsName:      ws.Name,
+					wsCWD:       ws.CWD,
+					thread:      info,
+				})
+			}
+		}
+	}
+	return rows
+}
+
+func (o OverlayModel) updateThreadSwitcher(k tea.KeyPressMsg, store *Store) (OverlayModel, tea.Cmd) {
+	rows := o.buildThreadTree(store)
+	if o.cursor >= len(rows) {
+		o.cursor = max(0, len(rows)-1)
+	}
+	switch k.String() {
+	case "esc":
+		if o.query != "" {
+			o.query = ""
+			o.cursor = 0
+			o.scroll = 0
+			return o, nil
+		}
+		return o, func() tea.Msg { return CloseOverlayMsg{} }
+	case "tab":
+		o.threadsThisWSOnly = !o.threadsThisWSOnly
+		o.cursor = 0
+		o.scroll = 0
+		return o, nil
+	case "up":
+		if o.cursor > 0 {
+			o.cursor--
+		}
+		return o, nil
+	case "down":
+		if o.cursor+1 < len(rows) {
+			o.cursor++
+		}
+		return o, nil
+	case "pgup":
+		o.cursor = max(0, o.cursor-10)
+		return o, nil
+	case "pgdown":
+		if len(rows) > 0 {
+			o.cursor = min(len(rows)-1, o.cursor+10)
+		}
+		return o, nil
+	case "right":
+		if o.cursor >= 0 && o.cursor < len(rows) && rows[o.cursor].kind == threadTreeWS {
+			o.threadsExpandedWS[rows[o.cursor].workspaceID] = true
+		}
+		return o, nil
+	case "left":
+		if o.cursor >= 0 && o.cursor < len(rows) {
+			r := rows[o.cursor]
+			if r.kind == threadTreeWS {
+				delete(o.threadsExpandedWS, r.workspaceID)
+			} else {
+				// Jump cursor up to parent workspace row.
+				for i := o.cursor - 1; i >= 0; i-- {
+					if rows[i].kind == threadTreeWS && rows[i].workspaceID == r.workspaceID {
+						o.cursor = i
+						break
+					}
+				}
+			}
+		}
+		return o, nil
+	case "enter":
+		if o.cursor >= 0 && o.cursor < len(rows) {
+			r := rows[o.cursor]
+			switch r.kind {
+			case threadTreeWS:
+				if o.threadsExpandedWS[r.workspaceID] {
+					delete(o.threadsExpandedWS, r.workspaceID)
+				} else {
+					o.threadsExpandedWS[r.workspaceID] = true
+				}
+				return o, nil
+			case threadTreeNewHere:
+				wsID, cwd := r.workspaceID, r.wsCWD
+				return o, tea.Batch(
+					func() tea.Msg { return CloseOverlayMsg{} },
+					func() tea.Msg { return CreateThreadMsg{WorkspaceID: wsID, CWD: cwd} },
+				)
+			case threadTreeThread:
+				id := r.thread.ID
+				return o, tea.Batch(
+					func() tea.Msg { return CloseOverlayMsg{} },
+					func() tea.Msg { return SwitchThreadMsg{ThreadID: id} },
+				)
+			}
+		}
+		return o, nil
+	}
+	if o.handleFilterKey(k) && o.query != "" {
+		nextRows := o.buildThreadTree(store)
+		for i, r := range nextRows {
+			if r.kind == threadTreeThread {
+				o.cursor = i
+				break
+			}
+		}
+	}
+	return o, nil
+}
+
+func (o OverlayModel) filteredModels() []sdk.ModelCatalogRow {
+	if o.catalog == nil {
+		return nil
+	}
+	q := strings.ToLower(strings.TrimSpace(o.query))
+	if q == "" {
+		return o.catalog.Models
+	}
+	var out []sdk.ModelCatalogRow
+	for _, m := range o.catalog.Models {
+		hay := strings.ToLower(m.Provider + "/" + m.ModelID + " " + m.Label)
+		if strings.Contains(hay, q) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (o OverlayModel) updateModelPicker(k tea.KeyPressMsg) (OverlayModel, tea.Cmd) {
+	items := o.filteredModels()
+	switch k.String() {
+	case "esc":
+		return o, func() tea.Msg { return CloseOverlayMsg{} }
+	case "up":
+		if o.cursor > 0 {
+			o.cursor--
+		}
+		return o, nil
+	case "down":
+		if o.cursor+1 < len(items) {
+			o.cursor++
+		}
+		return o, nil
+	case "enter", "tab":
+		if o.cursor >= 0 && o.cursor < len(items) {
+			row := items[o.cursor]
+			if !row.Available {
+				return o, nil
+			}
+			isDef := o.settingsDefault
+			return o, func() tea.Msg {
+				return ApplyModelMsg{Model: row.Model, Default: isDef}
+			}
+		}
+		return o, nil
+	}
+	o.handleFilterKey(k)
+	return o, nil
+}
+
+func (o OverlayModel) updateThinkingPicker(k tea.KeyPressMsg, _ *Store) (OverlayModel, tea.Cmd) {
+	switch k.String() {
+	case "esc":
+		return o, func() tea.Msg { return CloseOverlayMsg{} }
+	case "up":
+		if o.cursor > 0 {
+			o.cursor--
+		}
+		return o, nil
+	case "down":
+		if o.cursor+1 < len(allThinkingLevels) {
+			o.cursor++
+		}
+		return o, nil
+	case "enter", "tab":
+		if o.cursor >= 0 && o.cursor < len(allThinkingLevels) {
+			lvl := allThinkingLevels[o.cursor]
+			isDef := o.settingsDefault
+			return o, func() tea.Msg {
+				return ApplyThinkingMsg{Level: lvl, Default: isDef}
+			}
+		}
+		return o, nil
+	}
+	return o, nil
+}
+
+func (o OverlayModel) updateSettings(k tea.KeyPressMsg, store *Store) (OverlayModel, tea.Cmd) {
+	// Rows: 0 = Model, 1 = Thinking, 2 = Reasoning display
+	switch k.String() {
+	case "esc":
+		return o, func() tea.Msg { return CloseOverlayMsg{} }
+	case "tab":
+		o.settingsDefault = !o.settingsDefault
+		return o, nil
+	case "up":
+		if o.cursor > 0 {
+			o.cursor--
+		}
+		return o, nil
+	case "down":
+		if o.cursor < 2 {
+			o.cursor++
+		}
+		return o, nil
+	case "enter":
+		if o.cursor == 0 {
+			isDef := o.settingsDefault
+			o.OpenModelPicker(isDef)
+			return o, func() tea.Msg { return RunPaletteActionMsg{ActionID: "load-catalog"} }
+		}
+		if o.cursor == 1 {
+			cur := currentThinking(store, o.settings, o.settingsDefault)
+			next := cycleString(allThinkingLevels, cur, 1)
+			isDef := o.settingsDefault
+			return o, func() tea.Msg { return ApplyThinkingMsg{Level: next, Default: isDef} }
+		}
+		if o.cursor == 2 {
+			next := sdk.ReasoningExpanded
+			if o.settings != nil && o.settings.Reasoning == sdk.ReasoningExpanded {
+				next = sdk.ReasoningFolded
+			}
+			return o, func() tea.Msg { return ApplyReasoningMsg{Mode: next} }
+		}
+	case "left", "right":
+		delta := 1
+		if k.String() == "left" {
+			delta = -1
+		}
+		if o.cursor == 1 {
+			cur := currentThinking(store, o.settings, o.settingsDefault)
+			next := cycleString(allThinkingLevels, cur, delta)
+			isDef := o.settingsDefault
+			return o, func() tea.Msg { return ApplyThinkingMsg{Level: next, Default: isDef} }
+		}
+		if o.cursor == 2 {
+			next := sdk.ReasoningExpanded
+			if o.settings != nil && o.settings.Reasoning == sdk.ReasoningExpanded {
+				next = sdk.ReasoningFolded
+			}
+			return o, func() tea.Msg { return ApplyReasoningMsg{Mode: next} }
+		}
+	}
+	return o, nil
+}
+
+func (o OverlayModel) updateDiff(k tea.KeyPressMsg, _ *theme.Palette) (OverlayModel, tea.Cmd) {
+	if o.diffPatch != nil {
+		switch k.String() {
+		case "esc":
+			o.diffPatch = nil
+			return o, nil
+		case "up":
+			o.diffPatchVP.ScrollUp(1)
+			return o, nil
+		case "down":
+			o.diffPatchVP.ScrollDown(1)
+			return o, nil
+		case "pgup":
+			o.diffPatchVP.PageUp()
+			return o, nil
+		case "pgdown":
+			o.diffPatchVP.PageDown()
+			return o, nil
+		case "n":
+			if o.diffSummary != nil && o.diffFileIdx+1 < len(o.diffSummary.Files) {
+				next := o.diffFileIdx + 1
+				rev := o.diffSummary.Revision
+				o.cursor = next
+				o.diffLoading = true
+				return o, func() tea.Msg { return OpenDiffFileMsg{Revision: rev, FileIndex: next} }
+			}
+			return o, nil
+		case "p":
+			if o.diffSummary != nil && o.diffFileIdx > 0 {
+				prev := o.diffFileIdx - 1
+				rev := o.diffSummary.Revision
+				o.cursor = prev
+				o.diffLoading = true
+				return o, func() tea.Msg { return OpenDiffFileMsg{Revision: rev, FileIndex: prev} }
+			}
+			return o, nil
+		}
+		return o, nil
+	}
+
+	files := 0
+	if o.diffSummary != nil {
+		files = len(o.diffSummary.Files)
+	}
+	switch k.String() {
+	case "esc":
+		return o, func() tea.Msg { return CloseOverlayMsg{} }
+	case "up":
+		if o.cursor > 0 {
+			o.cursor--
+		}
+		return o, nil
+	case "down":
+		if o.cursor+1 < files {
+			o.cursor++
+		}
+		return o, nil
+	case "r":
+		o.diffLoading = true
+		base := o.diffBaseline
+		return o, func() tea.Msg { return RefreshDiffMsg{Baseline: base} }
+	case "tab":
+		if o.diffSummary != nil && o.diffSummary.Checkpoint {
+			nextBase := sdk.GitDiffCheckpoint
+			if o.diffBaseline == sdk.GitDiffCheckpoint {
+				nextBase = sdk.GitDiffHead
+			}
+			o.diffBaseline = nextBase
+			o.diffLoading = true
+			return o, func() tea.Msg { return RefreshDiffMsg{Baseline: nextBase} }
+		}
+		return o, nil
+	case "enter":
+		if o.diffSummary != nil && o.cursor >= 0 && o.cursor < len(o.diffSummary.Files) {
+			rev, idx := o.diffSummary.Revision, o.cursor
+			o.diffLoading = true
+			return o, func() tea.Msg { return OpenDiffFileMsg{Revision: rev, FileIndex: idx} }
+		}
+		return o, nil
+	}
+	return o, nil
+}
+
+func (o OverlayModel) updateThemePicker(k tea.KeyPressMsg) (OverlayModel, tea.Cmd) {
+	// Rows 0..len(themeChoices)-1 are themes; last row is fills mode.
+	total := len(o.themeChoices) + 1
+	preview := func() themePreview {
+		idx := min(o.cursor, len(o.themeChoices)-1)
+		if idx < 0 {
+			idx = 0
+		}
+		t := o.origTheme.theme
+		if len(o.themeChoices) > 0 && o.cursor < len(o.themeChoices) {
+			t = o.themeChoices[o.cursor]
+		} else if len(o.themeChoices) > 0 {
+			// Keep currently highlighted or original theme when toggling fills row.
+			t = o.origTheme.theme
+		}
+		return themePreview{theme: t, fills: allFillModes[o.themeFillsIdx]}
+	}
+
+	switch k.String() {
+	case "esc":
+		orig := o.origTheme
+		return o, tea.Batch(
+			func() tea.Msg { return PreviewThemeMsg{Theme: orig} },
+			func() tea.Msg { return CloseOverlayMsg{} },
+		)
+	case "up":
+		if o.cursor > 0 {
+			o.cursor--
+			if o.cursor < len(o.themeChoices) {
+				p := preview()
+				return o, func() tea.Msg { return PreviewThemeMsg{Theme: p} }
+			}
+		}
+		return o, nil
+	case "down":
+		if o.cursor+1 < total {
+			o.cursor++
+			if o.cursor < len(o.themeChoices) {
+				p := preview()
+				return o, func() tea.Msg { return PreviewThemeMsg{Theme: p} }
+			}
+		}
+		return o, nil
+	case "left", "right":
+		delta := 1
+		if k.String() == "left" {
+			delta = -1
+		}
+		o.themeFillsIdx = (o.themeFillsIdx + delta + len(allFillModes)) % len(allFillModes)
+		p := preview()
+		return o, func() tea.Msg { return PreviewThemeMsg{Theme: p} }
+	case "enter":
+		p := preview()
+		return o, tea.Batch(
+			func() tea.Msg { return ApplyThemeMsg{Theme: p} },
+			func() tea.Msg { return CloseOverlayMsg{} },
+		)
+	}
+	return o, nil
+}
+
+// ViewLines renders the active overlay docked cleanly inside the main pane.
+func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height int) []string {
+	if !o.Active() || width <= 0 || height <= 0 {
+		return nil
+	}
+	var title, rightMeta, footer string
+	var body []string
+
+	switch o.kind {
+	case OverlayPalette:
+		title = "Commands"
+		items := o.filteredPalette()
+		rightMeta = fmt.Sprintf("%d", len(items))
+		if o.query != "" {
+			title = "Commands · /" + text.OneLine(o.query)
+		}
+		footer = "type to filter  ↑↓ move  ↵ run  esc close"
+		body = o.renderListBody(len(items), max(1, height-4), width, pal, func(i int) (string, string) {
+			a := items[i]
+			return a.slash + "  " + pal.Ink(theme.RoleQuiet, a.title), pal.Ink(theme.RoleQuiet, a.keys)
+		})
+
+	case OverlayThreadSwitcher:
+		scope := fmt.Sprintf("all %d workspaces", len(store.Workspaces))
+		if o.threadsThisWSOnly {
+			scope = store.ActiveWorkspaceName()
+			if scope == "" {
+				scope = "this workspace"
+			}
+		}
+		title = "Threads · " + scope
+		rows := o.buildThreadTree(store)
+		rightMeta = fmt.Sprintf("%d threads", len(store.Threads))
+		if o.query != "" {
+			title = "Threads (" + scope + ") · " + text.OneLine(o.query)
+		}
+		footer = "type to filter  ←→ fold  tab scope  ↑↓ move  ↵ open  esc close"
+		body = o.renderListBody(len(rows), max(1, height-4), width, pal, func(i int) (string, string) {
+			r := rows[i]
+			switch r.kind {
+			case threadTreeWS:
+				arrow := "▸"
+				if r.expanded {
+					arrow = "▾"
+				}
+				return pal.Ink(theme.RoleQuiet, arrow) + " " + pal.Ink(theme.RoleStrong, r.wsName), pal.Ink(theme.RoleQuiet, fmt.Sprintf("%d", r.wsCount))
+			case threadTreeNewHere:
+				return "  " + pal.Ink(theme.RoleAccent, "+ New thread here"), ""
+			default:
+				info := r.thread
+				att := store.ThreadAttention(info.ID)
+				glyph := threadAttentionGlyph(info, att, pal)
+				label := ThreadDisplayTitle(info)
+				if info.ID == store.ActiveThreadID {
+					label += " · current"
+				}
+				status := ""
+				if info.Status != "" && info.Status != "done" && info.Status != "idle" {
+					status = pal.Ink(theme.RoleQuiet, info.Status)
+				}
+				return "  " + glyph + " " + label, status
+			}
+		})
+
+	case OverlayModelPicker:
+		scope := "Thread model"
+		if o.settingsDefault {
+			scope = "Default model"
+		}
+		title = scope
+		if o.query != "" {
+			title += " · " + text.OneLine(o.query)
+		}
+		footer = "type to filter  ↑↓ move  ↵ select  esc close"
+		switch {
+		case o.catalogLoading && o.catalog == nil:
+			body = []string{"  " + pal.Ink(theme.RoleQuiet, "Loading model catalog…")}
+		case o.catalogErr != "":
+			body = []string{"  " + pal.Ink(theme.RoleError, o.catalogErr)}
+		default:
+			items := o.filteredModels()
+			rightMeta = fmt.Sprintf("%d", len(items))
+			body = o.renderListBody(len(items), max(1, height-4), width, pal, func(i int) (string, string) {
+				row := items[i]
+				mark := " "
+				if o.catalog != nil && o.catalog.Current != nil && *o.catalog.Current == row.Model {
+					mark = pal.Ink(theme.RoleSuccess, "✓")
+				}
+				label := row.Label
+				if label == "" {
+					label = row.Provider + "/" + row.ModelID
+				}
+				right := pal.Ink(theme.RoleQuiet, row.Provider)
+				if !row.Available {
+					right = pal.Ink(theme.RoleWarning, "unavailable")
+				}
+				return mark + " " + label, right
+			})
+		}
+
+	case OverlayThinkingPicker:
+		title = "Thinking level"
+		cur := currentThinking(store, o.settings, o.settingsDefault)
+		rightMeta = cur
+		footer = "↑↓ move  ↵ apply  esc close"
+		body = o.renderListBody(len(allThinkingLevels), max(1, height-4), width, pal, func(i int) (string, string) {
+			lvl := allThinkingLevels[i]
+			mark := " "
+			if lvl == cur {
+				mark = pal.Ink(theme.RoleSuccess, "✓")
+			}
+			return mark + " " + lvl, ""
+		})
+
+	case OverlaySettings:
+		scopeLabel := "Thread"
+		if o.settingsDefault {
+			scopeLabel = "Default"
+		}
+		title = "Settings"
+		rightMeta = scopeLabel + " · tab switch scope"
+		footer = "tab scope  ←→ cycle  ↵ edit  esc close"
+		modelVal := store.ActiveModelLabel()
+		if o.settingsDefault && o.settings != nil && o.settings.Model.ModelID != "" {
+			modelVal = o.settings.Model.Provider + "/" + o.settings.Model.ModelID
+		}
+		if modelVal == "" {
+			modelVal = "(host default)"
+		}
+		thinkVal := currentThinking(store, o.settings, o.settingsDefault)
+		reasonVal := "folded"
+		if o.settings != nil && o.settings.Reasoning == sdk.ReasoningExpanded {
+			reasonVal = "expanded"
+		}
+		rows := [][2]string{
+			{"Model", modelVal},
+			{"Thinking", thinkVal},
+			{"Reasoning display", reasonVal},
+		}
+		body = o.renderListBody(len(rows), max(1, height-4), width, pal, func(i int) (string, string) {
+			return rows[i][0], pal.Ink(theme.RoleAccent, rows[i][1])
+		})
+
+	case OverlayDiff:
+		if o.diffPatch != nil && o.diffSummary != nil && o.diffFileIdx < len(o.diffSummary.Files) {
+			f := o.diffSummary.Files[o.diffFileIdx]
+			title = "Diff · " + f.Path
+			rightMeta = fmt.Sprintf("%d/%d", o.diffFileIdx+1, len(o.diffSummary.Files))
+			footer = "↑↓/pgup/pgdn scroll  n/p file  esc files"
+			vpH := max(1, height-4)
+			o.diffPatchVP.SetWidth(width)
+			o.diffPatchVP.SetHeight(vpH)
+			body = strings.Split(o.diffPatchVP.View(), "\n")
+		} else {
+			title = "Git diff · " + strings.ToUpper(o.diffBaseline)
+			footer = "↑↓ move  ↵ open patch  r refresh  esc close"
+			if o.diffSummary != nil && o.diffSummary.Checkpoint {
+				footer = "↑↓ move  ↵ patch  tab range  r refresh  esc close"
+			}
+			switch {
+			case o.diffLoading && o.diffSummary == nil:
+				body = []string{"  " + pal.Ink(theme.RoleQuiet, "Loading diff…")}
+			case o.diffErr != "":
+				body = []string{"  " + pal.Ink(theme.RoleError, o.diffErr)}
+			case o.diffSummary == nil || len(o.diffSummary.Files) == 0:
+				body = []string{"  " + pal.Ink(theme.RoleQuiet, "Working tree clean.")}
+			default:
+				rightMeta = fmt.Sprintf("%d files", len(o.diffSummary.Files))
+				body = o.renderListBody(len(o.diffSummary.Files), max(1, height-4), width, pal, func(i int) (string, string) {
+					f := o.diffSummary.Files[i]
+					stRole := theme.RoleWarning
+					if f.Status == "A" {
+						stRole = theme.RoleSuccess
+					} else if f.Status == "D" {
+						stRole = theme.RoleError
+					}
+					stats := ""
+					if f.Added != nil && f.Removed != nil {
+						stats = pal.Ink(theme.RoleSuccess, fmt.Sprintf("+%d", *f.Added)) + " " + pal.Ink(theme.RoleError, fmt.Sprintf("-%d", *f.Removed))
+					}
+					return pal.Ink(stRole, f.Status) + "  " + text.OneLine(f.Path), stats
+				})
+			}
+		}
+
+	case OverlayThemePicker:
+		title = "Themes"
+		rightMeta = string(allFillModes[o.themeFillsIdx]) + " fills"
+		footer = "↑↓ preview  ←→ fills  ↵ apply  esc cancel"
+		total := len(o.themeChoices) + 1
+		body = o.renderListBody(total, max(1, height-4), width, pal, func(i int) (string, string) {
+			if i == len(o.themeChoices) {
+				return "Surface fills", pal.Ink(theme.RoleAccent, string(allFillModes[o.themeFillsIdx]))
+			}
+			c := o.themeChoices[i]
+			mark := " "
+			if c.Name == o.origTheme.theme.Name {
+				mark = pal.Ink(theme.RoleSuccess, "✓")
+			}
+			sample := pal.Ink(theme.RoleAccent, "●") + " " + pal.Ink(theme.RoleSuccess, "✓") + " " + pal.Ink(theme.RoleWarning, "◐") + " " + pal.Ink(theme.RoleError, "✗")
+			return mark + " " + c.Name, sample
+		})
+	}
+
+	out := make([]string, 0, height)
+	out = append(out, joinLeftRight(
+		" "+pal.Ink(theme.RoleStrong, text.Truncate(title, max(8, width-text.Width(rightMeta)-4))),
+		pal.Ink(theme.RoleQuiet, rightMeta)+" ",
+		width,
+	))
+	out = append(out, pal.Ink(theme.RoleQuiet, strings.Repeat("─", width)))
+
+	footerH := min(2, max(0, height-2))
+	bodyH := max(0, height-2-footerH)
+	for i := range bodyH {
+		line := ""
+		if i < len(body) {
+			line = body[i]
+		}
+		out = append(out, text.Fit(line, width))
+	}
+	if footerH == 2 {
+		out = append(out, pal.Ink(theme.RoleQuiet, strings.Repeat("─", width)))
+		out = append(out, text.Fit(" "+pal.Ink(theme.RoleQuiet, footer), width))
+	} else if footerH == 1 {
+		out = append(out, text.Fit(" "+pal.Ink(theme.RoleQuiet, footer), width))
+	}
+	blank := text.Spaces(width)
+	for len(out) < height {
+		out = append(out, blank)
+	}
+	return out[:height]
+}
+
+func (o *OverlayModel) renderListBody(count, bodyH, width int, pal *theme.Palette, rowFn func(i int) (string, string)) []string {
+	if count == 0 {
+		return []string{"  " + pal.Ink(theme.RoleQuiet, "No matching items.")}
+	}
+	if o.cursor >= count {
+		o.cursor = count - 1
+	}
+	if o.cursor < 0 {
+		o.cursor = 0
+	}
+	if o.cursor < o.scroll {
+		o.scroll = o.cursor
+	}
+	if o.cursor >= o.scroll+bodyH {
+		o.scroll = o.cursor - bodyH + 1
+	}
+	end := min(count, o.scroll+bodyH)
+	out := make([]string, 0, end-o.scroll)
+	for i := o.scroll; i < end; i++ {
+		left, right := rowFn(i)
+		cursorMark := "  "
+		if i == o.cursor {
+			cursorMark = pal.Ink(theme.RoleCursor, "› ")
+		}
+		rightStr := ""
+		if right != "" {
+			rightStr = right + " "
+		}
+		row := joinLeftRight(cursorMark+left, rightStr, width)
+		if i == o.cursor {
+			row = pal.PaintSelectedRow(row, true)
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
+func currentThinking(store *Store, settings *sdk.SettingsSnapshot, defaultScope bool) string {
+	if !defaultScope && store.ActiveState != nil && store.ActiveState.Agent.ThinkingLevel != "" {
+		return store.ActiveState.Agent.ThinkingLevel
+	}
+	if settings != nil && settings.ThinkingLevel != "" {
+		return settings.ThinkingLevel
+	}
+	if store.Intro != nil && store.Intro.Thinking != "" {
+		return store.Intro.Thinking
+	}
+	return "off"
+}
+
+func cycleString(values []string, cur string, delta int) string {
+	if len(values) == 0 {
+		return cur
+	}
+	idx := slices.Index(values, cur)
+	if idx < 0 {
+		idx = 0
+	}
+	next := (idx + delta) % len(values)
+	if next < 0 {
+		next += len(values)
+	}
+	return values[next]
+}
+
+var _ = strconv.Itoa

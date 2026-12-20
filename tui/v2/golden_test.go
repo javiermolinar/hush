@@ -1,0 +1,696 @@
+package v2
+
+import (
+	"bytes"
+	"context"
+	"flag"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/colorprofile"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/javiermolinar/hush/sdk"
+	"github.com/javiermolinar/hush/tui/internal/theme"
+)
+
+var updateGoldens = flag.Bool("update", false, "update tui/v2 golden files")
+
+func newGoldenFixtureModel(t *testing.T, opts Options) (*Model, *fakeBackend) {
+	t.Helper()
+	t0 := time.Date(2026, 4, 10, 12, 0, 0, 0, time.UTC)
+	plans, details, history := make26PlanFixture()
+
+	add195, rem126 := int64(195), int64(126)
+	reported := uint64(62000)
+
+	fb := newFakeBackend()
+	fb.plans = plans
+	fb.planDetails = details
+	fb.planHistory = history
+	fb.threads = []sdk.ThreadDirectoryRow{
+		{ID: "3", Title: "code look", Status: "running", LastMessageMS: 5000, Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/hush", Branch: "main"}},
+		{ID: "2", Title: "install runta-dev", Status: "done", LastMessageMS: 4500, Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/hush", Branch: "main"}},
+		{ID: "4", Title: "ask user", Status: "parked", LastMessageMS: 4000, Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/francix"}},
+		{ID: "5", Title: "tempo ingestion", Status: "done", LastMessageMS: 3500, Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/tempo"}},
+		{ID: "6", Title: "canvas renderer", Status: "running", LastMessageMS: 3000, Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/canvas"}},
+		{ID: "7", Title: "scratch notes", Status: "idle", LastMessageMS: 2000, Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/scratch"}},
+	}
+	fb.workspaces = []*sdk.ThreadWorkspace{
+		{ID: "git:/work/hush/.git", Name: "hush"},
+		{ID: "git:/work/hush/.git", Name: "hush"},
+		{ID: "git:/work/francix/.git", Name: "francix"},
+		{ID: "git:/work/tempo/.git", Name: "tempo"},
+		{ID: "git:/work/canvas/.git", Name: "canvas"},
+		{ID: "git:/work/scratch/.git", Name: "scratch"},
+	}
+	fb.entries["3"] = []sdk.Entry{
+		{
+			ID: "30", ThreadID: "3", Kind: "pi.user",
+			Messages: []sdk.Message{{
+				Role:        "user",
+				TimestampMS: 1700000010000,
+				Blocks:      []sdk.Block{{Type: "text", Text: "Look at how the review simplifications touch workspace trust."}},
+			}},
+		},
+		{
+			ID: "31", ThreadID: "3", Kind: "model",
+			Messages: []sdk.Message{{
+				Role:        "assistant",
+				TimestampMS: 1700000011000,
+				Blocks: []sdk.Block{
+					{Type: "thinking", Text: "Checking workspace trust grants against delegate paths."},
+					{Type: "text", Text: "Waiting on the reviewer before changing anything.\n\n```go\nfunc VerifyGrant(cwd string) bool {\n\treturn cwd != \"\"\n}\n```"},
+				},
+			}},
+		},
+	}
+	fb.states["3"] = sdk.State{
+		Thread: sdk.Thread{ID: "3"},
+		Agent:  sdk.Agent{Model: &sdk.Model{Provider: "anthropic", ModelID: "claude-opus-4"}, ThinkingLevel: "max", CWD: "/work/hush"},
+		Usage:  sdk.Usage{TotalTokens: 38300000, CostUSD: 25.12},
+		Run:    &sdk.Run{TaskID: "99", SubmissionIDs: []sdk.ID{"77"}},
+	}
+	fb.gitDiffs["3"] = sdk.GitDiffSummary{
+		Revision:   "rev-hush-1",
+		Range:      sdk.GitDiffHead,
+		Branch:     "main",
+		Checkpoint: true,
+		Files: []sdk.GitDiffFile{
+			{Path: "internal/trust/policy.go", Status: "M", Added: &add195, Removed: &rem126, Text: true},
+			{Path: "internal/plan/tools.go", Status: "M", Text: true},
+		},
+	}
+	fb.subagents = map[sdk.ID][]sdk.Subagent{
+		"3": {{
+			ID:       "701",
+			Title:    "reviewer",
+			CWD:      "/work/hush",
+			ReadOnly: true,
+			Status:   "reading",
+			Model:    "anthropic/claude-opus-4",
+			Thinking: "high",
+			Text:     "→ read plan r3\n→ diff 16 files\nComparing each hunk with its step...",
+		}},
+	}
+	fb.intro = sdk.IntroReport{
+		Revision:    1,
+		StartedAtMS: t0.Add(-3 * time.Second).UnixMilli(),
+		Context:     &sdk.IntroContext{Window: 200000, ReportedTokens: &reported},
+	}
+
+	if opts.CWD == "" {
+		opts.CWD = "/work/hush"
+	}
+	m := New(context.Background(), fb, opts)
+	m.now = t0
+	m.Update(helloMsg{hello: sdk.Hello{Version: 1, Epoch: "e1"}})
+	m.Update(dirLoadedMsg{seq: m.dirSeq, threads: fb.threads, workspaces: fb.workspaces})
+	m.store.SetActiveThread("3")
+	m.store.MarkUnread("5")
+	st := fb.states["3"]
+	st.Window.Entries = fb.entries["3"]
+	m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 1, State: st}, t0)
+	m.store.ApplyGitDiff(sdk.GitDiffUpdate{Revision: "rev-hush-1", Summary: fb.gitDiffs["3"]})
+	m.store.ApplyIntro(fb.intro)
+	m.store.ApplyPlans(sdk.PlanListUpdate{Plans: plans})
+	m.store.ApplySubagents("3", sdk.SubagentUpdate{Workers: fb.subagents["3"]}, t0)
+	// Advance clock 4 minutes so canvas shows "◐ 4m" and active run shows "4m 00s".
+	m.now = t0.Add(4 * time.Minute)
+	m.rail.Sync(m.store)
+	return m, fb
+}
+
+func assertGolden(t *testing.T, name string, frame string, width, height int) {
+	t.Helper()
+	assertFrameGeometry(t, frame, width, height)
+	got := ansi.Strip(frame) + "\n"
+	path := filepath.Join("testdata", name+".txt")
+	if *updateGoldens {
+		if err := os.MkdirAll("testdata", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(got), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	wantBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read golden %s (run with -update to create): %v", path, err)
+	}
+	if want := string(wantBytes); got != want {
+		t.Fatalf("golden %s mismatch:\n--- got ---\n%s--- want ---\n%s", path, got, want)
+	}
+}
+
+func TestGoldenFrames(t *testing.T) {
+	t.Run("wide", func(t *testing.T) {
+		m, _ := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "panther"})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+		assertGolden(t, "wide", m.View().Content, 140, 34)
+	})
+
+	t.Run("wide-rail-focused", func(t *testing.T) {
+		m, _ := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "panther"})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+		m.store.PlansSectionExpanded = true
+		m.store.AgentsSectionExpanded = true
+		m.rail.Sync(m.store)
+		m.setFocus(FocusRail)
+		assertGolden(t, "wide-rail-focused", m.View().Content, 140, 34)
+	})
+
+	t.Run("wide-plan-view", func(t *testing.T) {
+		m, fb := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "panther"})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+		m.store.PlansSectionExpanded = true
+		m.rail.Sync(m.store)
+		m.store.ActivePlanID = "p-run-1"
+		m.store.ApplyPlanDetail("p-run-1", sdk.PlanUpdate{Snapshot: sdk.PlanSnapshot{Revision: "r1", Plan: fb.planDetails["p-run-1"]}})
+		m.mainMode = MainPlan
+		m.planView.Open("p-run-1", "plan:p-run-1", m.store.ActivePlan)
+		m.rail.SetActiveOverlay("p-run-1", "")
+		assertGolden(t, "wide-plan-view", m.View().Content, 140, 34)
+	})
+
+	t.Run("narrow", func(t *testing.T) {
+		m, _ := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "panther"})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+		assertGolden(t, "narrow", m.View().Content, 80, 24)
+	})
+
+	t.Run("narrow-drawer", func(t *testing.T) {
+		m, _ := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "panther"})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+		m.store.PlansSectionExpanded = true
+		m.rail.Sync(m.store)
+		m.setFocus(FocusRail)
+		assertGolden(t, "narrow-drawer", m.View().Content, 80, 24)
+	})
+
+	t.Run("tiny", func(t *testing.T) {
+		m, _ := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "panther"})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 50, Height: 20})
+		assertGolden(t, "tiny", m.View().Content, 50, 20)
+	})
+
+	t.Run("tiny-drawer", func(t *testing.T) {
+		m, _ := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "panther"})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 50, Height: 20})
+		m.setFocus(FocusRail)
+		assertGolden(t, "tiny-drawer", m.View().Content, 50, 20)
+	})
+
+	t.Run("diff-viewer", func(t *testing.T) {
+		m, fb := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "panther"})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+		sum := fb.gitDiffs["3"]
+		m.overlay.OpenDiff(&sum)
+		patch, _ := fb.GitDiffFile(context.Background(), "3", "rev-hush-1", 0)
+		m.overlay.SetDiffPatch(0, patch, nil, &m.palette)
+		assertGolden(t, "diff-viewer", m.View().Content, 140, 34)
+	})
+
+	t.Run("theme-picker", func(t *testing.T) {
+		m, _ := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "panther"})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+		m.overlay.OpenThemePicker(m.activeTheme, m.fills)
+		assertGolden(t, "theme-picker", m.View().Content, 140, 34)
+	})
+}
+
+func TestV2ThemeCapturesDarkAndLight(t *testing.T) {
+	palettes := []struct {
+		name   string
+		bg, fg color.NRGBA
+		light  bool
+	}{
+		{"mocha-dark", color.NRGBA{R: 30, G: 30, B: 46, A: 255}, color.NRGBA{R: 205, G: 214, B: 244, A: 255}, false},
+		{"latte-light", color.NRGBA{R: 239, G: 241, B: 245, A: 255}, color.NRGBA{R: 76, G: 79, B: 105, A: 255}, true},
+	}
+
+	for _, p := range palettes {
+		t.Run(p.name, func(t *testing.T) {
+			m, fb := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "panther"})
+			defer m.Close()
+
+			m.Update(tea.BackgroundColorMsg{Color: p.bg})
+			m.Update(tea.ForegroundColorMsg{Color: p.fg})
+			m.Update(tea.ColorProfileMsg{Profile: colorprofile.TrueColor})
+
+			if m.palette.Light != p.light {
+				t.Fatalf("expected palette.Light=%v for %s, got %v", p.light, p.name, m.palette.Light)
+			}
+			// Verify key semantic roles meet WCAG 4.5:1 contrast against terminal background.
+			for _, role := range []theme.Role{theme.RoleQuiet, theme.RoleAccent, theme.RoleSuccess, theme.RoleWarning, theme.RoleError} {
+				if sw := m.palette.Swatch(role); sw != nil {
+					if ratio := theme.ContrastRatio(sw, p.bg); ratio < theme.MinTextContrast {
+						t.Errorf("%s role %d contrast %.2f < %.1f", p.name, role, ratio, theme.MinTextContrast)
+					}
+				}
+			}
+
+			capture := func(label string, w, h int) {
+				m.Update(tea.WindowSizeMsg{Width: w, Height: h})
+				frame := m.View().Content
+				assertFrameGeometry(t, frame, w, h)
+				if dir := os.Getenv("HUSH_V2_FRAMES"); dir != "" {
+					if err := os.WriteFile(filepath.Join(dir, p.name+"-"+label+".ansi"), []byte(frame+"\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			capture("wide", 140, 34)
+			m.store.PlansSectionExpanded = true
+			m.store.AgentsSectionExpanded = true
+			m.rail.Sync(m.store)
+			m.setFocus(FocusRail)
+			capture("wide-rail-open", 140, 34)
+
+			m.setFocus(FocusComposer)
+			m.store.ActivePlanID = "p-run-1"
+			m.store.ApplyPlanDetail("p-run-1", sdk.PlanUpdate{Snapshot: sdk.PlanSnapshot{Revision: "r1", Plan: fb.planDetails["p-run-1"]}})
+			m.mainMode = MainPlan
+			m.planView.Open("p-run-1", "plan:p-run-1", m.store.ActivePlan)
+			capture("plan-view", 140, 34)
+
+			m.closeSubViews()
+			capture("narrow", 80, 24)
+			m.setFocus(FocusRail)
+			capture("narrow-drawer", 80, 24)
+			m.setFocus(FocusComposer)
+			capture("tiny", 50, 20)
+		})
+	}
+}
+
+func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
+	t.Run("thread_switcher_ctrl_t_filters_and_switches", func(t *testing.T) {
+		m, _ := newGoldenFixtureModel(t, Options{})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+
+		m.Update(tea.KeyPressMsg{Code: 't', Mod: tea.ModCtrl})
+		if m.Overlay() != OverlayThreadSwitcher {
+			t.Fatalf("expected OverlayThreadSwitcher on ctrl+t, got %v", m.Overlay())
+		}
+		for _, ch := range "tempo" {
+			m.Update(tea.KeyPressMsg{Text: string(ch), Code: ch})
+		}
+		_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		drainCmds(t, m, cmd, 3)
+		if m.Overlay() != OverlayNone {
+			t.Fatalf("expected overlay closed after Enter, got %v", m.Overlay())
+		}
+		if m.store.ActiveThreadID != "5" {
+			t.Fatalf("expected switched to tempo thread 5, got %q", m.store.ActiveThreadID)
+		}
+	})
+
+	t.Run("model_picker_ctrl_l_and_thinking_shift_tab_and_settings", func(t *testing.T) {
+		m, fb := newGoldenFixtureModel(t, Options{})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+
+		// ctrl+l opens model picker and loads catalog.
+		_, cmd := m.Update(tea.KeyPressMsg{Code: 'l', Mod: tea.ModCtrl})
+		drainCmds(t, m, cmd, 3)
+		if m.Overlay() != OverlayModelPicker {
+			t.Fatalf("expected OverlayModelPicker, got %v", m.Overlay())
+		}
+		if !strings.Contains(ansi.Strip(m.View().Content), "GPT-5") {
+			t.Fatal("expected GPT-5 in model picker")
+		}
+		m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+		_, applyCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		drainCmds(t, m, applyCmd, 3)
+		if len(fb.configured) == 0 || !strings.Contains(fb.configured[0], "gpt-5") {
+			t.Fatalf("expected ConfigureCatalogThread for gpt-5, got %#v", fb.configured)
+		}
+
+		// shift+tab opens thinking picker.
+		m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+		if m.Overlay() != OverlayThinkingPicker {
+			t.Fatalf("expected OverlayThinkingPicker on shift+tab, got %v", m.Overlay())
+		}
+		_, escThink := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+		drainCmds(t, m, escThink, 2)
+		if m.Overlay() != OverlayNone {
+			t.Fatal("expected Esc to close thinking picker")
+		}
+
+		// /config opens settings; Tab toggles Thread <-> Default scope; reasoning expands thoughts.
+		_, cmd = m.Update(SlashCommandMsg{Command: "/config", Raw: "/config"})
+		drainCmds(t, m, cmd, 3)
+		if m.Overlay() != OverlaySettings {
+			t.Fatalf("expected OverlaySettings, got %v", m.Overlay())
+		}
+		m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+		if !m.overlay.settingsDefault {
+			t.Fatal("expected Tab in Settings to switch to Default scope")
+		}
+		m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+		m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+		_, rCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyRight})
+		drainCmds(t, m, rCmd, 3)
+		if !m.threadView.ShowReasoning() {
+			t.Fatal("expected reasoning setting to expand thinking blocks")
+		}
+	})
+
+	t.Run("diff_viewer_files_and_patch_scroll", func(t *testing.T) {
+		m, _ := newGoldenFixtureModel(t, Options{})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+
+		_, cmd := m.Update(SlashCommandMsg{Command: "/diff", Raw: "/diff"})
+		drainCmds(t, m, cmd, 3)
+		if m.Overlay() != OverlayDiff {
+			t.Fatalf("expected OverlayDiff, got %v", m.Overlay())
+		}
+		if !strings.Contains(ansi.Strip(m.View().Content), "internal/trust/policy.go") {
+			t.Fatal("expected changed file in diff list")
+		}
+		_, patchCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		drainCmds(t, m, patchCmd, 3)
+		plain := ansi.Strip(m.View().Content)
+		if !strings.Contains(plain, "NewClientWithTimeout") {
+			t.Fatalf("expected diff patch content:\n%s", plain)
+		}
+		// Esc returns to file list, second Esc closes overlay.
+		m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+		if m.Overlay() != OverlayDiff || m.overlay.diffPatch != nil {
+			t.Fatal("expected first Esc to return from patch to file list")
+		}
+		_, closeCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+		drainCmds(t, m, closeCmd, 2)
+		if m.Overlay() != OverlayNone {
+			t.Fatal("expected second Esc to close diff viewer")
+		}
+	})
+
+	t.Run("theme_picker_live_preview_and_esc_restore", func(t *testing.T) {
+		m, _ := newGoldenFixtureModel(t, Options{ThemeName: "panther", Fills: FillOn})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+
+		m.Update(SlashCommandMsg{Command: "/theme", Raw: "/theme"})
+		if m.Overlay() != OverlayThemePicker {
+			t.Fatalf("expected OverlayThemePicker, got %v", m.Overlay())
+		}
+		// Move down to preview gruvbox.
+		_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+		drainCmds(t, m, cmd, 2)
+		if m.activeTheme.Name != "gruvbox" {
+			t.Fatalf("expected live preview gruvbox, got %q", m.activeTheme.Name)
+		}
+		// Esc restores panther.
+		_, escCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+		drainCmds(t, m, escCmd, 3)
+		if m.activeTheme.Name != "panther" {
+			t.Fatalf("expected Esc to restore panther, got %q", m.activeTheme.Name)
+		}
+	})
+
+	t.Run("copy_answer_copy_code_ctrl_o_and_rail_filter", func(t *testing.T) {
+		var copied string
+		m, _ := newGoldenFixtureModel(t, Options{CopyText: func(s string) error { copied = s; return nil }})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+
+		m.Update(SlashCommandMsg{Command: "/copy", Raw: "/copy"})
+		if !strings.Contains(copied, "Waiting on the reviewer") {
+			t.Fatalf("expected last answer copied, got %q", copied)
+		}
+		m.Update(SlashCommandMsg{Command: "/copy-code", Raw: "/copy-code"})
+		if !strings.Contains(copied, "func VerifyGrant") {
+			t.Fatalf("expected last code block copied, got %q", copied)
+		}
+
+		// ctrl+o expands reasoning in transcript.
+		m.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+		if !strings.Contains(ansi.Strip(m.View().Content), "Checking workspace trust grants") {
+			t.Fatal("expected ctrl+o to show expanded thinking text in transcript")
+		}
+
+		// '/' in rail filters workspaces/threads and Esc clears filter.
+		m.setFocus(FocusRail)
+		m.Update(tea.KeyPressMsg{Text: "/", Code: '/'})
+		for _, ch := range "canvas" {
+			m.Update(tea.KeyPressMsg{Text: string(ch), Code: ch})
+		}
+		plain := ansi.Strip(m.View().Content)
+		if !strings.Contains(plain, "canvas") || strings.Contains(plain, "francix") {
+			t.Fatalf("expected rail filter to narrow to canvas:\n%s", plain)
+		}
+		m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+		if m.rail.FilterQuery() != "" {
+			t.Fatal("expected Esc to clear rail filter")
+		}
+	})
+
+	t.Run("live_slash_popup_and_ctrl_o_expands_thoughts_and_tool_bursts", func(t *testing.T) {
+		m, fb := newGoldenFixtureModel(t, Options{})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+
+		// Typing "/" in composer opens docked slash completion popup immediately.
+		m.Update(tea.KeyPressMsg{Text: "/", Code: '/'})
+		plain := ansi.Strip(m.View().Content)
+		assertFrameGeometry(t, m.View().Content, 140, 34)
+		for _, want := range []string{"/threads", "/plan", "/diff", "/model", "/theme", "/config"} {
+			if !strings.Contains(plain, want) {
+				t.Errorf("expected %q in live slash popup:\n%s", want, plain)
+			}
+		}
+
+		// Typing "q" narrows to /quit.
+		m.Update(tea.KeyPressMsg{Text: "q", Code: 'q'})
+		if !strings.Contains(ansi.Strip(m.View().Content), "/quit") {
+			t.Fatal("expected /q to narrow slash popup to /quit")
+		}
+		m.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
+
+		// Typing "d" narrows to /diff first; Enter opens OverlayDiff immediately.
+		m.Update(tea.KeyPressMsg{Text: "d", Code: 'd'})
+		_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		drainCmds(t, m, cmd, 3)
+		if m.Overlay() != OverlayDiff {
+			t.Fatalf("expected /d + Enter to open OverlayDiff, got %v", m.Overlay())
+		}
+		_, closeCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+		drainCmds(t, m, closeCmd, 2)
+
+		// Typing "/m" + Tab completes "/model".
+		m.Update(tea.KeyPressMsg{Text: "/", Code: '/'})
+		m.Update(tea.KeyPressMsg{Text: "m", Code: 'm'})
+		m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+		if got := m.threadView.composer.Value(); got != "/model" {
+			t.Fatalf("expected Tab completion '/model', got %q", got)
+		}
+		m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+		if !m.threadView.ComposerEmpty() {
+			t.Fatal("expected Esc to dismiss slash popup and clear composer")
+		}
+
+		// Switch to thread 1 (which has a tool burst "edit client.go") and add a thinking block;
+		// ctrl+o must expand BOTH thinking and the tool burst, and show "details" on status rule.
+		m.store.SetActiveThread("1")
+		st := fb.states["1"]
+		st.Window.Entries = append([]sdk.Entry(nil), fb.entries["1"]...)
+		st.Window.Entries[2].Messages[0].Blocks = append(
+			[]sdk.Block{{Type: "thinking", Text: "Checking defaultTimeout fallback"}},
+			st.Window.Entries[2].Messages[0].Blocks...,
+		)
+		m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 2, State: st}, m.now)
+
+		// Folded before ctrl+o.
+		folded := ansi.Strip(m.View().Content)
+		if strings.Contains(folded, "Checking defaultTimeout fallback") || strings.Contains(folded, "→ edit client.go") {
+			t.Fatalf("expected thinking and tool details folded initially:\n%s", folded)
+		}
+
+		// ctrl+o expands both thinking and tool burst.
+		m.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+		expanded := ansi.Strip(m.View().Content)
+		for _, want := range []string{"▾ Thought", "Checking defaultTimeout fallback", "▾ edited 1 file", "→ edit client.go", "details"} {
+			if !strings.Contains(expanded, want) {
+				t.Errorf("expected %q after ctrl+o:\n%s", want, expanded)
+			}
+		}
+
+		// ctrl+x o leader chord folds both back.
+		m.Update(tea.KeyPressMsg{Code: 'x', Mod: tea.ModCtrl})
+		m.Update(tea.KeyPressMsg{Text: "o", Code: 'o'})
+		refolded := ansi.Strip(m.View().Content)
+		if strings.Contains(refolded, "Checking defaultTimeout fallback") || strings.Contains(refolded, "→ edit client.go") {
+			t.Fatalf("expected ctrl+x o to fold details back:\n%s", refolded)
+		}
+	})
+
+	t.Run("multi_tool_turn_collapses_intermediate_thoughts_into_burst", func(t *testing.T) {
+		m, fb := newGoldenFixtureModel(t, Options{})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+
+		// Simulate a 6-step tool turn where each step has thinking + toolCall + toolResult.
+		entries := []sdk.Entry{
+			{
+				ID: "100", ThreadID: "1", Kind: "pi.user",
+				Messages: []sdk.Message{{Role: "user", TimestampMS: 1700000000000, Blocks: []sdk.Block{{Type: "text", Text: "Refactor burst folding"}}}},
+			},
+		}
+		idNum := 101
+		for step := range 6 {
+			callID := "call-" + string(rune('a'+step))
+			entries = append(entries,
+				sdk.Entry{
+					ID: sdk.ID(string(rune('0'+idNum/100)) + string(rune('0'+(idNum/10)%10)) + string(rune('0'+idNum%10))), ThreadID: "1", Kind: "model",
+					Messages: []sdk.Message{{
+						Role: "assistant", TimestampMS: 1700000001000 + uint64(step*1000),
+						Blocks: []sdk.Block{
+							{Type: "thinking", Text: "Internal reasoning step"},
+							{Type: "toolCall", ID: callID, Name: "read", Arguments: []byte(`{"path":"file.go"}`)},
+						},
+					}},
+				},
+			)
+			idNum++
+			entries = append(entries,
+				sdk.Entry{
+					ID: sdk.ID(string(rune('0'+idNum/100)) + string(rune('0'+(idNum/10)%10)) + string(rune('0'+idNum%10))), ThreadID: "1", Kind: "model",
+					Messages: []sdk.Message{{
+						Role: "toolResult", TimestampMS: 1700000001500 + uint64(step*1000),
+						CallID: callID, Name: "read",
+					}},
+				},
+			)
+			idNum++
+		}
+		m.store.SetActiveThread("1")
+		st := fb.states["1"]
+		st.Window.Entries = entries
+		m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 5, State: st}, m.now)
+
+		// Folded: zero stacked "▸ Thought" rows; one clean "▸ read 6" burst row!
+		folded := ansi.Strip(m.View().Content)
+		if got := strings.Count(folded, "▸ Thought"); got != 0 {
+			t.Fatalf("expected 0 stacked '▸ Thought' rows during tool burst when folded, got %d:\n%s", got, folded)
+		}
+		if !strings.Contains(folded, "▸ read 6") {
+			t.Fatalf("expected single '▸ read 6' burst row:\n%s", folded)
+		}
+
+		// ctrl+o expands all thoughts and all 6 read calls.
+		m.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+		expanded := ansi.Strip(m.View().Content)
+		if !strings.Contains(expanded, "Internal reasoning step") || !strings.Contains(expanded, "→ read file.go") {
+			t.Fatalf("expected ctrl+o to expand burst thoughts and tool calls:\n%s", expanded)
+		}
+	})
+
+	t.Run("all_plans_grouped_by_workspace_and_threads_sorted_globally_and_images_render", func(t *testing.T) {
+		m, fb := newGoldenFixtureModel(t, Options{Fills: FillOn})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+
+		// 1. ALL PLANS groups by workspace as a collapsible tree (hush < canvas < tempo).
+		m.Update(tea.KeyPressMsg{Code: 'p', Mod: tea.ModCtrl})
+		plansPlain := ansi.Strip(m.View().Content)
+		hushIdx := strings.Index(plansPlain, "│› ▾ hush")
+		canvasIdx := strings.Index(plansPlain, "│  ▸ canvas")
+		tempoIdx := strings.Index(plansPlain, "│  ▸ tempo")
+		if hushIdx < 0 || canvasIdx < 0 || tempoIdx < 0 || !(hushIdx < canvasIdx && canvasIdx < tempoIdx) {
+			t.Fatalf("expected ALL PLANS workspace tree (▾ hush < ▸ canvas < ▸ tempo):\n%s", plansPlain)
+		}
+		_, escCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+		drainCmds(t, m, escCmd, 2)
+
+		// 2. Thread switcher orders globally by recency across all workspaces and Tab toggles scope.
+		m.Update(tea.KeyPressMsg{Code: 't', Mod: tea.ModCtrl})
+		threadsPlain := ansi.Strip(m.View().Content)
+		if !strings.Contains(threadsPlain, "all 5 workspaces") || !strings.Contains(threadsPlain, "francix") || !strings.Contains(threadsPlain, "tempo") {
+			t.Fatalf("expected all workspaces visible in thread switcher:\n%s", threadsPlain)
+		}
+		m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+		scopedPlain := ansi.Strip(m.View().Content)
+		if strings.Contains(scopedPlain, "ask user") || !strings.Contains(scopedPlain, "Threads · hush") {
+			t.Fatalf("expected Tab scope toggle to filter to focused workspace only:\n%s", scopedPlain)
+		}
+		_, escThreads := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+		drainCmds(t, m, escThreads, 2)
+
+		// 3. Committed omitted/image block renders inline half-block preview after GetImage loads.
+		var pngBuf bytes.Buffer
+		img := image.NewNRGBA(image.Rect(0, 0, 4, 4))
+		for y := range 4 {
+			for x := range 4 {
+				img.SetNRGBA(x, y, color.NRGBA{R: 0x40, G: 0x90, B: 0xe0, A: 255})
+			}
+		}
+		if err := png.Encode(&pngBuf, img); err != nil {
+			t.Fatal(err)
+		}
+		ref := sdk.ImageRef{ThreadID: "3", EntryID: "30", MessageIndex: 0, BlockIndex: 1}
+		st := fb.states["3"]
+		st.Window.Entries = append([]sdk.Entry(nil), fb.entries["3"]...)
+		st.Window.Entries[0].Messages[0].Blocks = append(
+			st.Window.Entries[0].Messages[0].Blocks,
+			sdk.Block{Type: "omitted", Kind: "image"},
+		)
+		m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 9, State: st}, m.now)
+		m.store.ApplyImage(ref, sdk.Image{MIMEType: "image/png", Data: pngBuf.Bytes()}, nil)
+
+		withImg := ansi.Strip(m.View().Content)
+		if !strings.Contains(withImg, "▣ image · 4×4 png") || !strings.Contains(withImg, "▀") {
+			t.Fatalf("expected inline image metadata and 2x half-block preview in transcript:\n%s", withImg)
+		}
+
+		// 4. Pasting a local PNG path into composer attaches it as sdk.Image on submit.
+		tmpPNG := filepath.Join(t.TempDir(), "clip.png")
+		if err := os.WriteFile(tmpPNG, pngBuf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, pasteCmd := m.Update(tea.PasteMsg{Content: tmpPNG})
+		drainCmds(t, m, pasteCmd, 4)
+		if !strings.Contains(ansi.Strip(m.View().Content), "▣ clip.png") {
+			t.Fatalf("expected staged image badge on status rule:\n%s", ansi.Strip(m.View().Content))
+		}
+		_, sendCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		drainCmds(t, m, sendCmd, 3)
+		if len(fb.submitted) == 0 || len(fb.submitted[len(fb.submitted)-1].Images) != 1 {
+			t.Fatalf("expected pasted image sent in sdk.Input.Images, got %#v", fb.submitted)
+		}
+
+		// 5. Hardware blinking block cursor is positioned on the composer and hidden when rail focused.
+		vWide := m.View()
+		if vWide.Cursor == nil || !vWide.Cursor.Blink || vWide.Cursor.Shape != tea.CursorBlock {
+			t.Fatalf("expected blinking block cursor in composer, got %#v", vWide.Cursor)
+		}
+		if vWide.Cursor.Position.X < RailWidth+1 || vWide.Cursor.Position.Y != 33 {
+			t.Fatalf("unexpected wide composer cursor position: %+v", vWide.Cursor.Position)
+		}
+		m.setFocus(FocusRail)
+		if vRail := m.View(); vRail.Cursor != nil {
+			t.Fatalf("expected nil cursor when rail focused, got %#v", vRail.Cursor)
+		}
+		m.setFocus(FocusComposer)
+	})
+}

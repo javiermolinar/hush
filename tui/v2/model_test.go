@@ -28,6 +28,10 @@ type fakeBackend struct {
 	planDetails map[string]sdk.Plan
 	planHistory map[string][]sdk.PlanRunRecord
 	subagents   map[sdk.ID][]sdk.Subagent
+	catalog     sdk.ModelCatalog
+	settings    sdk.SettingsSnapshot
+	diffPatches map[int]sdk.GitDiffPatch
+	configured  []string
 	submitted   []sdk.Input
 	aborted     []sdk.ID
 	createdCWDs []string
@@ -364,6 +368,113 @@ func (f *fakeBackend) WatchSubagents(ctx context.Context, thread sdk.ID) <-chan 
 		close(ch)
 	}()
 	return ch
+}
+
+func (f *fakeBackend) ModelCatalog(_ context.Context, _ sdk.ID) (sdk.ModelCatalog, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.catalog.Models) > 0 {
+		return f.catalog, nil
+	}
+	cur := sdk.Model{Provider: "anthropic", ModelID: "claude-opus-4"}
+	return sdk.ModelCatalog{
+		Current: &cur,
+		Default: cur,
+		Models: []sdk.ModelCatalogRow{
+			{Model: cur, Label: "Claude Opus 4", Available: true, ThinkingLevels: allThinkingLevels},
+			{Model: sdk.Model{Provider: "openai", ModelID: "gpt-5"}, Label: "GPT-5", Available: true, ThinkingLevels: []string{"off", "low", "medium", "high"}},
+		},
+	}, nil
+}
+
+func (f *fakeBackend) ConfigureCatalogThread(_ context.Context, thread sdk.ID, model *sdk.Model, level string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	tag := string(thread) + ":"
+	if model != nil {
+		tag += model.Provider + "/" + model.ModelID
+	}
+	if level != "" {
+		tag += "@" + level
+	}
+	f.configured = append(f.configured, tag)
+	return nil
+}
+
+func (f *fakeBackend) Settings(_ context.Context) (sdk.SettingsSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.settings.Model.ModelID == "" {
+		return sdk.SettingsSnapshot{
+			Model:         sdk.Model{Provider: "anthropic", ModelID: "claude-opus-4"},
+			ThinkingLevel: "high",
+			Reasoning:     sdk.ReasoningFolded,
+		}, nil
+	}
+	return f.settings, nil
+}
+
+func (f *fakeBackend) ConfigureSettings(_ context.Context, change sdk.SettingsChange) (sdk.SettingsSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.settings.Model.ModelID == "" {
+		f.settings = sdk.SettingsSnapshot{
+			Model:         sdk.Model{Provider: "anthropic", ModelID: "claude-opus-4"},
+			ThinkingLevel: "high",
+			Reasoning:     sdk.ReasoningFolded,
+		}
+	}
+	if change.Model != nil {
+		f.settings.Model = *change.Model
+	}
+	if change.ThinkingLevel != "" {
+		f.settings.ThinkingLevel = change.ThinkingLevel
+	}
+	if change.Reasoning != "" {
+		f.settings.Reasoning = change.Reasoning
+	}
+	return f.settings, nil
+}
+
+func (f *fakeBackend) GitDiffSummary(_ context.Context, thread sdk.ID, baseline string) (sdk.GitDiffSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	sum := f.gitDiffs[thread]
+	if sum.Range == "" {
+		sum.Range = baseline
+	}
+	return sum, nil
+}
+
+func (f *fakeBackend) GitDiffSummaryAt(_ context.Context, _ string) (sdk.GitDiffSummary, error) {
+	return sdk.GitDiffSummary{Revision: "rev-cwd", Range: sdk.GitDiffHead}, nil
+}
+
+func (f *fakeBackend) GitDiffFile(_ context.Context, _ sdk.ID, revision string, file int) (sdk.GitDiffPatch, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if p, ok := f.diffPatches[file]; ok {
+		return p, nil
+	}
+	return sdk.GitDiffPatch{
+		Revision: revision,
+		File:     file,
+		Lines: []sdk.GitDiffLine{
+			{Kind: "hunk", Text: "@@ -10,4 +10,5 @@ func NewClient() *http.Client {"},
+			{Kind: "context", OldLine: 10, NewLine: 10, Text: "func NewClient() *http.Client {"},
+			{Kind: "remove", OldLine: 11, Text: "\treturn &http.Client{Timeout: 5 * time.Second}"},
+			{Kind: "add", NewLine: 11, Text: "\treturn NewClientWithTimeout(defaultTimeout)"},
+			{Kind: "context", OldLine: 12, NewLine: 12, Text: "}"},
+		},
+	}, nil
+}
+
+func (f *fakeBackend) GitDiffFileAt(ctx context.Context, _ string, revision string, file int) (sdk.GitDiffPatch, error) {
+	return f.GitDiffFile(ctx, "", revision, file)
+}
+
+func (f *fakeBackend) GetImage(_ context.Context, _ sdk.ImageRef) (sdk.Image, error) {
+	return sdk.Image{}, nil
 }
 
 func drainCmds(t *testing.T, m *Model, cmd tea.Cmd, steps int) {
@@ -1187,7 +1298,24 @@ func TestClientSlashCommands(t *testing.T) {
 		return next()
 	}
 
-	for _, cmdStr := range []string{"/commands", "/hotkeys", "/help", "/HELP"} {
+	for _, cmdStr := range []string{"/commands", "/hotkeys"} {
+		t.Run("palette_"+cmdStr, func(t *testing.T) {
+			m, fb := setup(t)
+			defer m.Close()
+
+			submitText(t, m, cmdStr)
+			if m.Overlay() != OverlayPalette {
+				t.Fatalf("expected %s to open command palette overlay, got %v", cmdStr, m.Overlay())
+			}
+			if !m.threadView.ComposerEmpty() {
+				t.Fatalf("expected composer cleared after %s", cmdStr)
+			}
+			if len(fb.submitted) != 0 {
+				t.Fatalf("expected no Submit call for %s, got %#v", cmdStr, fb.submitted)
+			}
+		})
+	}
+	for _, cmdStr := range []string{"/help", "/HELP"} {
 		t.Run("help_"+cmdStr, func(t *testing.T) {
 			m, fb := setup(t)
 			defer m.Close()

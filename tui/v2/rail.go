@@ -106,6 +106,8 @@ type RailModel struct {
 	plusSelectedOnly bool
 	activePlanID     string
 	activeAgentID    sdk.ID
+	filterActive     bool
+	filterQuery      string
 }
 
 func NewRailModel(keys RailKeys) RailModel {
@@ -119,6 +121,24 @@ func (r *RailModel) SetPlusSelectedOnly(v bool) {
 func (r *RailModel) SetActiveOverlay(planID string, agentID sdk.ID) {
 	r.activePlanID = planID
 	r.activeAgentID = agentID
+}
+
+func (r *RailModel) FilterQuery() string { return r.filterQuery }
+
+func (r *RailModel) ClearFilter(store *Store) {
+	if r.filterActive || r.filterQuery != "" {
+		r.filterActive = false
+		r.filterQuery = ""
+		r.Sync(store)
+	}
+}
+
+func (r *RailModel) matchesFilter(hay string) bool {
+	q := strings.ToLower(strings.TrimSpace(r.filterQuery))
+	if q == "" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(hay), q)
 }
 
 // visibleThreadsForWorkspace returns the threads shown under an expanded workspace.
@@ -161,14 +181,38 @@ func (r *RailModel) Sync(store *Store) {
 	items := make([]railItem, 0, 8+len(store.Workspaces)*2+defaultVisibleThreads)
 
 	// 1. WORKSPACES section (always open by default).
+	filtering := strings.TrimSpace(r.filterQuery) != ""
 	items = append(items, railItem{kind: railSectionHeader, label: "WORKSPACES"})
-	if !store.WorkspacesSectionCollapsed {
+	if !store.WorkspacesSectionCollapsed || filtering {
 		for _, ws := range store.Workspaces {
+			wsMatches := r.matchesFilter(ws.Name)
+			var matchingThreads []sdk.ID
+			if filtering {
+				for _, id := range ws.Threads {
+					if wsMatches || r.matchesFilter(ThreadDisplayTitle(store.Threads[id])) {
+						matchingThreads = append(matchingThreads, id)
+					}
+				}
+				if !wsMatches && len(matchingThreads) == 0 {
+					continue
+				}
+			}
 			items = append(items, railItem{
 				kind:        railWorkspaceRow,
 				workspaceID: ws.ID,
 				label:       ws.Name,
 			})
+			if filtering {
+				for _, id := range matchingThreads {
+					items = append(items, railItem{
+						kind:        railThreadRow,
+						workspaceID: ws.ID,
+						threadID:    id,
+						label:       ThreadDisplayTitle(store.Threads[id]),
+					})
+				}
+				continue
+			}
 			if ws.ID == store.ExpandedWorkspaceID {
 				if len(ws.Threads) == 0 {
 					items = append(items, railItem{
@@ -210,15 +254,21 @@ func (r *RailModel) Sync(store *Store) {
 	plans := store.RailPlans()
 	items = append(items, railItem{kind: railSectionDivider})
 	items = append(items, railItem{kind: railPlansHeader, label: "PLANS"})
-	if store.PlansSectionExpanded {
+	if store.PlansSectionExpanded || filtering {
 		hasThis := len(plans.ThisRunning) > 0 || len(plans.ThisPartial) > 0 || plans.ThisPending > 0
 		if hasThis {
 			wsLabel := store.ActiveWorkspaceName()
 			if wsLabel == "" {
 				wsLabel = "workspace"
 			}
-			items = append(items, railItem{kind: railSubheader, label: wsLabel})
+			thisStart := len(items)
+			if !filtering {
+				items = append(items, railItem{kind: railSubheader, label: wsLabel})
+			}
 			for _, p := range plans.ThisRunning {
+				if filtering && !r.matchesFilter(p.Title+" "+wsLabel) {
+					continue
+				}
 				items = append(items, railItem{
 					kind:       railPlanRow,
 					planID:     p.ID,
@@ -228,6 +278,9 @@ func (r *RailModel) Sync(store *Store) {
 				})
 			}
 			for _, p := range plans.ThisPartial {
+				if filtering && !r.matchesFilter(p.Title+" "+wsLabel) {
+					continue
+				}
 				items = append(items, railItem{
 					kind:       railPlanRow,
 					planID:     p.ID,
@@ -235,30 +288,37 @@ func (r *RailModel) Sync(store *Store) {
 					rightLabel: fmt.Sprintf("%d/%d", p.Done, p.Total),
 				})
 			}
-			if plans.ThisPending > 0 {
+			if plans.ThisPending > 0 && !filtering {
 				items = append(items, railItem{
 					kind:        railPlanPendingRow,
 					label:       fmt.Sprintf("+%d pending", plans.ThisPending),
 					hiddenCount: plans.ThisPending,
 				})
 			}
+			_ = thisStart
 		}
 		if len(plans.OtherRunning) > 0 {
-			items = append(items, railItem{kind: railSubheader, label: "other · running"})
+			if !filtering {
+				items = append(items, railItem{kind: railSubheader, label: "other · running"})
+			}
 			for _, p := range plans.OtherRunning {
+				wsName := store.PlanWorkspaceLabel(p.Workspace)
+				if filtering && !r.matchesFilter(p.Title+" "+wsName) {
+					continue
+				}
 				items = append(items, railItem{
 					kind:       railPlanRow,
 					planID:     p.ID,
 					label:      text.OneLine(p.Title),
-					rightLabel: store.PlanWorkspaceLabel(p.Workspace),
+					rightLabel: wsName,
 					running:    true,
 				})
 			}
 		}
-		if !hasThis && len(plans.OtherRunning) == 0 && plans.ClosedCount == 0 {
+		if !filtering && !hasThis && len(plans.OtherRunning) == 0 && plans.ClosedCount == 0 {
 			items = append(items, railItem{kind: railEmptyHint, label: "no open plans"})
 		}
-		if plans.ClosedCount > 0 {
+		if plans.ClosedCount > 0 && !filtering {
 			items = append(items, railItem{
 				kind:        railPlanClosedRow,
 				label:       fmt.Sprintf("%d closed · ctrl+p", plans.ClosedCount),
@@ -270,12 +330,15 @@ func (r *RailModel) Sync(store *Store) {
 	// 3. AGENTS section (collapsed by default).
 	items = append(items, railItem{kind: railSectionDivider})
 	items = append(items, railItem{kind: railAgentsHeader, label: "AGENTS"})
-	if store.AgentsSectionExpanded {
+	if store.AgentsSectionExpanded || filtering {
 		agents := store.AllKnownSubagents()
-		if len(agents) == 0 {
+		if len(agents) == 0 && !filtering {
 			items = append(items, railItem{kind: railEmptyHint, label: "no active agents"})
 		} else {
 			for _, a := range agents {
+				if filtering && !r.matchesFilter(a.Worker.Title+" "+a.WorkspaceName+" "+a.ThreadTitle) {
+					continue
+				}
 				items = append(items, railItem{
 					kind:     railAgentRow,
 					workerID: a.Worker.ID,
@@ -442,8 +505,54 @@ func (r RailModel) Update(msg tea.Msg, store *Store) (RailModel, tea.Cmd) {
 	if !ok {
 		return r, nil
 	}
+	if r.filterActive {
+		switch k.String() {
+		case "esc":
+			r.ClearFilter(store)
+			return r, nil
+		case "enter":
+			if r.cursor >= 0 && r.cursor < len(r.items) {
+				cmd := r.activateItem(r.items[r.cursor], 0, 0, false, store)
+				r.ClearFilter(store)
+				return r, cmd
+			}
+			r.ClearFilter(store)
+			return r, nil
+		case "up":
+			r.move(-1)
+			return r, nil
+		case "down":
+			r.move(1)
+			return r, nil
+		case "backspace", "ctrl+h":
+			if len(r.filterQuery) > 0 {
+				runes := []rune(r.filterQuery)
+				r.filterQuery = string(runes[:len(runes)-1])
+				r.Sync(store)
+			} else {
+				r.filterActive = false
+			}
+			return r, nil
+		default:
+			if k.Text != "" && !strings.ContainsAny(k.Text, "\r\n\t") {
+				r.filterQuery += k.Text
+				r.Sync(store)
+				return r, nil
+			}
+		}
+		return r, nil
+	}
+
 	switch {
+	case key.Matches(k, r.keys.Filter):
+		r.filterActive = true
+		r.filterQuery = ""
+		return r, nil
 	case key.Matches(k, r.keys.Back):
+		if r.filterQuery != "" {
+			r.ClearFilter(store)
+			return r, nil
+		}
 		return r, func() tea.Msg { return FocusComposerMsg{} }
 	case key.Matches(k, r.keys.Help):
 		return r, func() tea.Msg { return ToggleHelpMsg{} }
@@ -619,7 +728,7 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 	}
 	out := make([]string, 0, height)
 
-	out = append(out, renderRailBrand(store, pal, width, drawer, now))
+	out = append(out, r.renderBrand(store, pal, width, drawer, now))
 	if height == 1 {
 		return out
 	}
@@ -668,7 +777,13 @@ func (r *RailModel) ensureVisible(bodyHeight int) {
 	r.clampScroll(bodyHeight)
 }
 
-func renderRailBrand(store *Store, pal *theme.Palette, width int, drawer bool, now time.Time) string {
+func (r *RailModel) renderBrand(store *Store, pal *theme.Palette, width int, drawer bool, now time.Time) string {
+	if r.filterActive || r.filterQuery != "" {
+		q := text.Truncate(text.OneLine(r.filterQuery), max(1, width-6))
+		left := " " + pal.Ink(theme.RoleAccent, "/") + " " + pal.Ink(theme.RoleStrong, q)
+		right := pal.Ink(theme.RoleQuiet, "esc") + " "
+		return joinLeftRight(left, right, width)
+	}
 	left := " " + pal.Ink(theme.RoleStrong, "HUSH")
 	if drawer {
 		right := pal.Ink(theme.RoleQuiet, "esc close") + " "

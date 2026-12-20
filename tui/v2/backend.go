@@ -33,6 +33,15 @@ type Backend interface {
 	RunPlan(context.Context, sdk.ID, sdk.PlanSelection) (sdk.ID, error)
 	RunPlanInWorktree(context.Context, sdk.PlanWorktreeSource, sdk.PlanSelection) (sdk.PlanWorktreeRun, error)
 	WatchSubagents(context.Context, sdk.ID) <-chan sdk.SubagentUpdate
+	ModelCatalog(context.Context, sdk.ID) (sdk.ModelCatalog, error)
+	ConfigureCatalogThread(context.Context, sdk.ID, *sdk.Model, string) error
+	Settings(context.Context) (sdk.SettingsSnapshot, error)
+	ConfigureSettings(context.Context, sdk.SettingsChange) (sdk.SettingsSnapshot, error)
+	GitDiffSummary(context.Context, sdk.ID, string) (sdk.GitDiffSummary, error)
+	GitDiffSummaryAt(context.Context, string) (sdk.GitDiffSummary, error)
+	GitDiffFile(context.Context, sdk.ID, string, int) (sdk.GitDiffPatch, error)
+	GitDiffFileAt(context.Context, string, string, int) (sdk.GitDiffPatch, error)
+	GetImage(context.Context, sdk.ImageRef) (sdk.Image, error)
 }
 
 var _ Backend = (*sdk.Client)(nil)
@@ -140,6 +149,39 @@ type planSubagentsMsg struct {
 
 type planSubagentsClosedMsg struct{ token uint64 }
 
+type catalogLoadedMsg struct {
+	catalog sdk.ModelCatalog
+	err     error
+}
+
+type settingsLoadedMsg struct {
+	settings sdk.SettingsSnapshot
+	err      error
+}
+
+type configAppliedMsg struct {
+	notice   string
+	settings *sdk.SettingsSnapshot
+	err      error
+}
+
+type diffSummaryLoadedMsg struct {
+	summary sdk.GitDiffSummary
+	err     error
+}
+
+type diffPatchLoadedMsg struct {
+	fileIndex int
+	patch     sdk.GitDiffPatch
+	err       error
+}
+
+type imageLoadedMsg struct {
+	ref sdk.ImageRef
+	img sdk.Image
+	err error
+}
+
 type threadCreatedMsg struct {
 	row         sdk.ThreadDirectoryRow
 	workspaceID string
@@ -207,6 +249,29 @@ type PlanToggleCloseMsg struct {
 	PlanID string
 	Closed bool
 }
+type CloseOverlayMsg struct{}
+type RunPaletteActionMsg struct{ ActionID string }
+type ApplyModelMsg struct {
+	Model   sdk.Model
+	Level   string
+	Default bool
+}
+type ApplyThinkingMsg struct {
+	Level   string
+	Default bool
+}
+type ApplyReasoningMsg struct{ Mode sdk.ReasoningMode }
+type OpenDiffFileMsg struct {
+	Revision  string
+	FileIndex int
+}
+type RefreshDiffMsg struct{ Baseline string }
+type PreviewThemeMsg struct {
+	Theme themePreview
+}
+type ApplyThemeMsg struct {
+	Theme themePreview
+}
 type CreateThreadMsg struct {
 	WorkspaceID string
 	CWD         string
@@ -214,6 +279,15 @@ type CreateThreadMsg struct {
 type SubmitPromptMsg struct {
 	Text     string
 	FollowUp bool
+	Images   []sdk.Image
+}
+type PasteImagePathMsg struct {
+	Path string
+}
+type stagedImageLoadedMsg struct {
+	label string
+	img   sdk.Image
+	err   error
 }
 type SlashCommandMsg struct {
 	Command string

@@ -2,7 +2,10 @@ package v2
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -80,6 +83,7 @@ type Options struct {
 	PlusSelectedOnly          bool   // show "+" new-thread affordance only on the selected rail row
 	AutoOpenRunningSections   bool   // auto-open Plans/Agents rail sections when one starts running
 	StripPlanAlways           bool   // show an open plan on narrow strip line 2 even when none is running
+	CopyText                  func(string) error
 }
 
 // Model is the root Bubble Tea v2 model owning terminal size, layout mode,
@@ -106,11 +110,13 @@ type Model struct {
 	planView   PlanViewModel
 	plansList  PlansListModel
 	agentLog   AgentLogModel
+	overlay    OverlayModel
 	cKeys      ComposerKeys
 	rKeys      RailKeys
 
-	showHelp bool
-	now      time.Time
+	showHelp      bool
+	leaderPending string // "", "ctrl+x", or "ctrl+x i"
+	now           time.Time
 
 	nextToken         uint64
 	dirSeq            uint64
@@ -167,6 +173,7 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 		threadView:  NewThreadViewModel(cKeys, rKeys, &pal),
 		planView:    NewPlanViewModel(DefaultPlanKeys(), &pal),
 		agentLog:    NewAgentLogModel(DefaultAgentLogKeys(), &pal),
+		overlay:     NewOverlayModel(),
 		cKeys:       cKeys,
 		rKeys:       rKeys,
 		now:         time.Now(),
@@ -190,10 +197,11 @@ func (m *Model) Run() error {
 	return err
 }
 
-func (m *Model) Layout() LayoutMode { return m.layout }
-func (m *Model) Focus() FocusZone   { return m.focus }
-func (m *Model) Mode() MainMode     { return m.mainMode }
-func (m *Model) Store() *Store      { return m.store }
+func (m *Model) Layout() LayoutMode   { return m.layout }
+func (m *Model) Focus() FocusZone     { return m.focus }
+func (m *Model) Mode() MainMode       { return m.mainMode }
+func (m *Model) Store() *Store        { return m.store }
+func (m *Model) Overlay() OverlayKind { return m.overlay.Kind() }
 
 func (m *Model) allocToken() uint64 {
 	m.nextToken++
@@ -264,8 +272,8 @@ func (m *Model) loadDirectoryCmd() tea.Cmd {
 		var allRows []sdk.ThreadDirectoryRow
 		var allWS []*sdk.ThreadWorkspace
 		cursor := ""
-		// Fetch up to 2 pages (200 threads) across all workspaces.
-		for range 2 {
+		// Fetch up to 5 pages (500 threads) across all workspaces.
+		for range 5 {
 			page, err := b.ListThreadDirectory(ctx, sdk.ThreadDirectoryOptions{
 				Limit:  100,
 				Cursor: cursor,
@@ -538,6 +546,258 @@ func (m *Model) togglePlanCloseCmd(planID string, closed bool) tea.Cmd {
 	}
 }
 
+func (m *Model) loadCatalogCmd() tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	threadID := m.store.ActiveThreadID
+	if b == nil || !threadID.Valid() {
+		return func() tea.Msg {
+			return catalogLoadedMsg{err: errNoActiveThread}
+		}
+	}
+	return func() tea.Msg {
+		cat, err := b.ModelCatalog(ctx, threadID)
+		return catalogLoadedMsg{catalog: cat, err: err}
+	}
+}
+
+func (m *Model) loadSettingsCmd() tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	if b == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		snap, err := b.Settings(ctx)
+		return settingsLoadedMsg{settings: snap, err: err}
+	}
+}
+
+func (m *Model) loadDiffSummaryCmd(baseline string) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	threadID := m.store.ActiveThreadID
+	cwd := m.store.FocusedWorkspaceCWD()
+	if baseline == "" {
+		baseline = sdk.GitDiffHead
+	}
+	return func() tea.Msg {
+		if b == nil {
+			return nil
+		}
+		if threadID.Valid() {
+			sum, err := b.GitDiffSummary(ctx, threadID, baseline)
+			return diffSummaryLoadedMsg{summary: sum, err: err}
+		}
+		if cwd != "" {
+			sum, err := b.GitDiffSummaryAt(ctx, cwd)
+			return diffSummaryLoadedMsg{summary: sum, err: err}
+		}
+		return diffSummaryLoadedMsg{err: errNoActiveThread}
+	}
+}
+
+func (m *Model) fetchMissingImagesCmd() tea.Cmd {
+	if m.backend == nil {
+		return nil
+	}
+	refs := m.store.MissingImageRefs()
+	if len(refs) == 0 {
+		return nil
+	}
+	cmds := make([]tea.Cmd, 0, len(refs))
+	b := m.backend
+	ctx := m.ctx
+	for _, ref := range refs {
+		r := ref
+		cmds = append(cmds, func() tea.Msg {
+			img, err := b.GetImage(ctx, r)
+			return imageLoadedMsg{ref: r, img: img, err: err}
+		})
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m *Model) loadDiffPatchCmd(revision string, fileIndex int) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	threadID := m.store.ActiveThreadID
+	cwd := m.store.FocusedWorkspaceCWD()
+	return func() tea.Msg {
+		if b == nil {
+			return nil
+		}
+		if threadID.Valid() {
+			patch, err := b.GitDiffFile(ctx, threadID, revision, fileIndex)
+			return diffPatchLoadedMsg{fileIndex: fileIndex, patch: patch, err: err}
+		}
+		if cwd != "" {
+			patch, err := b.GitDiffFileAt(ctx, cwd, revision, fileIndex)
+			return diffPatchLoadedMsg{fileIndex: fileIndex, patch: patch, err: err}
+		}
+		return diffPatchLoadedMsg{fileIndex: fileIndex, err: errNoActiveThread}
+	}
+}
+
+func (m *Model) applyModelCmd(msg ApplyModelMsg) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	threadID := m.store.ActiveThreadID
+	return func() tea.Msg {
+		if b == nil {
+			return nil
+		}
+		if msg.Default {
+			snap, err := b.ConfigureSettings(ctx, sdk.SettingsChange{Model: &msg.Model})
+			return configAppliedMsg{notice: "Default model: " + msg.Model.ModelID, settings: &snap, err: err}
+		}
+		if !threadID.Valid() {
+			return configAppliedMsg{err: errNoActiveThread}
+		}
+		err := b.ConfigureCatalogThread(ctx, threadID, &msg.Model, msg.Level)
+		return configAppliedMsg{notice: "Model: " + msg.Model.ModelID, err: err}
+	}
+}
+
+func (m *Model) applyThinkingCmd(msg ApplyThinkingMsg) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	threadID := m.store.ActiveThreadID
+	return func() tea.Msg {
+		if b == nil {
+			return nil
+		}
+		if msg.Default {
+			snap, err := b.ConfigureSettings(ctx, sdk.SettingsChange{ThinkingLevel: msg.Level})
+			return configAppliedMsg{notice: "Default thinking: " + msg.Level, settings: &snap, err: err}
+		}
+		if !threadID.Valid() {
+			return configAppliedMsg{err: errNoActiveThread}
+		}
+		err := b.ConfigureCatalogThread(ctx, threadID, nil, msg.Level)
+		return configAppliedMsg{notice: "Thinking: " + msg.Level, err: err}
+	}
+}
+
+func (m *Model) applyReasoningCmd(mode sdk.ReasoningMode) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	m.threadView.SetShowReasoning(mode == sdk.ReasoningExpanded)
+	if b == nil {
+		m.store.Notice = "Reasoning: " + string(mode)
+		m.store.NoticeRole = theme.RoleQuiet
+		return nil
+	}
+	return func() tea.Msg {
+		snap, err := b.ConfigureSettings(ctx, sdk.SettingsChange{Reasoning: mode})
+		return configAppliedMsg{notice: "Reasoning: " + string(mode), settings: &snap, err: err}
+	}
+}
+
+func (m *Model) copyToClipboard(content, emptyNotice, okNotice string) tea.Cmd {
+	if strings.TrimSpace(content) == "" {
+		m.store.Notice = emptyNotice
+		m.store.NoticeRole = theme.RoleWarning
+		return nil
+	}
+	m.store.Notice = okNotice
+	m.store.NoticeRole = theme.RoleSuccess
+	if m.opts.CopyText != nil {
+		if err := m.opts.CopyText(content); err != nil {
+			m.store.Notice = "Copy failed: " + text.OneLine(err.Error())
+			m.store.NoticeRole = theme.RoleError
+		}
+		return nil
+	}
+	return tea.SetClipboard(content)
+}
+
+func (m *Model) executeAction(id string) tea.Cmd {
+	m.overlay.Close()
+	m.showHelp = false
+	m.leaderPending = ""
+	switch id {
+	case "threads":
+		m.overlay.OpenThreadSwitcher(m.store)
+		return m.setFocus(FocusComposer)
+	case "plans":
+		m.closeSubViews()
+		m.mainMode = MainPlansList
+		m.plansList.Open("")
+		return m.setFocus(FocusComposer)
+	case "diff":
+		m.overlay.OpenDiff(m.store.GitDiff)
+		return tea.Batch(m.setFocus(FocusComposer), m.loadDiffSummaryCmd(sdk.GitDiffHead))
+	case "model":
+		m.overlay.OpenModelPicker(false)
+		return tea.Batch(m.setFocus(FocusComposer), m.loadCatalogCmd())
+	case "load-catalog":
+		return m.loadCatalogCmd()
+	case "thinking":
+		m.overlay.OpenThinkingPicker(false)
+		return m.setFocus(FocusComposer)
+	case "config":
+		m.overlay.OpenSettings()
+		return tea.Batch(m.setFocus(FocusComposer), m.loadSettingsCmd())
+	case "theme":
+		m.overlay.OpenThemePicker(m.activeTheme, m.fills)
+		return m.setFocus(FocusComposer)
+	case "agents":
+		m.store.AgentsSectionExpanded = true
+		m.rail.Sync(m.store)
+		m.rail.FocusByKey("sec:agents")
+		return m.setFocus(FocusRail)
+	case "usage":
+		u := m.store.SpendUsage()
+		summary := fmt.Sprintf("Usage: %s · %s", FormatTokens(u.TotalTokens), FormatCost(u.CostUSD))
+		if ctx := m.store.ContextUsage(); ctx.Known {
+			summary += fmt.Sprintf(" · ctx %d%% (%s/%s)", ctx.Percent, FormatTokens(ctx.Used), FormatTokens(ctx.Window))
+		}
+		m.store.Notice = summary
+		m.store.NoticeRole = theme.RoleQuiet
+		return nil
+	case "new":
+		ws := m.rail.SelectedWorkspace(m.store)
+		wsID, cwd := "", m.opts.CWD
+		if ws != nil {
+			wsID, cwd = ws.ID, ws.CWD
+		}
+		m.store.Notice = "Creating thread…"
+		m.store.NoticeRole = theme.RoleQuiet
+		return m.createThreadCmd(wsID, cwd, "")
+	case "details":
+		next := !m.threadView.ShowReasoning()
+		m.threadView.SetShowReasoning(next)
+		if next {
+			m.store.Notice = "Thinking & tool details expanded"
+		} else {
+			m.store.Notice = "Thinking & tool details folded"
+		}
+		m.store.NoticeRole = theme.RoleQuiet
+		return nil
+	case "copy":
+		return m.copyToClipboard(LastAnswer(m.store), "No assistant answer to copy", "✓ Copied last answer")
+	case "copy-code":
+		return m.copyToClipboard(LastCodeBlock(m.store), "No code block to copy", "✓ Copied last code block")
+	case "palette":
+		m.overlay.OpenPalette()
+		return m.setFocus(FocusComposer)
+	case "help":
+		m.showHelp = true
+		m.store.Notice = ""
+		return nil
+	case "quit":
+		return tea.Quit
+	}
+	return nil
+}
+
+type staticErr string
+
+func (e staticErr) Error() string { return string(e) }
+
+const errNoActiveThread staticErr = "open a thread first"
+
 func (m *Model) startGitDiffWatch(threadID sdk.ID, cwd string) tea.Cmd {
 	if m.backend == nil {
 		return nil
@@ -607,7 +867,7 @@ func (m *Model) createThreadCmd(wsID, cwd, autoSubmit string) tea.Cmd {
 	}
 }
 
-func (m *Model) submitCmd(threadID sdk.ID, prompt string, followUp bool) tea.Cmd {
+func (m *Model) submitCmd(threadID sdk.ID, prompt string, followUp bool, images []sdk.Image) tea.Cmd {
 	b := m.backend
 	ctx := m.ctx
 	mode := sdk.Steer
@@ -624,8 +884,31 @@ func (m *Model) submitCmd(threadID sdk.ID, prompt string, followUp bool) tea.Cmd
 			RequestID: reqID,
 			Text:      prompt,
 			WhenBusy:  mode,
+			Images:    images,
 		})
 		return submitResultMsg{threadID: threadID, receipt: rec, err: err}
+	}
+}
+
+func (m *Model) loadPastedImageCmd(path string) tea.Cmd {
+	return func() tea.Msg {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return stagedImageLoadedMsg{err: err}
+		}
+		if len(data) == 0 || len(data) > sdk.MaxImageBytes {
+			return stagedImageLoadedMsg{err: fmt.Errorf("image exceeds %d MiB limit", sdk.MaxImageBytes>>20)}
+		}
+		mime := http.DetectContentType(data)
+		switch mime {
+		case "image/png", "image/jpeg", "image/gif", "image/webp":
+		default:
+			return stagedImageLoadedMsg{err: fmt.Errorf("unsupported image format %s", mime)}
+		}
+		return stagedImageLoadedMsg{
+			label: filepath.Base(path),
+			img:   sdk.Image{MIMEType: mime, Data: data},
+		}
 	}
 }
 
@@ -770,18 +1053,23 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.token != m.threadFeed.token {
 			return m, nil
 		}
+		var cmds []tea.Cmd
 		if msg.update.Err != nil {
 			m.store.ConnectErr = text.OneLine(msg.update.Err.Error())
 		} else {
 			m.store.ApplySnapshot(msg.update.Snapshot, m.now)
 			m.rail.Sync(m.store)
+			if imgCmd := m.fetchMissingImagesCmd(); imgCmd != nil {
+				cmds = append(cmds, imgCmd)
+			}
 		}
-		return m, nextFromChan(m.ctx, msg.token, m.threadFeed.ch,
+		cmds = append(cmds, nextFromChan(m.ctx, msg.token, m.threadFeed.ch,
 			func(t uint64, u sdk.StateUpdate) tea.Msg {
 				return threadStateMsg{token: t, threadID: msg.threadID, update: u}
 			},
 			func(t uint64) tea.Msg { return threadStateClosedMsg{token: t} },
-		)
+		))
+		return m, tea.Batch(cmds...)
 
 	case threadStateClosedMsg:
 		if msg.token == m.threadFeed.token {
@@ -795,9 +1083,32 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.err == nil {
 			m.store.ApplyHistory(msg.threadID, msg.page)
+			return m, m.fetchMissingImagesCmd()
 		} else {
 			m.store.HistoryLoading = false
 		}
+		return m, nil
+
+	case imageLoadedMsg:
+		m.store.ApplyImage(msg.ref, msg.img, msg.err)
+		return m, nil
+
+	case PasteImagePathMsg:
+		return m, m.loadPastedImageCmd(msg.Path)
+
+	case stagedImageLoadedMsg:
+		if msg.err != nil {
+			m.store.Notice = "Image: " + text.OneLine(msg.err.Error())
+			m.store.NoticeRole = theme.RoleWarning
+			return m, nil
+		}
+		if !m.threadView.AddStagedImage(msg.label, msg.img) {
+			m.store.Notice = "Image limit reached (max 4 images / 5 MiB)"
+			m.store.NoticeRole = theme.RoleWarning
+			return m, nil
+		}
+		m.store.Notice = "Attached " + msg.label
+		m.store.NoticeRole = theme.RoleQuiet
 		return m, nil
 
 	case gitDiffMsg:
@@ -847,7 +1158,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.loadDirectoryCmd(),
 		}
 		if msg.autoSubmit != "" {
-			cmds = append(cmds, m.submitCmd(msg.row.ID, msg.autoSubmit, false))
+			cmds = append(cmds, m.submitCmd(msg.row.ID, msg.autoSubmit, false, nil))
 		}
 		return m, tea.Batch(cmds...)
 
@@ -988,6 +1299,83 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case catalogLoadedMsg:
+		m.overlay.SetCatalog(msg.catalog, msg.err)
+		return m, nil
+
+	case settingsLoadedMsg:
+		m.overlay.SetSettings(msg.settings, msg.err)
+		if msg.err == nil {
+			m.threadView.SetShowReasoning(msg.settings.Reasoning == sdk.ReasoningExpanded)
+		}
+		return m, nil
+
+	case configAppliedMsg:
+		if msg.err != nil {
+			m.store.Notice = "Settings: " + text.OneLine(msg.err.Error())
+			m.store.NoticeRole = theme.RoleError
+		} else {
+			if msg.settings != nil {
+				m.overlay.SetSettings(*msg.settings, nil)
+				m.threadView.SetShowReasoning(msg.settings.Reasoning == sdk.ReasoningExpanded)
+			}
+			m.store.Notice = msg.notice
+			m.store.NoticeRole = theme.RoleQuiet
+			if m.overlay.Kind() == OverlayModelPicker || m.overlay.Kind() == OverlayThinkingPicker {
+				m.overlay.Close()
+			}
+		}
+		return m, nil
+
+	case diffSummaryLoadedMsg:
+		m.overlay.SetDiffSummary(msg.summary, msg.err)
+		return m, nil
+
+	case diffPatchLoadedMsg:
+		m.overlay.SetDiffPatch(msg.fileIndex, msg.patch, msg.err, &m.palette)
+		return m, nil
+
+	case CloseOverlayMsg:
+		m.overlay.Close()
+		return m, nil
+
+	case RunPaletteActionMsg:
+		if msg.ActionID == "load-catalog" {
+			return m, m.loadCatalogCmd()
+		}
+		return m, m.executeAction(msg.ActionID)
+
+	case ApplyModelMsg:
+		return m, m.applyModelCmd(msg)
+
+	case ApplyThinkingMsg:
+		return m, m.applyThinkingCmd(msg)
+
+	case ApplyReasoningMsg:
+		return m, m.applyReasoningCmd(msg.Mode)
+
+	case OpenDiffFileMsg:
+		return m, m.loadDiffPatchCmd(msg.Revision, msg.FileIndex)
+
+	case RefreshDiffMsg:
+		return m, m.loadDiffSummaryCmd(msg.Baseline)
+
+	case PreviewThemeMsg:
+		m.activeTheme = msg.Theme.theme
+		m.fills = msg.Theme.fills
+		m.palette.Refresh(m.activeTheme, m.fills)
+		m.threadView.SyncTheme(&m.palette)
+		return m, nil
+
+	case ApplyThemeMsg:
+		m.activeTheme = msg.Theme.theme
+		m.fills = msg.Theme.fills
+		m.palette.Refresh(m.activeTheme, m.fills)
+		m.threadView.SyncTheme(&m.palette)
+		m.store.Notice = "Theme: " + m.activeTheme.Name + " (" + string(m.fills) + " fills)"
+		m.store.NoticeRole = theme.RoleQuiet
+		return m, nil
+
 	// Child-to-root intents.
 	case FocusRailMsg:
 		return m, m.setFocus(FocusRail)
@@ -1123,32 +1511,45 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, m.createThreadCmd(wsID, cwd, msg.Text)
 		}
-		return m, m.submitCmd(m.store.ActiveThreadID, msg.Text, msg.FollowUp)
+		return m, m.submitCmd(m.store.ActiveThreadID, msg.Text, msg.FollowUp, msg.Images)
 
 	case SlashCommandMsg:
 		switch msg.Command {
-		case "/commands", "/hotkeys", "/help":
-			m.showHelp = true
-			m.store.Notice = ""
-			return m, nil
-		case "/plan":
-			m.closeSubViews()
-			m.mainMode = MainPlansList
-			m.plansList.Open("")
-			return m, m.setFocus(FocusComposer)
+		case "/", "/commands", "/hotkeys":
+			return m, m.executeAction("palette")
+		case "/help":
+			return m, m.executeAction("help")
+		case "/threads":
+			return m, m.executeAction("threads")
+		case "/plan", "/plans":
+			return m, m.executeAction("plans")
+		case "/diff":
+			return m, m.executeAction("diff")
+		case "/model", "/models":
+			return m, m.executeAction("model")
+		case "/thinking":
+			return m, m.executeAction("thinking")
+		case "/config", "/settings":
+			return m, m.executeAction("config")
+		case "/theme", "/themes":
+			return m, m.executeAction("theme")
+		case "/agents", "/subagents":
+			return m, m.executeAction("agents")
+		case "/usage":
+			return m, m.executeAction("usage")
+		case "/details", "/reasoning":
+			return m, m.executeAction("details")
+		case "/copy":
+			return m, m.executeAction("copy")
+		case "/copy-code":
+			return m, m.executeAction("copy-code")
 		case "/new":
-			wsID, cwd := "", m.opts.CWD
-			if ws := m.store.WorkspaceByID(m.store.FocusedWorkspaceID); ws != nil {
-				wsID, cwd = ws.ID, ws.CWD
-			}
-			m.store.Notice = "Creating thread…"
-			m.store.NoticeRole = theme.RoleQuiet
-			return m, m.createThreadCmd(wsID, cwd, "")
-		case "/quit", "/exit":
+			return m, m.executeAction("new")
+		case "/q", "/quit", "/exit":
 			return m, tea.Quit
 		default:
 			label := text.Truncate(text.OneLine(msg.Raw), 32)
-			m.store.Notice = "Unknown command " + label + " — press ? for available keys"
+			m.store.Notice = "Unknown command " + label + " — type / for available commands"
 			m.store.NoticeRole = theme.RoleQuiet
 			return m, nil
 		}
@@ -1177,6 +1578,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.rail.ScrollBy(delta)
 			return m, nil
+		}
+		if m.overlay.Active() {
+			var cmd tea.Cmd
+			m.overlay, cmd = m.overlay.Update(msg, m.store, &m.palette)
+			return m, cmd
 		}
 		var cmd tea.Cmd
 		m.threadView, cmd = m.threadView.Update(msg, m.store, m.focus == FocusComposer)
@@ -1211,14 +1617,88 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if m.overlay.Active() {
+			var cmd tea.Cmd
+			m.overlay, cmd = m.overlay.Update(msg, m.store, &m.palette)
+			return m, cmd
+		}
+		// Ctrl+X leader chords (preserving existing Hush leader paths).
+		if m.leaderPending != "" {
+			seq := m.leaderPending
+			m.leaderPending = ""
+			k := strings.ToLower(msg.String())
+			if k == "esc" {
+				m.store.Notice = ""
+				return m, nil
+			}
+			if seq == "ctrl+x" {
+				switch k {
+				case "i":
+					m.leaderPending = "ctrl+x i"
+					m.store.Notice = "ctrl+x i … (n plans, d diff, o config, h theme)"
+					m.store.NoticeRole = theme.RoleQuiet
+					return m, nil
+				case "s", "shift+s":
+					return m, m.executeAction("threads")
+				case "n":
+					return m, m.executeAction("new")
+				case "m":
+					return m, m.executeAction("model")
+				case "t":
+					return m, m.executeAction("thinking")
+				case "p":
+					return m, m.executeAction("palette")
+				case "o":
+					return m, m.executeAction("details")
+				case "y":
+					return m, m.executeAction("copy")
+				case "c":
+					return m, m.executeAction("copy-code")
+				case "d":
+					return m, tea.Quit
+				}
+			} else if seq == "ctrl+x i" {
+				switch k {
+				case "n":
+					return m, m.executeAction("plans")
+				case "d":
+					return m, m.executeAction("diff")
+				case "o":
+					return m, m.executeAction("config")
+				case "h":
+					return m, m.executeAction("theme")
+				case "g":
+					return m, m.executeAction("agents")
+				case "u":
+					return m, m.executeAction("usage")
+				}
+			}
+			m.store.Notice = ""
+			return m, nil
+		}
+		if msg.String() == "ctrl+x" {
+			m.leaderPending = "ctrl+x"
+			m.store.Notice = "ctrl+x … (s threads, m model, t thinking, p palette, i …)"
+			m.store.NoticeRole = theme.RoleQuiet
+			return m, nil
+		}
+		if key.Matches(msg, m.cKeys.OpenThreads) {
+			return m, m.executeAction("threads")
+		}
+		if key.Matches(msg, m.cKeys.OpenModel) {
+			return m, m.executeAction("model")
+		}
+		if key.Matches(msg, m.cKeys.OpenThinking) {
+			return m, m.executeAction("thinking")
+		}
+		if key.Matches(msg, m.cKeys.ToggleDetails) {
+			return m, m.executeAction("details")
+		}
 		if key.Matches(msg, m.cKeys.OpenPlans) {
 			if m.mainMode == MainPlansList {
 				return m, func() tea.Msg { return ClosePlanViewMsg{} }
 			}
-			m.closeSubViews()
-			m.mainMode = MainPlansList
-			m.plansList.Open("")
-			return m, m.setFocus(FocusComposer)
+			return m, m.executeAction("plans")
 		}
 		if key.Matches(msg, m.cKeys.NewThread) {
 			ws := m.rail.SelectedWorkspace(m.store)
@@ -1294,6 +1774,14 @@ func (m *Model) View() tea.View {
 	v := tea.NewView(content)
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
+	if m.width >= MinCols && m.height >= MinRows &&
+		m.focus == FocusComposer && m.mainMode == MainThread && !m.overlay.Active() && !m.showHelp {
+		offsetX := 0
+		if m.layout == LayoutWide {
+			offsetX = RailWidth + 1
+		}
+		v.Cursor = m.threadView.ComposerCursor(m.store, offsetX)
+	}
 	return v
 }
 
@@ -1303,6 +1791,9 @@ func (m *Model) renderTooSmall() string {
 }
 
 func (m *Model) renderMainPane(width, height int, layout LayoutMode, focus FocusZone) []string {
+	if m.overlay.Active() {
+		return m.overlay.ViewLines(m.store, &m.palette, width, height)
+	}
 	switch m.mainMode {
 	case MainPlan:
 		return m.planView.ViewLines(m.store, &m.palette, width, height, m.now)

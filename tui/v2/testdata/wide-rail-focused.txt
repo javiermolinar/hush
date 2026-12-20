@@ -1,0 +1,34 @@
+ HUSH             ● up 4m │ code look · hush · ⌥ main                                                    ctx ▰▰▱▱▱ 31% · 38.3M tok / $25.12 
+──────────────────────────│─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ▾ WORKSPACES           5 │  │ Look at how the review simplifications touch workspace trust.                                                
+ ▾ hush              ±2 + │                                                                                                                 
+ › ◐ code look            │  Waiting on the reviewer before changing anything.                                                              
+   ✓ install runta-dev    │                                                                                                                 
+ ▸ francix        ⏎ input │  ── go ─ copy ───────────────────────────                                                                       
+ ▸ tempo            ✓ new │    func VerifyGrant(cwd string) bool {                                                                          
+ ▸ canvas            ◐ 4m │     return cwd != ""                                                                                            
+ ▸ scratch                │    }                                                                                                            
+──────────────────────────│  ────────────────────────────────────────                                                                       
+ ▾ PLANS     ◐ 2 · 9 open │                                                                                                                 
+   hush                   │                                                                                                                 
+   ◐ Apply review si… 7/8 │                                                                                                                 
+   ○ Improve Hush de… 4/5 │                                                                                                                 
+   ○ Live activity d… 1/7 │                                                                                                                 
+     +4 pending           │                                                                                                                 
+   other · running        │                                                                                                                 
+   ◐ Infinite Can… canvas │                                                                                                                 
+   17 closed · ctrl+p     │                                                                                                                 
+──────────────────────────│                                                                                                                 
+ ▾ AGENTS             ◐ 1 │                                                                                                                 
+ ◐ reviewer            4m │                                                                                                                 
+   hush · code look       │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │ ● Thinking · 4m 00s ─────────────────────────────────────── claude-opus-4 max  Subagents 1  ± 2 files +195 -126 
+                          │ steer › Message…                                                                                                
+                          │─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                          │ ↑↓ move · ←→ fold · ↵ open · esc close · +/n new · / filter · ? keys                                            

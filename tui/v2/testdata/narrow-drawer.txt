@@ -1,0 +1,24 @@
+ HUSH           esc close │                               ⏎1 ◐2 ✓1   tab ▸ rail 
+──────────────────────────│ions to workspace trust, plan tools … 7/8  ↳ 1 agent 
+ ▾ WORKSPACES           5 │─────────────────────────────────────────────────────
+ ▾ hush              ±2 + │simplifications touch workspace trust.               
+ › ◐ code look            │                                                     
+   ✓ install runta-dev    │efore changing anything.                             
+ ▸ francix        ⏎ input │                                                     
+ ▸ tempo            ✓ new │───────────────                                      
+ ▸ canvas            ◐ 4m │ring) bool {                                         
+ ▸ scratch                │                                                     
+──────────────────────────│                                                     
+ ▾ PLANS     ◐ 2 · 9 open │───────────────                                      
+   hush                   │                                                     
+   ◐ Apply review si… 7/8 │                                                     
+   ○ Improve Hush de… 4/5 │                                                     
+   ○ Live activity d… 1/7 │                                                     
+     +4 pending           │                                                     
+   other · running        │                                                     
+   ◐ Infinite Can… canvas │                                                     
+   17 closed · ctrl+p     │                                                     
+──────────────────────────│─────────── claude-opus-4 max  ctx 31%  ±2 +195 -126 
+ ▸ AGENTS             ◐ 1 │                                                     
+────────────────────────────────────────────────────────────────────────────────
+ ↑↓ move · ←→ fold · ↵ open · esc close · +/n new · / filter · ? keys           

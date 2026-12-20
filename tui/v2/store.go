@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/javiermolinar/hush/sdk"
+	"github.com/javiermolinar/hush/tui/internal/imgrender"
 	"github.com/javiermolinar/hush/tui/internal/text"
 	"github.com/javiermolinar/hush/tui/internal/theme"
 )
@@ -57,6 +58,13 @@ type LiveAgentInfo struct {
 	ThreadTitle   string
 	WorkspaceName string
 	StartedAt     time.Time
+}
+
+// ImageAsset caches one fetched and decoded committed image preview.
+type ImageAsset struct {
+	Loading bool
+	Decoded imgrender.Decoded
+	Err     string
 }
 
 // RailPlansSummary holds the grouped plan rows rendered inside the rail's PLANS section.
@@ -123,6 +131,9 @@ type Store struct {
 	PlanSubagentOwner sdk.ID
 	SubagentStartedAt map[sdk.ID]time.Time
 
+	Images    map[sdk.ImageRef]*ImageAsset
+	ImagesRev uint64
+
 	ActiveState     *sdk.State
 	Transcript      *sdk.Transcript
 	HistoryLoading  bool
@@ -158,6 +169,7 @@ func NewStore(launchCWD string) *Store {
 		unread:                  make(map[sdk.ID]bool),
 		attentionFromIntro:      make(map[sdk.ID]bool),
 		SubagentStartedAt:       make(map[sdk.ID]time.Time),
+		Images:                  make(map[sdk.ImageRef]*ImageAsset),
 	}
 }
 
@@ -1287,6 +1299,51 @@ func (s *Store) MarkUnread(id sdk.ID) {
 	if id.Valid() && id != s.ActiveThreadID {
 		s.unread[id] = true
 	}
+}
+
+// MissingImageRefs scans the active thread's entries for omitted image blocks
+// that have not yet been requested, marks them Loading, and returns them.
+func (s *Store) MissingImageRefs() []sdk.ImageRef {
+	if !s.ActiveThreadID.Valid() {
+		return nil
+	}
+	var out []sdk.ImageRef
+	for _, e := range s.Entries() {
+		for mi, msg := range e.Messages {
+			for bi, blk := range msg.Blocks {
+				if blk.Type == "omitted" && blk.Kind == "image" {
+					ref := sdk.ImageRef{
+						ThreadID:     s.ActiveThreadID,
+						EntryID:      e.ID,
+						MessageIndex: mi,
+						BlockIndex:   bi,
+					}
+					if _, exists := s.Images[ref]; !exists {
+						s.Images[ref] = &ImageAsset{Loading: true}
+						out = append(out, ref)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// ApplyImage stores the fetched/decoded image preview and bumps ImagesRev.
+func (s *Store) ApplyImage(ref sdk.ImageRef, img sdk.Image, err error) {
+	asset := &ImageAsset{}
+	if err != nil {
+		asset.Err = text.OneLine(err.Error())
+	} else {
+		decoded, decErr := imgrender.Decode(img.Data)
+		if decErr != nil {
+			asset.Err = decErr.Error()
+		} else {
+			asset.Decoded = decoded
+		}
+	}
+	s.Images[ref] = asset
+	s.ImagesRev++
 }
 
 func (s *Store) workspaceLastMS(ws *Workspace) uint64 {

@@ -1,0 +1,34 @@
+ HUSH             ● up 4m │ Diff · internal/trust/policy.go                                                                             1/2 
+──────────────────────────│─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ▾ WORKSPACES           5 │          @@ -10,4 +10,5 @@ func NewClient() *http.Client {                                                      
+ ▾ hush              ±2 + │  10   10  func NewClient() *http.Client {                                                                       
+ › ◐ code look            │  11      - return &http.Client{Timeout: 5 * time.Second}                                                        
+   ✓ install runta-dev    │       11 + return NewClientWithTimeout(defaultTimeout)                                                          
+ ▸ francix        ⏎ input │  12   12  }                                                                                                     
+ ▸ tempo            ✓ new │                                                                                                                 
+ ▸ canvas            ◐ 4m │                                                                                                                 
+ ▸ scratch                │                                                                                                                 
+──────────────────────────│                                                                                                                 
+ ▸ PLANS     ◐ 2 · 9 open │                                                                                                                 
+──────────────────────────│                                                                                                                 
+ ▸ AGENTS             ◐ 1 │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                          │ ↑↓/pgup/pgdn scroll  n/p file  esc files                                                                        
