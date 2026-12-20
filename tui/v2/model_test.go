@@ -1,0 +1,1198 @@
+package v2
+
+import (
+	"context"
+	"encoding/json"
+	"image/color"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/javiermolinar/hush/sdk"
+	"github.com/javiermolinar/hush/tui/internal/text"
+	"github.com/javiermolinar/hush/tui/internal/theme"
+)
+
+type fakeBackend struct {
+	mu          sync.Mutex
+	threads     []sdk.ThreadDirectoryRow
+	workspaces  []*sdk.ThreadWorkspace
+	entries     map[sdk.ID][]sdk.Entry
+	states      map[sdk.ID]sdk.State
+	gitDiffs    map[sdk.ID]sdk.GitDiffSummary
+	intro       sdk.IntroReport
+	submitted   []sdk.Input
+	aborted     []sdk.ID
+	createdCWDs []string
+	nextID      int
+}
+
+func newFakeBackend() *fakeBackend {
+	add8, rem1 := int64(8), int64(1)
+	reported := uint64(62000)
+	return &fakeBackend{
+		nextID: 100,
+		threads: []sdk.ThreadDirectoryRow{
+			{
+				ID:            "1",
+				Title:         "5-second timeout",
+				Status:        "done",
+				LastMessageMS: 2000,
+				Checkout:      &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/waypoint", Branch: "feat/fetch-timeouts"},
+			},
+			{
+				ID:            "2",
+				Title:         "Retry policy with exponential backoff and jitter across providers",
+				Status:        "idle",
+				LastMessageMS: 1500,
+				Checkout:      &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/waypoint"},
+			},
+			{
+				ID:            "3",
+				Title:         "code look",
+				Status:        "running",
+				LastMessageMS: 3000,
+				Checkout:      &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/hush", Branch: "main"},
+			},
+		},
+		workspaces: []*sdk.ThreadWorkspace{
+			{ID: "git:/work/waypoint/.git", Name: "waypoint"},
+			{ID: "git:/work/waypoint/.git", Name: "waypoint"},
+			{ID: "git:/work/hush/.git", Name: "hush"},
+		},
+		entries: map[sdk.ID][]sdk.Entry{
+			"1": {
+				{
+					ID: "10", ThreadID: "1", Kind: "pi.user",
+					Messages: []sdk.Message{{
+						Role:        "user",
+						TimestampMS: 1700000000000,
+						Blocks:      []sdk.Block{{Type: "text", Text: "Make the fetch timeout configurable without changing the default."}},
+					}},
+				},
+				{
+					ID: "11", ThreadID: "1", Kind: "model",
+					Messages: []sdk.Message{
+						{
+							Role:        "assistant",
+							TimestampMS: 1700000001000,
+							Blocks: []sdk.Block{{
+								Type:      "toolCall",
+								ID:        "c1",
+								Name:      "edit",
+								Arguments: json.RawMessage(`{"path":"client.go"}`),
+							}},
+						},
+						{
+							Role:        "toolResult",
+							TimestampMS: 1700000002000,
+							CallID:      "c1",
+							Name:        "edit",
+						},
+					},
+				},
+				{
+					ID: "12", ThreadID: "1", Kind: "model",
+					Messages: []sdk.Message{{
+						Role:        "assistant",
+						TimestampMS: 1700000003000,
+						Blocks: []sdk.Block{{
+							Type: "text",
+							Text: "### A configurable timeout\n\n`NewClient()` still uses **5 seconds**.\n\n```go\nfunc NewClient() *http.Client {\n\treturn NewClientWithTimeout(defaultTimeout)\n}\n```",
+						}},
+					}},
+				},
+			},
+			"3": {
+				{
+					ID: "30", ThreadID: "3", Kind: "pi.user",
+					Messages: []sdk.Message{{
+						Role:        "user",
+						TimestampMS: 1700000010000,
+						Blocks:      []sdk.Block{{Type: "text", Text: "Audit workspace trust."}},
+					}},
+				},
+			},
+		},
+		states: map[sdk.ID]sdk.State{
+			"1": {
+				Thread: sdk.Thread{ID: "1"},
+				Agent:  sdk.Agent{Model: &sdk.Model{Provider: "anthropic", ModelID: "claude-opus-4"}, ThinkingLevel: "max", CWD: "/work/waypoint"},
+				Usage:  sdk.Usage{TotalTokens: 12400, CostUSD: 0.04},
+			},
+			"3": {
+				Thread: sdk.Thread{ID: "3"},
+				Agent:  sdk.Agent{Model: &sdk.Model{Provider: "anthropic", ModelID: "claude-opus-4"}, ThinkingLevel: "high", CWD: "/work/hush"},
+				Run:    &sdk.Run{TaskID: "99", SubmissionIDs: []sdk.ID{"77"}},
+				Streaming: &sdk.Streaming{
+					Attempt: 1,
+					Blocks:  []sdk.Block{{Type: "text", Text: "Checking workspace trust rules..."}},
+				},
+			},
+		},
+		gitDiffs: map[sdk.ID]sdk.GitDiffSummary{
+			"1": {
+				Revision: "rev-1",
+				Range:    sdk.GitDiffHead,
+				Branch:   "feat/fetch-timeouts",
+				Files: []sdk.GitDiffFile{
+					{Path: "client.go", Status: "M", Added: &add8, Removed: &rem1, Text: true},
+				},
+			},
+			"3": {
+				Revision: "rev-3",
+				Range:    sdk.GitDiffHead,
+				Branch:   "main",
+				Files:    make([]sdk.GitDiffFile, 16),
+			},
+		},
+		intro: sdk.IntroReport{
+			Revision:    1,
+			StartedAtMS: time.Now().Add(-5 * time.Minute).UnixMilli(),
+			Context:     &sdk.IntroContext{Window: 200000, ReportedTokens: &reported},
+		},
+	}
+}
+
+func (f *fakeBackend) Hello(context.Context) (sdk.Hello, error) {
+	return sdk.Hello{Version: 1, Epoch: "e1", Capabilities: map[string]uint64{
+		"threadDirectory": sdk.ThreadManagementVersion,
+		"threadWorkspace": sdk.ThreadWorkspaceSearchVersion,
+		"gitDiff":         sdk.GitDiffLaunchVersion,
+		"gitDiffWatch":    sdk.GitDiffWatchVersion,
+		"intro":           sdk.IntroActionsVersion,
+	}}, nil
+}
+
+func (f *fakeBackend) ListThreadDirectory(context.Context, sdk.ThreadDirectoryOptions) (sdk.ThreadDirectoryPage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return sdk.ThreadDirectoryPage{
+		Threads:    append([]sdk.ThreadDirectoryRow(nil), f.threads...),
+		Workspaces: append([]*sdk.ThreadWorkspace(nil), f.workspaces...),
+	}, nil
+}
+
+func (f *fakeBackend) WatchThreadDirectory(ctx context.Context, ids []sdk.ID) <-chan sdk.ThreadDirectoryUpdate {
+	ch := make(chan sdk.ThreadDirectoryUpdate, 1)
+	f.mu.Lock()
+	var rows []sdk.ThreadDirectoryRow
+	for _, id := range ids {
+		for _, r := range f.threads {
+			if r.ID == id {
+				rows = append(rows, r)
+			}
+		}
+	}
+	f.mu.Unlock()
+	ch <- sdk.ThreadDirectoryUpdate{Report: sdk.ThreadDirectoryReport{Revision: 1, Threads: rows}}
+	go func() {
+		<-ctx.Done()
+		close(ch)
+	}()
+	return ch
+}
+
+func (f *fakeBackend) CreateThread(_ context.Context, opts sdk.ThreadCreation) (sdk.ThreadDirectoryRow, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextID++
+	f.createdCWDs = append(f.createdCWDs, opts.CWD)
+	id := sdk.ID(string(rune('0'+f.nextID/100)) + "01")
+	row := sdk.ThreadDirectoryRow{
+		ID:       id,
+		Title:    opts.Title,
+		Status:   "idle",
+		Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: opts.CWD},
+	}
+	f.threads = append([]sdk.ThreadDirectoryRow{row}, f.threads...)
+	f.workspaces = append([]*sdk.ThreadWorkspace{{ID: "dir:" + opts.CWD, Name: "new"}}, f.workspaces...)
+	return row, nil
+}
+
+func (f *fakeBackend) NewThread(context.Context, sdk.NewThread) (sdk.Thread, error) {
+	return sdk.Thread{ID: "999"}, nil
+}
+
+func (f *fakeBackend) Watch(ctx context.Context, thread sdk.ID, _ sdk.Window) <-chan sdk.StateUpdate {
+	ch := make(chan sdk.StateUpdate, 1)
+	f.mu.Lock()
+	st := f.states[thread]
+	st.Thread.ID = thread
+	st.Window.Entries = append([]sdk.Entry(nil), f.entries[thread]...)
+	f.mu.Unlock()
+	ch <- sdk.StateUpdate{Snapshot: sdk.Snapshot{Epoch: "e1", Rev: 1, State: st}}
+	go func() {
+		<-ctx.Done()
+		close(ch)
+	}()
+	return ch
+}
+
+func (f *fakeBackend) History(_ context.Context, thread sdk.ID, _ sdk.HistoryRange, _ int) (sdk.HistoryPage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return sdk.HistoryPage{
+		ThreadID: thread,
+		Entries:  append([]sdk.Entry(nil), f.entries[thread]...),
+	}, nil
+}
+
+func (f *fakeBackend) Submit(_ context.Context, in sdk.Input) (sdk.Receipt, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.submitted = append(f.submitted, in)
+	return sdk.Receipt{SubmissionID: "501"}, nil
+}
+
+func (f *fakeBackend) Abort(_ context.Context, thread sdk.ID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.aborted = append(f.aborted, thread)
+	return nil
+}
+
+func (f *fakeBackend) WatchGitDiff(ctx context.Context, thread sdk.ID) <-chan sdk.GitDiffUpdate {
+	ch := make(chan sdk.GitDiffUpdate, 1)
+	f.mu.Lock()
+	sum, ok := f.gitDiffs[thread]
+	f.mu.Unlock()
+	if ok {
+		ch <- sdk.GitDiffUpdate{Revision: sum.Revision, Summary: sum}
+	}
+	go func() {
+		<-ctx.Done()
+		close(ch)
+	}()
+	return ch
+}
+
+func (f *fakeBackend) WatchGitDiffAt(ctx context.Context, _ string) <-chan sdk.GitDiffUpdate {
+	ch := make(chan sdk.GitDiffUpdate)
+	go func() {
+		<-ctx.Done()
+		close(ch)
+	}()
+	return ch
+}
+
+func (f *fakeBackend) WatchIntro(ctx context.Context, scope sdk.IntroScope) <-chan sdk.IntroUpdate {
+	ch := make(chan sdk.IntroUpdate, 1)
+	f.mu.Lock()
+	rep := f.intro
+	if scope.ThreadID.Valid() {
+		rep.Thread = &sdk.IntroThread{ID: scope.ThreadID}
+	}
+	f.mu.Unlock()
+	ch <- sdk.IntroUpdate{Report: rep}
+	go func() {
+		<-ctx.Done()
+		close(ch)
+	}()
+	return ch
+}
+
+func drainCmds(t *testing.T, m *Model, cmd tea.Cmd, steps int) {
+	t.Helper()
+	queue := []tea.Cmd{cmd}
+	for len(queue) > 0 && steps > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur == nil {
+			continue
+		}
+		msg := cur()
+		if msg == nil {
+			continue
+		}
+		if batch, ok := msg.(tea.BatchMsg); ok {
+			queue = append(queue, batch...)
+			continue
+		}
+		switch msg.(type) {
+		case tickMsg, dirRefreshTickMsg:
+			continue
+		}
+		// Skip blocking watch waits on subsequent polls by bounding steps.
+		steps--
+		_, next := m.Update(msg)
+		if next != nil {
+			queue = append(queue, next)
+		}
+	}
+}
+
+func assertFrameGeometry(t *testing.T, view string, width, height int) {
+	t.Helper()
+	lines := strings.Split(view, "\n")
+	if len(lines) != height {
+		t.Fatalf("expected %d rows, got %d", height, len(lines))
+	}
+	for i, line := range lines {
+		if w := text.Width(line); w > width {
+			t.Errorf("row %d width %d exceeds %d: %q", i, w, width, ansi.Strip(line))
+		}
+	}
+}
+
+func TestLayoutModesAndFrameGeometry(t *testing.T) {
+	fb := newFakeBackend()
+	m := New(context.Background(), fb, Options{CWD: "/work/waypoint"})
+	defer m.Close()
+
+	// Feed initial directory & active thread state directly without blocking timers.
+	m.Update(helloMsg{hello: sdk.Hello{Version: 1, Epoch: "e1"}})
+	m.Update(dirLoadedMsg{seq: m.dirSeq, threads: fb.threads, workspaces: fb.workspaces})
+	st := fb.states["1"]
+	st.Window.Entries = fb.entries["1"]
+	m.store.SetActiveThread("1")
+	m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 1, State: st}, time.Now())
+	m.store.ApplyGitDiff(sdk.GitDiffUpdate{Revision: "rev-1", Summary: fb.gitDiffs["1"]})
+	m.store.ApplyIntro(fb.intro)
+	m.rail.Sync(m.store)
+
+	cases := []struct {
+		name   string
+		w, h   int
+		layout LayoutMode
+		want   []string
+	}{
+		{
+			name:   "wide",
+			w:      140,
+			h:      32,
+			layout: LayoutWide,
+			want:   []string{"HUSH", "WORKSPACES", "waypoint", "±1 +", "5-second timeout", "feat/fetch-timeouts", "edited 1 file", "NewClient()", "ctx"},
+		},
+		{
+			name:   "narrow",
+			w:      80,
+			h:      24,
+			layout: LayoutNarrow,
+			want:   []string{"waypoint › 5-second timeout", "ctx", "tab ▸ rail", "NewClient()"},
+		},
+		{
+			name:   "tiny",
+			w:      50,
+			h:      20,
+			layout: LayoutTiny,
+			want:   []string{"waypoint", "ctx", "tab ▸ rail"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m.Update(tea.WindowSizeMsg{Width: tc.w, Height: tc.h})
+			if m.Layout() != tc.layout {
+				t.Fatalf("got layout %v, want %v", m.Layout(), tc.layout)
+			}
+			v := m.View()
+			assertFrameGeometry(t, v.Content, tc.w, tc.h)
+			plain := ansi.Strip(v.Content)
+			for _, sub := range tc.want {
+				if !strings.Contains(plain, sub) {
+					t.Errorf("expected %q in %s view:\n%s", sub, tc.name, plain)
+				}
+			}
+		})
+	}
+}
+
+func TestFocusRailNavigationAndThreadSwitch(t *testing.T) {
+	fb := newFakeBackend()
+	m := New(context.Background(), fb, Options{CWD: "/work/waypoint"})
+	defer m.Close()
+
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+	m.Update(dirLoadedMsg{seq: m.dirSeq, threads: fb.threads, workspaces: fb.workspaces})
+	m.store.SetActiveThread("1")
+	m.rail.Sync(m.store)
+
+	// Tab on empty composer focuses the rail.
+	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	drainCmds(t, m, cmd, 2)
+	if m.Focus() != FocusRail {
+		t.Fatalf("expected FocusRail after Tab on empty composer, got %v", m.Focus())
+	}
+
+	// Move down to collapsed "hush" workspace and expand with right arrow.
+	for range 4 {
+		m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	}
+	_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyRight})
+	drainCmds(t, m, cmd, 2)
+	if m.store.ExpandedWorkspaceID != "git:/work/hush/.git" {
+		t.Fatalf("expected hush workspace expanded, got %q", m.store.ExpandedWorkspaceID)
+	}
+
+	// Move down onto thread "3" ("code look") and press Enter to switch.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("expected SwitchThreadMsg cmd on Enter")
+	}
+	msg := cmd()
+	sw, ok := msg.(SwitchThreadMsg)
+	if !ok || sw.ThreadID != "3" {
+		t.Fatalf("expected SwitchThreadMsg{ThreadID: 3}, got %#v", msg)
+	}
+	m.Update(sw)
+	if m.store.ActiveThreadID != "3" {
+		t.Fatalf("expected active thread 3, got %q", m.store.ActiveThreadID)
+	}
+
+	// Esc from rail returns to composer.
+	m.setFocus(FocusRail)
+	_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	drainCmds(t, m, cmd, 2)
+	if m.Focus() != FocusComposer {
+		t.Fatalf("expected FocusComposer after Esc, got %v", m.Focus())
+	}
+}
+
+func TestNewThreadFromRailAndPromptSubmit(t *testing.T) {
+	fb := newFakeBackend()
+	m := New(context.Background(), fb, Options{CWD: "/work/waypoint"})
+	defer m.Close()
+
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+	m.Update(dirLoadedMsg{seq: m.dirSeq, threads: fb.threads, workspaces: fb.workspaces})
+	m.store.SetActiveThread("1")
+	m.rail.Sync(m.store)
+
+	// Focus rail and press '+' to create a thread in waypoint.
+	m.setFocus(FocusRail)
+	_, cmd := m.Update(tea.KeyPressMsg{Text: "+", Code: '+'})
+	if cmd == nil {
+		t.Fatal("expected CreateThreadMsg cmd on +")
+	}
+	ct, ok := cmd().(CreateThreadMsg)
+	if !ok || ct.CWD != "/work/waypoint" {
+		t.Fatalf("expected CreateThreadMsg for /work/waypoint, got %#v", ct)
+	}
+
+	// Submit a prompt from composer.
+	m.setFocus(FocusComposer)
+	m.threadView.composer.SetValue("Explain the retry policy")
+	_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("expected SubmitPromptMsg cmd on Enter")
+	}
+	sp, ok := cmd().(SubmitPromptMsg)
+	if !ok || sp.Text != "Explain the retry policy" {
+		t.Fatalf("unexpected submit msg: %#v", sp)
+	}
+	_, subCmd := m.Update(sp)
+	if subCmd == nil {
+		t.Fatal("expected backend submit cmd")
+	}
+	res := subCmd()
+	if sr, ok := res.(submitResultMsg); !ok || sr.err != nil {
+		t.Fatalf("unexpected submit result: %#v", res)
+	}
+	if len(fb.submitted) != 1 || fb.submitted[0].ThreadID != "1" {
+		t.Fatalf("expected 1 submitted prompt on thread 1, got %#v", fb.submitted)
+	}
+}
+
+func TestPerMessageRenderCachePreservedAcrossStreaming(t *testing.T) {
+	fb := newFakeBackend()
+	m := New(context.Background(), fb, Options{CWD: "/work/waypoint"})
+	defer m.Close()
+
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+	m.store.SetActiveThread("1")
+	st := fb.states["1"]
+	st.Window.Entries = fb.entries["1"]
+	m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 1, State: st}, time.Now())
+
+	_ = m.View()
+	initialCacheSize := len(m.threadView.cache)
+	if initialCacheSize == 0 {
+		t.Fatal("expected entries to populate per-message render cache")
+	}
+
+	// Streaming update should keep the exact same cached historical entries.
+	st.Streaming = &sdk.Streaming{Attempt: 1, Blocks: []sdk.Block{{Type: "text", Text: "Streaming chunk 1"}}}
+	m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 2, State: st}, time.Now())
+	_ = m.View()
+	if len(m.threadView.cache) != initialCacheSize {
+		t.Fatalf("expected historical cache size %d unchanged during streaming, got %d", initialCacheSize, len(m.threadView.cache))
+	}
+
+	// Resizing invalidates/adds entries for the new width cleanly.
+	m.Update(tea.WindowSizeMsg{Width: 160, Height: 30})
+	_ = m.View()
+	if len(m.threadView.cache) <= initialCacheSize {
+		t.Fatalf("expected new width to cache resized entries, got %d", len(m.threadView.cache))
+	}
+}
+
+func TestDoubleEscStopsRunningThreadAndHelpOverlay(t *testing.T) {
+	fb := newFakeBackend()
+	m := New(context.Background(), fb, Options{CWD: "/work/hush"})
+	defer m.Close()
+
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+	m.store.SetActiveThread("3")
+	st := fb.states["3"]
+	st.Window.Entries = fb.entries["3"]
+	m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 1, State: st}, time.Now())
+
+	// First Esc arms stop without aborting.
+	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if cmd != nil {
+		t.Fatalf("first Esc should only arm stop, got cmd")
+	}
+	// Second Esc emits AbortThreadMsg.
+	_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if cmd == nil {
+		t.Fatal("second Esc should emit AbortThreadMsg")
+	}
+	if _, ok := cmd().(AbortThreadMsg); !ok {
+		t.Fatal("expected AbortThreadMsg")
+	}
+
+	// '?' on empty composer toggles full help overlay, 'esc' closes it.
+	_, cmd = m.Update(tea.KeyPressMsg{Text: "?", Code: '?'})
+	drainCmds(t, m, cmd, 2)
+	if !m.showHelp {
+		t.Fatal("expected showHelp=true after '?'")
+	}
+	v := m.View()
+	assertFrameGeometry(t, v.Content, 140, 30)
+	if !strings.Contains(ansi.Strip(v.Content), "Composer keys") {
+		t.Fatalf("expected full help overlay in view")
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if m.showHelp {
+		t.Fatal("expected Esc to close help overlay")
+	}
+}
+
+func TestRailCapsThreadsStaysCollapsedAndScrollsWithMouse(t *testing.T) {
+	fb := newFakeBackend()
+	// Add 12 threads to waypoint so it exceeds defaultVisibleThreads (5).
+	fb.threads = nil
+	fb.workspaces = nil
+	for i := range 12 {
+		id := sdk.ID(string(rune('1'+i/10)) + string(rune('0'+i%10)))
+		fb.threads = append(fb.threads, sdk.ThreadDirectoryRow{
+			ID:            id,
+			Title:         "Thread item " + string(id),
+			Status:        "done",
+			LastMessageMS: uint64(10000 - i*100),
+			Checkout:      &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/waypoint", Branch: "hush/very-long-managed-worktree-branch-name-f9028deb-bf85-4b49-8a5e-61757bb69e0d"},
+		})
+		fb.workspaces = append(fb.workspaces, &sdk.ThreadWorkspace{ID: "git:/work/waypoint/.git", Name: "waypoint"})
+	}
+	// Add 15 other workspaces so the rail needs scrolling at height 16.
+	for i := range 15 {
+		id := sdk.ID(string(rune('3'+i/10)) + string(rune('0'+i%10)))
+		name := "repo-" + string(id)
+		fb.threads = append(fb.threads, sdk.ThreadDirectoryRow{
+			ID:            id,
+			Title:         "Work in " + name,
+			Status:        "idle",
+			LastMessageMS: uint64(5000 - i*10),
+			Checkout:      &sdk.ThreadCheckout{Kind: "shared", CWD: "/work/" + name},
+		})
+		fb.workspaces = append(fb.workspaces, &sdk.ThreadWorkspace{ID: "git:/work/" + name + "/.git", Name: name})
+	}
+
+	m := New(context.Background(), fb, Options{CWD: "/work/waypoint"})
+	defer m.Close()
+
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 16})
+	m.Update(dirLoadedMsg{seq: m.dirSeq, threads: fb.threads, workspaces: fb.workspaces})
+	m.store.SetActiveThread("10")
+	m.rail.Sync(m.store)
+
+	plain := ansi.Strip(m.View().Content)
+	// Expanded waypoint should show +7 more instead of dumping all 12 threads, leaving other workspaces visible.
+	if !strings.Contains(plain, "+7 more") {
+		t.Fatalf("expected '+7 more' cap row in rail:\n%s", plain)
+	}
+	if !strings.Contains(plain, "repo-30") {
+		t.Fatalf("expected sibling workspaces to remain visible in rail:\n%s", plain)
+	}
+	// Long branch name must not crush the active thread title to 8 chars.
+	if !strings.Contains(plain, "Thread item 10") {
+		t.Fatalf("expected full thread title in header despite long branch:\n%s", plain)
+	}
+
+	// Clicking the expanded waypoint row (row index 3: brand=0, rule=1, WORKSPACES=2, waypoint=3) collapses it.
+	_, cmd := m.Update(tea.MouseClickMsg{X: 4, Y: 3, Button: tea.MouseLeft})
+	drainCmds(t, m, cmd, 2)
+	if m.store.ExpandedWorkspaceID != "" {
+		t.Fatalf("expected waypoint collapsed on click, got %q", m.store.ExpandedWorkspaceID)
+	}
+	// Subsequent directory refresh must respect user collapse.
+	m.Update(dirLoadedMsg{seq: m.dirSeq, threads: fb.threads, workspaces: fb.workspaces})
+	if m.store.ExpandedWorkspaceID != "" {
+		t.Fatalf("expected collapsed workspace to stay collapsed after refresh, got %q", m.store.ExpandedWorkspaceID)
+	}
+
+	// Mouse wheel down over rail scrolls the rail list.
+	beforeScroll := m.rail.scroll
+	m.Update(tea.MouseWheelMsg{X: 4, Y: 5, Button: tea.MouseWheelDown})
+	if m.rail.scroll <= beforeScroll {
+		t.Fatalf("expected rail scroll to advance on mouse wheel down, got %d -> %d", beforeScroll, m.rail.scroll)
+	}
+}
+
+func TestFooterBarAndHeaderDeduplication(t *testing.T) {
+	fb := newFakeBackend()
+	m := New(context.Background(), fb, Options{CWD: "/work/waypoint"})
+	defer m.Close()
+
+	m.Update(helloMsg{hello: sdk.Hello{Version: 1, Epoch: "e1"}})
+	m.Update(dirLoadedMsg{seq: m.dirSeq, threads: fb.threads, workspaces: fb.workspaces})
+	st := fb.states["1"]
+	st.Window.Entries = fb.entries["1"]
+	m.store.SetActiveThread("1")
+	m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 1, State: st}, time.Now())
+	m.store.ApplyGitDiff(sdk.GitDiffUpdate{Revision: "rev-1", Summary: fb.gitDiffs["1"]})
+	m.store.ApplyIntro(fb.intro)
+	m.rail.Sync(m.store)
+
+	cases := []struct {
+		name   string
+		w, h   int
+		layout LayoutMode
+	}{
+		{name: "wide", w: 140, h: 32, layout: LayoutWide},
+		{name: "narrow", w: 80, h: 24, layout: LayoutNarrow},
+		{name: "tiny", w: 50, h: 20, layout: LayoutTiny},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m.setFocus(FocusComposer)
+			m.showHelp = false
+			m.Update(tea.WindowSizeMsg{Width: tc.w, Height: tc.h})
+			if m.Layout() != tc.layout {
+				t.Fatalf("got layout %v, want %v", m.Layout(), tc.layout)
+			}
+
+			// 1. Composer focused: no bottom footer rule or hint row; screen ends at composer.
+			// Compact header (narrow/tiny) shows "tab ▸ rail" once on the right after ctx;
+			// wide header does not show "tab ▸ rail" since the rail is already open on the left.
+			vComposer := m.View()
+			assertFrameGeometry(t, vComposer.Content, tc.w, tc.h)
+			plainComposer := ansi.Strip(vComposer.Content)
+			composerLines := strings.Split(plainComposer, "\n")
+
+			headerLine := composerLines[0]
+			if !strings.Contains(headerLine, "ctx") {
+				t.Errorf("header in %s mode should include ctx, got %q", tc.name, headerLine)
+			}
+			if tc.layout == LayoutWide {
+				lowerHeader := strings.ToLower(headerLine)
+				if strings.Contains(lowerHeader, "tab") || strings.Contains(lowerHeader, "rail") {
+					t.Errorf("wide header must not contain tab/rail hint, got %q", headerLine)
+				}
+			} else {
+				ctxIdx := strings.Index(headerLine, "ctx")
+				hintIdx := strings.Index(headerLine, "tab ▸ rail")
+				if hintIdx < 0 {
+					t.Errorf("compact header in %s mode must contain 'tab ▸ rail', got %q", tc.name, headerLine)
+				} else if ctxIdx >= 0 && hintIdx <= ctxIdx {
+					t.Errorf("compact header in %s mode should place 'tab ▸ rail' after ctx, got %q", tc.name, headerLine)
+				}
+				if got := strings.Count(plainComposer, "tab ▸ rail"); got != 1 {
+					t.Errorf("expected 'tab ▸ rail' exactly once in %s composer view, got %d:\n%s", tc.name, got, plainComposer)
+				}
+			}
+
+			statusLine := composerLines[tc.h-2]
+			if !strings.Contains(statusLine, "────") || !strings.Contains(statusLine, "claude-opus-4 max") {
+				t.Fatalf("expected status rule right above composer on row %d in %s mode, got %q", tc.h-2, tc.name, statusLine)
+			}
+			lastComposerLine := composerLines[tc.h-1]
+			if !strings.Contains(lastComposerLine, "you ›") {
+				t.Fatalf("expected composer prompt on bottom row %d in %s mode, got %q\nfull:\n%s", tc.h-1, tc.name, lastComposerLine, plainComposer)
+			}
+			for _, forbidden := range []string{"ctrl+n new thread", "enter send", "? keys", "↑↓ move"} {
+				if strings.Contains(plainComposer, forbidden) {
+					t.Errorf("composer-focused %s view must omit bottom footer hint %q:\n%s", tc.name, forbidden, plainComposer)
+				}
+			}
+
+			wantComposerVPH := tc.h - 4 // header(1) + headerRule(1) + status(1) + composer(1) + footer(0)
+			if m.threadView.vpHeight != wantComposerVPH || m.threadView.vp.Height() != wantComposerVPH {
+				t.Fatalf("composer viewport height = (%d, vp=%d), want %d", m.threadView.vpHeight, m.threadView.vp.Height(), wantComposerVPH)
+			}
+
+			// 2. Rail focused (wide rail or narrow/tiny drawer): contextual rail footer + matching rule above it.
+			m.setFocus(FocusRail)
+			wantRailVPH := tc.h - 6 // header(1) + headerRule(1) + status(1) + composer(1) + footerRule(1) + footer(1)
+			if m.threadView.vpHeight != wantRailVPH || m.threadView.vp.Height() != wantRailVPH {
+				t.Fatalf("rail viewport height right after focus switch = (%d, vp=%d), want %d", m.threadView.vpHeight, m.threadView.vp.Height(), wantRailVPH)
+			}
+			vRail := m.View()
+			assertFrameGeometry(t, vRail.Content, tc.w, tc.h)
+			plainRail := ansi.Strip(vRail.Content)
+			railLines := strings.Split(plainRail, "\n")
+
+			if m.threadView.vpHeight != wantRailVPH || m.threadView.vp.Height() != wantRailVPH {
+				t.Fatalf("rail viewport height after View = (%d, vp=%d), want %d", m.threadView.vpHeight, m.threadView.vp.Height(), wantRailVPH)
+			}
+			if !strings.Contains(railLines[tc.h-2], "────") {
+				t.Errorf("expected footer horizontal rule above rail footer on row %d in %s mode, got %q", tc.h-2, tc.name, railLines[tc.h-2])
+			}
+			lastRailLine := railLines[tc.h-1]
+			for _, hint := range []string{"↑↓ move", "←→ fold", "↵ open", "esc close"} {
+				if !strings.Contains(lastRailLine, hint) {
+					t.Errorf("expected rail footer hint %q on bottom row in %s mode, got %q", hint, tc.name, lastRailLine)
+				}
+			}
+			if tc.layout != LayoutTiny && !strings.Contains(railLines[tc.h-3], "you ›") {
+				t.Errorf("expected composer above footer rule on row %d in %s mode, got %q", tc.h-3, tc.name, railLines[tc.h-3])
+			}
+
+			// 3. Returning focus to composer restores full viewport height and removes footer cleanly.
+			m.setFocus(FocusComposer)
+			if m.threadView.vpHeight != wantComposerVPH || m.threadView.vp.Height() != wantComposerVPH {
+				t.Fatalf("viewport height after returning to composer = (%d, vp=%d), want %d", m.threadView.vpHeight, m.threadView.vp.Height(), wantComposerVPH)
+			}
+			vBack := m.View()
+			assertFrameGeometry(t, vBack.Content, tc.w, tc.h)
+			backLines := strings.Split(ansi.Strip(vBack.Content), "\n")
+			if !strings.Contains(backLines[tc.h-1], "you ›") {
+				t.Errorf("expected composer on bottom row after returning focus in %s mode, got %q", tc.name, backLines[tc.h-1])
+			}
+
+			// 4. Help overlay keeps matching footer rule + contextual help footer and exact geometry.
+			m.showHelp = true
+			vHelp := m.View()
+			assertFrameGeometry(t, vHelp.Content, tc.w, tc.h)
+			helpLines := strings.Split(ansi.Strip(vHelp.Content), "\n")
+			if !strings.Contains(helpLines[tc.h-2], "────") {
+				t.Errorf("expected footer rule above help footer on row %d in %s mode, got %q", tc.h-2, tc.name, helpLines[tc.h-2])
+			}
+			if !strings.Contains(helpLines[tc.h-1], "esc close · ? hide") {
+				t.Errorf("expected help overlay footer 'esc close · ? hide' in %s mode, got %q", tc.name, helpLines[tc.h-1])
+			}
+			m.showHelp = false
+		})
+	}
+
+	// Verify multi-line composer dynamically accounts for cRows + optional footerRows without overflow.
+	m.setFocus(FocusComposer)
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.threadView.composer.SetValue("line one\nline two\nline three")
+	vMulti := m.View()
+	assertFrameGeometry(t, vMulti.Content, 80, 24)
+	if want := 24 - 3 - 3; m.threadView.vpHeight != want {
+		t.Fatalf("multi-line composer vpHeight = %d, want %d", m.threadView.vpHeight, want)
+	}
+	multiLines := strings.Split(ansi.Strip(vMulti.Content), "\n")
+	if !strings.Contains(multiLines[24-3], "you ›") || !strings.Contains(multiLines[24-1], "line three") {
+		t.Fatalf("expected 3-line composer at bottom of frame, got rows %q / %q", multiLines[24-3], multiLines[24-1])
+	}
+	m.setFocus(FocusRail)
+	vMultiRail := m.View()
+	assertFrameGeometry(t, vMultiRail.Content, 80, 24)
+	if want := 24 - 5 - 3; m.threadView.vpHeight != want {
+		t.Fatalf("multi-line composer + rail vpHeight = %d, want %d", m.threadView.vpHeight, want)
+	}
+}
+
+func TestFooterKeyWeightsUniformAndLabelsDimmer(t *testing.T) {
+	palettes := []struct {
+		name string
+		pal  func() theme.Palette
+	}{
+		{
+			name: "no-osc-terminal",
+			pal: func() theme.Palette {
+				p := theme.Palette{TrueColor: true}
+				p.Refresh(theme.NamedTheme{Name: theme.TerminalName}, theme.FillAuto)
+				return p
+			},
+		},
+		{
+			name: "dark-terminal-osc",
+			pal: func() theme.Palette {
+				p := theme.Palette{
+					TrueColor:  true,
+					Background: color.NRGBA{R: 0x1e, G: 0x1e, B: 0x2e, A: 255},
+					Foreground: color.NRGBA{R: 0xcd, G: 0xd6, B: 0xf4, A: 255},
+				}
+				p.Refresh(theme.NamedTheme{Name: theme.TerminalName}, theme.FillOn)
+				return p
+			},
+		},
+		{
+			name: "panther-preset",
+			pal: func() theme.Palette {
+				p := theme.Palette{
+					TrueColor:  true,
+					Background: color.NRGBA{R: 0x18, G: 0x16, B: 0x22, A: 255},
+					Foreground: color.NRGBA{R: 0xe6, G: 0xe1, B: 0xf5, A: 255},
+				}
+				preset, _ := theme.Preset("panther")
+				p.Refresh(preset, theme.FillOn)
+				return p
+			},
+		},
+	}
+
+	for _, tc := range palettes {
+		t.Run(tc.name, func(t *testing.T) {
+			pal := tc.pal()
+			cKeys := DefaultComposerKeys("tab")
+			rKeys := DefaultRailKeys()
+			tv := NewThreadViewModel(cKeys, rKeys, &pal)
+			tv.SetSize(100, 24)
+
+			composerFooter := tv.RenderFooter(&pal, FocusComposer, 100)
+			if plain := ansi.Strip(composerFooter); !strings.Contains(plain, "tab rail · ctrl+n new thread · enter send · ? keys") {
+				t.Fatalf("unexpected composer footer text: %q", plain)
+			}
+
+			// Verify every key renders with the exact same lipgloss style output,
+			// and descriptions/separators render with a distinct dimmer style.
+			st := pal.HelpStyles()
+			keyTokens := []string{"tab", "ctrl+n", "enter", "?"}
+			for _, tok := range keyTokens {
+				wantStyled := st.ShortKey.Inline(true).Render(tok)
+				if !strings.Contains(composerFooter, wantStyled) {
+					t.Errorf("expected key %q styled as %q in footer %q", tok, wantStyled, composerFooter)
+				}
+			}
+			// Ensure ShortKey has uniform foreground/weight and never differs between keys,
+			// and ShortDesc / ShortSeparator are dimmer than ShortKey.
+			styledKey := st.ShortKey.Inline(true).Render("X")
+			styledDesc := st.ShortDesc.Inline(true).Render("X")
+			styledSep := st.ShortSeparator.Inline(true).Render("X")
+			if styledKey == styledDesc {
+				t.Errorf("expected descriptions to be styled dimmer than keys, both rendered %q", styledKey)
+			}
+			if styledDesc != styledSep {
+				t.Errorf("expected separator style %q to match quiet description style %q", styledSep, styledDesc)
+			}
+			if !strings.Contains(composerFooter, st.ShortSeparator.Inline(true).Render(" · ")) {
+				t.Errorf("expected quiet ' · ' separator in composer footer: %q", composerFooter)
+			}
+
+			// Rail and help footers must use the exact same styling.
+			railFooter := tv.RenderFooter(&pal, FocusRail, 100)
+			for _, tok := range []string{"↑↓", "←→", "↵", "esc"} {
+				wantStyled := st.ShortKey.Inline(true).Render(tok)
+				if !strings.Contains(railFooter, wantStyled) {
+					t.Errorf("expected rail key %q styled as %q in footer %q", tok, wantStyled, railFooter)
+				}
+			}
+			helpPanel := tv.RenderFullHelp(&pal, FocusComposer, 100)
+			helpFooter := helpPanel[len(helpPanel)-1]
+			for _, tok := range []string{"esc", "?"} {
+				wantStyled := st.ShortKey.Inline(true).Render(tok)
+				if !strings.Contains(helpFooter, wantStyled) {
+					t.Errorf("expected help key %q styled as %q in footer %q", tok, wantStyled, helpFooter)
+				}
+			}
+		})
+	}
+}
+
+func TestAbortedTurnRendersSingleDimStoppedMarkerAndEmptyStatus(t *testing.T) {
+	darkPalette := func(m *Model) {
+		m.palette.Background = color.NRGBA{R: 0x1e, G: 0x1e, B: 0x2e, A: 255}
+		m.palette.Foreground = color.NRGBA{R: 0xcd, G: 0xd6, B: 0xf4, A: 255}
+		m.palette.Refresh(m.activeTheme, theme.FillOff)
+		m.threadView.SyncTheme(&m.palette)
+	}
+
+	t.Run("aborted-entry-and-failure-deduplicated", func(t *testing.T) {
+		fb := newFakeBackend()
+		m := New(context.Background(), fb, Options{CWD: "/work/waypoint"})
+		defer m.Close()
+		darkPalette(m)
+
+		m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+		m.Update(dirLoadedMsg{seq: m.dirSeq, threads: fb.threads, workspaces: fb.workspaces})
+		m.store.SetActiveThread("1")
+
+		ts := time.Date(2026, 4, 1, 14, 35, 0, 0, time.Local)
+		st := sdk.State{
+			Thread: sdk.Thread{ID: "1"},
+			Agent:  sdk.Agent{Model: &sdk.Model{Provider: "anthropic", ModelID: "claude-opus-4"}, ThinkingLevel: "high", CWD: "/work/waypoint"},
+			Failure: &sdk.Failure{
+				TaskID: "55",
+				Reason: "aborted",
+			},
+			Window: sdk.TranscriptWindow{
+				Entries: []sdk.Entry{
+					{
+						ID: "10", ThreadID: "1", Kind: "pi.user",
+						Messages: []sdk.Message{{
+							Role:        "user",
+							TimestampMS: uint64(ts.UnixMilli()),
+							Blocks:      []sdk.Block{{Type: "text", Text: "Run a long check"}},
+						}},
+					},
+					{
+						ID: "11", ThreadID: "1", Kind: "model",
+						Messages: []sdk.Message{{
+							Role:        "assistant",
+							TimestampMS: uint64(ts.UnixMilli()),
+							StopReason:  "aborted",
+							Error:       "Request was aborted",
+						}},
+					},
+				},
+			},
+		}
+		m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 1, State: st}, ts)
+		m.Update(abortResultMsg{threadID: "1", err: nil})
+
+		v := m.View()
+		assertFrameGeometry(t, v.Content, 120, 24)
+		plain := ansi.Strip(v.Content)
+
+		if count := strings.Count(plain, "■ stopped"); count != 1 {
+			t.Fatalf("expected exactly 1 '■ stopped' marker, got %d:\n%s", count, plain)
+		}
+		if strings.Contains(plain, "✗ aborted") || strings.Contains(plain, "Request was aborted") {
+			t.Fatalf("aborted turn must not render red error text:\n%s", plain)
+		}
+		if !strings.Contains(plain, "14:35") {
+			t.Fatalf("expected timestamp 14:35 alongside '■ stopped':\n%s", plain)
+		}
+
+		// Verify the '■ stopped' line uses RoleQuiet and NOT RoleError.
+		errInk := m.palette.Roles[theme.RoleError].Ink.Start
+		quietInk := m.palette.Roles[theme.RoleQuiet].Ink.Start
+		var stoppedRaw string
+		for _, line := range strings.Split(v.Content, "\n") {
+			if strings.Contains(ansi.Strip(line), "■ stopped") {
+				stoppedRaw = line
+				break
+			}
+		}
+		if stoppedRaw == "" {
+			t.Fatal("could not locate raw '■ stopped' line")
+		}
+		if errInk != "" && strings.Contains(stoppedRaw, errInk) {
+			t.Errorf("'■ stopped' must not use error (red) role: %q", stoppedRaw)
+		}
+		if quietInk != "" && !strings.Contains(stoppedRaw, quietInk) {
+			t.Errorf("'■ stopped' should use quiet role %q: %q", quietInk, stoppedRaw)
+		}
+
+		// Status line above composer (row h-2) must have empty left side (no "Stopped").
+		lines := strings.Split(plain, "\n")
+		statusLine := lines[24-2]
+		if strings.Contains(statusLine, "Stopped") || strings.Contains(statusLine, "aborted") {
+			t.Errorf("status line must not show Stopped/aborted when stopped, got %q", statusLine)
+		}
+		if !strings.HasPrefix(statusLine, "────") {
+			t.Errorf("expected empty left side (rule) on idle/stopped status line, got %q", statusLine)
+		}
+		if m.store.Threads["1"].Status == "failed" {
+			t.Errorf("aborted thread must not have status 'failed', got %q", m.store.Threads["1"].Status)
+		}
+	})
+
+	t.Run("aborted-failure-without-committed-assistant-entry", func(t *testing.T) {
+		fb := newFakeBackend()
+		m := New(context.Background(), fb, Options{CWD: "/work/waypoint"})
+		defer m.Close()
+		darkPalette(m)
+
+		m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+		m.store.SetActiveThread("1")
+		ts := time.Date(2026, 4, 1, 9, 12, 0, 0, time.Local)
+		st := sdk.State{
+			Thread:  sdk.Thread{ID: "1"},
+			Failure: &sdk.Failure{TaskID: "56", Reason: "aborted"},
+			Window: sdk.TranscriptWindow{
+				Entries: []sdk.Entry{{
+					ID: "10", ThreadID: "1", Kind: "pi.user",
+					Messages: []sdk.Message{{
+						Role:        "user",
+						TimestampMS: uint64(ts.UnixMilli()),
+						Blocks:      []sdk.Block{{Type: "text", Text: "Cancel before reply"}},
+					}},
+				}},
+			},
+		}
+		m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 1, State: st}, ts)
+
+		v := m.View()
+		plain := ansi.Strip(v.Content)
+		if count := strings.Count(plain, "■ stopped"); count != 1 {
+			t.Fatalf("expected 1 '■ stopped' marker, got %d:\n%s", count, plain)
+		}
+		if !strings.Contains(plain, "09:12") {
+			t.Fatalf("expected 09:12 timestamp on stopped marker:\n%s", plain)
+		}
+		if strings.Contains(plain, "✗ aborted") {
+			t.Fatalf("must not render '✗ aborted':\n%s", plain)
+		}
+	})
+
+	t.Run("real-error-remains-in-error-role", func(t *testing.T) {
+		fb := newFakeBackend()
+		m := New(context.Background(), fb, Options{CWD: "/work/waypoint"})
+		defer m.Close()
+		darkPalette(m)
+
+		m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+		m.Update(dirLoadedMsg{seq: m.dirSeq, threads: fb.threads, workspaces: fb.workspaces})
+		m.store.SetActiveThread("1")
+		ts := time.Date(2026, 4, 1, 10, 0, 0, 0, time.Local)
+		st := sdk.State{
+			Thread:  sdk.Thread{ID: "1"},
+			Failure: &sdk.Failure{TaskID: "57", Reason: "model_error", Detail: "upstream timeout"},
+			Window: sdk.TranscriptWindow{
+				Entries: []sdk.Entry{{
+					ID: "10", ThreadID: "1", Kind: "model",
+					Messages: []sdk.Message{{
+						Role:        "assistant",
+						TimestampMS: uint64(ts.UnixMilli()),
+						StopReason:  "error",
+						Error:       "429 rate limited",
+					}},
+				}},
+			},
+		}
+		m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 1, State: st}, ts)
+
+		v := m.View()
+		plain := ansi.Strip(v.Content)
+		if !strings.Contains(plain, "429 rate limited") || !strings.Contains(plain, "✗ model_error: upstream timeout") {
+			t.Fatalf("expected real errors rendered in transcript:\n%s", plain)
+		}
+		errInk := m.palette.Roles[theme.RoleError].Ink.Start
+		if errInk != "" && !strings.Contains(v.Content, errInk) {
+			t.Errorf("expected real error to render with error (red) role %q", errInk)
+		}
+		if m.store.Threads["1"].Status != "failed" {
+			t.Errorf("expected failed thread status, got %q", m.store.Threads["1"].Status)
+		}
+	})
+}
+
+func TestClientSlashCommands(t *testing.T) {
+	setup := func(t *testing.T) (*Model, *fakeBackend) {
+		t.Helper()
+		fb := newFakeBackend()
+		m := New(context.Background(), fb, Options{CWD: "/work/waypoint"})
+		m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+		m.Update(dirLoadedMsg{seq: m.dirSeq, threads: fb.threads, workspaces: fb.workspaces})
+		m.store.SetActiveThread("1")
+		m.rail.Sync(m.store)
+		return m, fb
+	}
+
+	submitText := func(t *testing.T, m *Model, input string) tea.Msg {
+		t.Helper()
+		m.threadView.composer.SetValue(input)
+		_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		if cmd == nil {
+			return nil
+		}
+		msg := cmd()
+		_, next := m.Update(msg)
+		if next == nil {
+			return msg
+		}
+		return next()
+	}
+
+	for _, cmdStr := range []string{"/commands", "/hotkeys", "/help", "/HELP"} {
+		t.Run("help_"+cmdStr, func(t *testing.T) {
+			m, fb := setup(t)
+			defer m.Close()
+
+			submitText(t, m, cmdStr)
+			if !m.showHelp {
+				t.Fatalf("expected %s to open help overlay", cmdStr)
+			}
+			if !m.threadView.ComposerEmpty() {
+				t.Fatalf("expected composer cleared after %s", cmdStr)
+			}
+			if len(fb.submitted) != 0 {
+				t.Fatalf("expected no Submit call for %s, got %#v", cmdStr, fb.submitted)
+			}
+		})
+	}
+
+	t.Run("new", func(t *testing.T) {
+		m, fb := setup(t)
+		defer m.Close()
+
+		res := submitText(t, m, "/new")
+		created, ok := res.(threadCreatedMsg)
+		if !ok || created.err != nil {
+			t.Fatalf("expected threadCreatedMsg from /new, got %#v", res)
+		}
+		if !m.threadView.ComposerEmpty() {
+			t.Fatal("expected composer cleared after /new")
+		}
+		if len(fb.createdCWDs) != 1 || fb.createdCWDs[0] != "/work/waypoint" {
+			t.Fatalf("expected /new to create thread in focused workspace /work/waypoint, got %#v", fb.createdCWDs)
+		}
+		if len(fb.submitted) != 0 {
+			t.Fatalf("expected no Submit call for /new, got %#v", fb.submitted)
+		}
+	})
+
+	for _, cmdStr := range []string{"/quit", "/exit"} {
+		t.Run("quit_"+cmdStr, func(t *testing.T) {
+			m, fb := setup(t)
+			defer m.Close()
+
+			res := submitText(t, m, cmdStr)
+			if _, ok := res.(tea.QuitMsg); !ok {
+				t.Fatalf("expected tea.QuitMsg from %s, got %#v", cmdStr, res)
+			}
+			if len(fb.submitted) != 0 {
+				t.Fatalf("expected no Submit call for %s, got %#v", cmdStr, fb.submitted)
+			}
+		})
+	}
+
+	t.Run("unknown_command_not_submitted", func(t *testing.T) {
+		m, fb := setup(t)
+		defer m.Close()
+
+		submitText(t, m, "/foo bar")
+		if len(fb.submitted) != 0 {
+			t.Fatalf("expected unknown command not to call Submit, got %#v", fb.submitted)
+		}
+		if !m.threadView.ComposerEmpty() {
+			t.Fatal("expected composer cleared after unknown slash command")
+		}
+		if !strings.Contains(m.store.Notice, "Unknown command /foo") {
+			t.Fatalf("expected quiet unknown-command notice, got %q", m.store.Notice)
+		}
+		if m.store.NoticeRole != theme.RoleQuiet {
+			t.Fatalf("expected RoleQuiet for unknown command notice, got %v", m.store.NoticeRole)
+		}
+		plain := ansi.Strip(m.View().Content)
+		if !strings.Contains(plain, "Unknown command /foo") {
+			t.Fatalf("expected notice visible on status line:\n%s", plain)
+		}
+	})
+
+	t.Run("skill_invocation_still_submits", func(t *testing.T) {
+		m, fb := setup(t)
+		defer m.Close()
+
+		res := submitText(t, m, "/skill:foo check tests")
+		sr, ok := res.(submitResultMsg)
+		if !ok || sr.err != nil {
+			t.Fatalf("expected submitResultMsg for /skill:foo, got %#v", res)
+		}
+		if len(fb.submitted) != 1 || fb.submitted[0].Text != "/skill:foo check tests" {
+			t.Fatalf("expected /skill:foo submitted to backend, got %#v", fb.submitted)
+		}
+	})
+}

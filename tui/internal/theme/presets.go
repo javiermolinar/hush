@@ -1,0 +1,143 @@
+package theme
+
+// Presets mirrors Hush's built-in dark/light foreground theme sets.
+var Presets = [...]NamedTheme{
+	{Name: "panther", Colors: Colors{
+		RoleControl:       RGB(0xe0d9f7),
+		RoleQuiet:         RGB(0xa59ab8),
+		RoleAccent:        RGB(0xb3a0ff),
+		RoleLink:          RGB(0x8ee2ee),
+		RoleSuccess:       RGB(0x8ee8b1),
+		RoleWarning:       RGB(0xffcf82),
+		RoleError:         RGB(0xffa3bc),
+		RoleSyntaxKeyword: RGB(0xf8a0df),
+		RoleSyntaxLiteral: RGB(0xc4f393),
+		RoleSyntaxComment: RGB(0xa59ab8),
+	}, Light: Colors{
+		RoleControl:       RGB(0x443d56),
+		RoleQuiet:         RGB(0x6d627e),
+		RoleAccent:        RGB(0x705bb3),
+		RoleLink:          RGB(0x14747f),
+		RoleSuccess:       RGB(0x147949),
+		RoleWarning:       RGB(0x8d6100),
+		RoleError:         RGB(0xa24f69),
+		RoleSyntaxKeyword: RGB(0x9d4d89),
+		RoleSyntaxLiteral: RGB(0x4d750d),
+		RoleSyntaxComment: RGB(0x6d627e),
+	}},
+	{Name: "gruvbox", Colors: Colors{
+		RoleControl:       RGB(0xebdbb2),
+		RoleQuiet:         RGB(0xa89984),
+		RoleAccent:        RGB(0xfabd2f),
+		RoleLink:          RGB(0x83a598),
+		RoleSuccess:       RGB(0xb8bb26),
+		RoleWarning:       RGB(0xfe8019),
+		RoleError:         RGB(0xff565e),
+		RoleSyntaxKeyword: RGB(0xd3869b),
+		RoleSyntaxLiteral: RGB(0x8ec07c),
+		RoleSyntaxComment: RGB(0xa89984),
+	}, Light: Colors{
+		RoleControl:       RGB(0x3c3836),
+		RoleQuiet:         RGB(0x75685d),
+		RoleAccent:        RGB(0x995c00),
+		RoleLink:          RGB(0x076678),
+		RoleSuccess:       RGB(0x726d00),
+		RoleWarning:       RGB(0xba3f00),
+		RoleError:         RGB(0x9d0006),
+		RoleSyntaxKeyword: RGB(0x8f3f71),
+		RoleSyntaxLiteral: RGB(0x3d7654),
+		RoleSyntaxComment: RGB(0x75685d),
+	}},
+	{Name: "rose-pine", Colors: Colors{
+		RoleControl:       RGB(0xe0def4),
+		RoleQuiet:         RGB(0x908caa),
+		RoleAccent:        RGB(0xebbcba),
+		RoleLink:          RGB(0x65a7c3),
+		RoleSuccess:       RGB(0x9ccfd8),
+		RoleWarning:       RGB(0xf6c177),
+		RoleError:         RGB(0xeb6f92),
+		RoleSyntaxKeyword: RGB(0xc4a7e7),
+		RoleSyntaxLiteral: RGB(0xf6c177),
+		RoleSyntaxComment: RGB(0x908caa),
+	}, Light: rosePineDawn},
+	{Name: "rose-pine-moon", Colors: Colors{
+		RoleControl:       RGB(0xe0def4),
+		RoleQuiet:         RGB(0x908caa),
+		RoleAccent:        RGB(0xc4a7e7),
+		RoleLink:          RGB(0x58a8ca),
+		RoleSuccess:       RGB(0x9ccfd8),
+		RoleWarning:       RGB(0xf6c177),
+		RoleError:         RGB(0xeb6f92),
+		RoleSyntaxKeyword: RGB(0xea9a97),
+		RoleSyntaxLiteral: RGB(0xf6c177),
+		RoleSyntaxComment: RGB(0x908caa),
+	}, Light: rosePineDawn},
+	{Name: "keanu", Colors: Colors{
+		RoleControl:       RGB(0xc2f4cc),
+		RoleQuiet:         RGB(0x88b699),
+		RoleAccent:        RGB(0x63f57a),
+		RoleLink:          RGB(0x63ebe0),
+		RoleSuccess:       RGB(0xb4f477),
+		RoleWarning:       RGB(0xead879),
+		RoleError:         RGB(0xff9392),
+		RoleSyntaxKeyword: RGB(0xd5f97a),
+		RoleSyntaxLiteral: RGB(0x89ebad),
+		RoleSyntaxComment: RGB(0x77b497),
+	}, Light: Colors{
+		RoleControl:       RGB(0x1c4929),
+		RoleQuiet:         RGB(0x447056),
+		RoleAccent:        RGB(0x007b00),
+		RoleLink:          RGB(0x00776f),
+		RoleSuccess:       RGB(0x4c6600),
+		RoleWarning:       RGB(0x7b6900),
+		RoleError:         RGB(0xad4a4c),
+		RoleSyntaxKeyword: RGB(0x5e7111),
+		RoleSyntaxLiteral: RGB(0x00662c),
+		RoleSyntaxComment: RGB(0x367258),
+	}},
+	{Name: "kitt", Colors: Colors{
+		RoleControl:       RGB(0xf5e1dc),
+		RoleQuiet:         RGB(0xb2a099),
+		RoleAccent:        RGB(0xff5b5a),
+		RoleLink:          RGB(0xffa33c),
+		RoleSuccess:       RGB(0xbed88a),
+		RoleWarning:       RGB(0xffca77),
+		RoleError:         RGB(0xff918e),
+		RoleSyntaxKeyword: RGB(0xffa19b),
+		RoleSyntaxLiteral: RGB(0xffbf87),
+		RoleSyntaxComment: RGB(0xb2a099),
+	}, Light: Colors{
+		RoleControl:       RGB(0x4d3d39),
+		RoleQuiet:         RGB(0x73635d),
+		RoleAccent:        RGB(0xcb242f),
+		RoleLink:          RGB(0x874000),
+		RoleSuccess:       RGB(0x5b7124),
+		RoleWarning:       RGB(0x906000),
+		RoleError:         RGB(0x9f5360),
+		RoleSyntaxKeyword: RGB(0xa5504d),
+		RoleSyntaxLiteral: RGB(0x935e1f),
+		RoleSyntaxComment: RGB(0x73635d),
+	}},
+}
+
+var rosePineDawn = Colors{
+	RoleControl:       RGB(0x464261),
+	RoleQuiet:         RGB(0x68637c),
+	RoleAccent:        RGB(0x76528c),
+	RoleLink:          RGB(0x286983),
+	RoleSuccess:       RGB(0x276853),
+	RoleWarning:       RGB(0x88580d),
+	RoleError:         RGB(0x983e54),
+	RoleSyntaxKeyword: RGB(0x994a48),
+	RoleSyntaxLiteral: RGB(0x88580d),
+	RoleSyntaxComment: RGB(0x68637c),
+}
+
+func Preset(name string) (NamedTheme, bool) {
+	for _, t := range Presets {
+		if t.Name == name {
+			return t, true
+		}
+	}
+	return NamedTheme{}, false
+}

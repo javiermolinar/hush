@@ -1,0 +1,876 @@
+package v2
+
+import (
+	"context"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"charm.land/bubbles/v2/key"
+	tea "charm.land/bubbletea/v2"
+	"github.com/javiermolinar/hush/sdk"
+	"github.com/javiermolinar/hush/tui/internal/text"
+	"github.com/javiermolinar/hush/tui/internal/theme"
+)
+
+// LayoutMode classifies terminal width into wide (fixed left rail), narrow
+// (strip + drawer), and tiny (compact breadcrumb + full-width drawer).
+type LayoutMode uint8
+
+const (
+	LayoutWide LayoutMode = iota
+	LayoutNarrow
+	LayoutTiny
+)
+
+const (
+	WideMinCols   = 130
+	NarrowMinCols = 60
+	MinCols       = 12
+	MinRows       = 4
+)
+
+func LayoutForWidth(width int) LayoutMode {
+	switch {
+	case width >= WideMinCols:
+		return LayoutWide
+	case width >= NarrowMinCols:
+		return LayoutNarrow
+	default:
+		return LayoutTiny
+	}
+}
+
+// FocusZone identifies whether keyboard input targets the composer or the rail.
+type FocusZone uint8
+
+const (
+	FocusComposer FocusZone = iota
+	FocusRail
+)
+
+// FillMode controls background surface fills (auto, on, off).
+type FillMode = theme.FillMode
+
+const (
+	FillAuto = theme.FillAuto
+	FillOn   = theme.FillOn
+	FillOff  = theme.FillOff
+)
+
+// Options configures the v2 TUI root model.
+type Options struct {
+	ThreadID  sdk.ID
+	CWD       string
+	ThemeName string
+	Fills     FillMode
+	RailKey   string // key to move focus from empty composer to rail (default "tab")
+}
+
+// Model is the root Bubble Tea v2 model owning terminal size, layout mode,
+// focus zone, single state store, and backend watch leases.
+type Model struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	backend Backend
+	opts    Options
+
+	width  int
+	height int
+	layout LayoutMode
+	focus  FocusZone
+
+	palette     theme.Palette
+	activeTheme theme.NamedTheme
+	fills       theme.FillMode
+
+	store      *Store
+	rail       RailModel
+	threadView ThreadViewModel
+	cKeys      ComposerKeys
+	rKeys      RailKeys
+
+	showHelp bool
+	now      time.Time
+
+	nextToken  uint64
+	dirSeq     uint64
+	dirWatch   watchLease[sdk.ThreadDirectoryUpdate]
+	dirWatchID []sdk.ID
+	threadFeed watchLease[sdk.StateUpdate]
+	gitFeed    watchLease[sdk.GitDiffUpdate]
+	introFeed  watchLease[sdk.IntroUpdate]
+}
+
+// New constructs a v2 root model connected to backend.
+func New(ctx context.Context, backend Backend, opts Options) *Model {
+	life, cancel := context.WithCancel(ctx)
+	activeTheme := theme.ResolveNamed(opts.ThemeName)
+	fills := theme.ResolveSavedFills(opts.Fills)
+
+	pal := theme.Palette{
+		NoColor:   os.Getenv("NO_COLOR") != "",
+		TrueColor: true,
+	}
+	pal.Refresh(activeTheme, fills)
+
+	cKeys := DefaultComposerKeys(opts.RailKey)
+	rKeys := DefaultRailKeys()
+
+	m := &Model{
+		ctx:         life,
+		cancel:      cancel,
+		backend:     backend,
+		opts:        opts,
+		width:       140,
+		height:      40,
+		layout:      LayoutWide,
+		focus:       FocusComposer,
+		palette:     pal,
+		activeTheme: activeTheme,
+		fills:       fills,
+		store:       NewStore(opts.CWD),
+		rail:        NewRailModel(rKeys),
+		threadView:  NewThreadViewModel(cKeys, rKeys, &pal),
+		cKeys:       cKeys,
+		rKeys:       rKeys,
+		now:         time.Now(),
+	}
+	m.applySize()
+	return m
+}
+
+func (m *Model) Close() {
+	m.stopAllWatches()
+	if m.cancel != nil {
+		m.cancel()
+	}
+}
+
+// Run executes the interactive Bubble Tea v2 program until exit.
+func (m *Model) Run() error {
+	defer m.Close()
+	p := tea.NewProgram(m)
+	_, err := p.Run()
+	return err
+}
+
+func (m *Model) Layout() LayoutMode { return m.layout }
+func (m *Model) Focus() FocusZone   { return m.focus }
+func (m *Model) Store() *Store      { return m.store }
+
+func (m *Model) allocToken() uint64 {
+	m.nextToken++
+	return m.nextToken
+}
+
+func (m *Model) stopAllWatches() {
+	m.dirWatch.stop()
+	m.threadFeed.stop()
+	m.gitFeed.stop()
+	m.introFeed.stop()
+}
+
+func (m *Model) Init() tea.Cmd {
+	cmds := []tea.Cmd{
+		theme.TerminalQueries(),
+		m.helloCmd(),
+		m.loadDirectoryCmd(),
+		m.startIntroWatch(sdk.IntroScope{CWD: m.opts.CWD}),
+		tickEverySecond(),
+		dirRefreshEvery(),
+	}
+	if m.opts.ThreadID.Valid() {
+		cmds = append(cmds, m.switchThread(m.opts.ThreadID))
+	} else if m.opts.CWD != "" {
+		cmds = append(cmds, m.startGitDiffWatch("", m.opts.CWD))
+	}
+	return tea.Batch(cmds...)
+}
+
+func tickEverySecond() tea.Cmd {
+	return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tickMsg{now: t} })
+}
+
+func dirRefreshEvery() tea.Cmd {
+	return tea.Tick(15*time.Second, func(time.Time) tea.Msg { return dirRefreshTickMsg{} })
+}
+
+func (m *Model) helloCmd() tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	return func() tea.Msg {
+		if b == nil {
+			return nil
+		}
+		h, err := b.Hello(ctx)
+		return helloMsg{hello: h, err: err}
+	}
+}
+
+func (m *Model) loadDirectoryCmd() tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	m.dirSeq++
+	seq := m.dirSeq
+	return func() tea.Msg {
+		if b == nil {
+			return nil
+		}
+		var allRows []sdk.ThreadDirectoryRow
+		var allWS []*sdk.ThreadWorkspace
+		cursor := ""
+		// Fetch up to 2 pages (200 threads) across all workspaces.
+		for range 2 {
+			page, err := b.ListThreadDirectory(ctx, sdk.ThreadDirectoryOptions{
+				Limit:  100,
+				Cursor: cursor,
+			})
+			if err != nil {
+				if len(allRows) > 0 {
+					break
+				}
+				return dirLoadedMsg{seq: seq, err: err}
+			}
+			allRows = append(allRows, page.Threads...)
+			if len(page.Workspaces) == len(page.Threads) {
+				allWS = append(allWS, page.Workspaces...)
+			} else {
+				for range page.Threads {
+					allWS = append(allWS, nil)
+				}
+			}
+			if page.NextCursor == nil || *page.NextCursor == "" || page.Indexing {
+				break
+			}
+			cursor = *page.NextCursor
+		}
+		return dirLoadedMsg{seq: seq, threads: allRows, workspaces: allWS}
+	}
+}
+
+func (m *Model) syncDirectoryWatch() tea.Cmd {
+	if m.backend == nil {
+		return nil
+	}
+	ids := m.store.WatchableThreadIDs()
+	if len(ids) == 0 {
+		m.dirWatch.stop()
+		m.dirWatchID = nil
+		return nil
+	}
+	if slices.Equal(ids, m.dirWatchID) && m.dirWatch.ch != nil {
+		return nil
+	}
+	m.dirWatch.stop()
+	wctx, cancel := context.WithCancel(m.ctx)
+	tok := m.allocToken()
+	ch := m.backend.WatchThreadDirectory(wctx, ids)
+	m.dirWatch = watchLease[sdk.ThreadDirectoryUpdate]{token: tok, cancel: cancel, ch: ch}
+	m.dirWatchID = slices.Clone(ids)
+	return nextFromChan(wctx, tok, ch,
+		func(t uint64, u sdk.ThreadDirectoryUpdate) tea.Msg { return dirWatchMsg{token: t, update: u} },
+		func(t uint64) tea.Msg { return dirWatchClosedMsg{token: t} },
+	)
+}
+
+func (m *Model) switchThread(id sdk.ID) tea.Cmd {
+	if !id.Valid() {
+		return nil
+	}
+	m.store.SetActiveThread(id)
+	m.store.Notice = ""
+	m.rail.Sync(m.store)
+	m.rail.FocusActiveThread(id)
+
+	var cmds []tea.Cmd
+	if m.backend != nil {
+		// 1. Live thread state watch.
+		m.threadFeed.stop()
+		wctx, cancel := context.WithCancel(m.ctx)
+		tok := m.allocToken()
+		ch := m.backend.Watch(wctx, id, sdk.Window{Min: 50, Max: 100})
+		m.threadFeed = watchLease[sdk.StateUpdate]{token: tok, cancel: cancel, ch: ch}
+		cmds = append(cmds, nextFromChan(wctx, tok, ch,
+			func(t uint64, u sdk.StateUpdate) tea.Msg {
+				return threadStateMsg{token: t, threadID: id, update: u}
+			},
+			func(t uint64) tea.Msg { return threadStateClosedMsg{token: t} },
+		))
+
+		// 2. Backfill initial history page if needed.
+		m.store.HistoryLoading = true
+		hTok := tok
+		b := m.backend
+		cmds = append(cmds, func() tea.Msg {
+			page, err := b.History(wctx, id, sdk.Before(nil), 100)
+			return historyLoadedMsg{token: hTok, threadID: id, page: page, err: err}
+		})
+
+		// 3. Git diff watch for active thread checkout.
+		cmds = append(cmds, m.startGitDiffWatch(id, ""))
+
+		// 4. Intro watch scoped to active thread (context meter + title + uptime).
+		cmds = append(cmds, m.startIntroWatch(sdk.IntroScope{ThreadID: id}))
+
+		// 5. Refresh directory watch list so active workspace threads are tracked.
+		cmds = append(cmds, m.syncDirectoryWatch())
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m *Model) startGitDiffWatch(threadID sdk.ID, cwd string) tea.Cmd {
+	if m.backend == nil {
+		return nil
+	}
+	m.gitFeed.stop()
+	wctx, cancel := context.WithCancel(m.ctx)
+	tok := m.allocToken()
+	var ch <-chan sdk.GitDiffUpdate
+	if threadID.Valid() {
+		ch = m.backend.WatchGitDiff(wctx, threadID)
+	} else if cwd != "" {
+		ch = m.backend.WatchGitDiffAt(wctx, cwd)
+	} else {
+		cancel()
+		return nil
+	}
+	m.gitFeed = watchLease[sdk.GitDiffUpdate]{token: tok, cancel: cancel, ch: ch}
+	return nextFromChan(wctx, tok, ch,
+		func(t uint64, u sdk.GitDiffUpdate) tea.Msg { return gitDiffMsg{token: t, update: u} },
+		func(t uint64) tea.Msg { return gitDiffClosedMsg{token: t} },
+	)
+}
+
+func (m *Model) startIntroWatch(scope sdk.IntroScope) tea.Cmd {
+	if m.backend == nil {
+		return nil
+	}
+	m.introFeed.stop()
+	wctx, cancel := context.WithCancel(m.ctx)
+	tok := m.allocToken()
+	ch := m.backend.WatchIntro(wctx, scope)
+	m.introFeed = watchLease[sdk.IntroUpdate]{token: tok, cancel: cancel, ch: ch}
+	return nextFromChan(wctx, tok, ch,
+		func(t uint64, u sdk.IntroUpdate) tea.Msg { return introMsg{token: t, update: u} },
+		func(t uint64) tea.Msg { return introClosedMsg{token: t} },
+	)
+}
+
+func (m *Model) createThreadCmd(wsID, cwd, autoSubmit string) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	if cwd == "" {
+		if ws := m.store.WorkspaceByID(wsID); ws != nil && ws.CWD != "" {
+			cwd = ws.CWD
+		} else {
+			cwd = m.opts.CWD
+		}
+	}
+	return func() tea.Msg {
+		if b == nil {
+			return nil
+		}
+		row, err := b.CreateThread(ctx, sdk.ThreadCreation{CWD: cwd})
+		if err != nil {
+			// Fallback to core thread.new if threadDirectory:2 is unavailable.
+			th, err2 := b.NewThread(ctx, sdk.NewThread{CWD: cwd})
+			if err2 != nil {
+				return threadCreatedMsg{workspaceID: wsID, cwd: cwd, err: err}
+			}
+			row = sdk.ThreadDirectoryRow{
+				ID:       th.ID,
+				Status:   "idle",
+				Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: cwd},
+			}
+		}
+		return threadCreatedMsg{row: row, workspaceID: wsID, cwd: cwd, autoSubmit: autoSubmit}
+	}
+}
+
+func (m *Model) submitCmd(threadID sdk.ID, prompt string, followUp bool) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	mode := sdk.Steer
+	if followUp {
+		mode = sdk.FollowUp
+	}
+	reqID := newRequestID()
+	return func() tea.Msg {
+		if b == nil {
+			return nil
+		}
+		rec, err := b.Submit(ctx, sdk.Input{
+			ThreadID:  threadID,
+			RequestID: reqID,
+			Text:      prompt,
+			WhenBusy:  mode,
+		})
+		return submitResultMsg{threadID: threadID, receipt: rec, err: err}
+	}
+}
+
+func (m *Model) abortCmd(threadID sdk.ID) tea.Cmd {
+	b := m.backend
+	ctx := m.ctx
+	return func() tea.Msg {
+		if b == nil {
+			return nil
+		}
+		return abortResultMsg{threadID: threadID, err: b.Abort(ctx, threadID)}
+	}
+}
+
+func (m *Model) applySize() {
+	m.layout = LayoutForWidth(m.width)
+	mainW := m.mainWidth()
+	m.threadView.SetSize(mainW, m.height)
+}
+
+func (m *Model) mainWidth() int {
+	if m.layout == LayoutWide {
+		return max(1, m.width-RailWidth-1)
+	}
+	return max(1, m.width)
+}
+
+func (m *Model) visibleRailWidth() int {
+	if m.layout == LayoutWide {
+		return RailWidth
+	}
+	if m.focus == FocusRail {
+		if m.layout == LayoutTiny {
+			return m.width
+		}
+		return min(RailWidth, m.width)
+	}
+	return 0
+}
+
+func (m *Model) setFocus(zone FocusZone) tea.Cmd {
+	m.focus = zone
+	if zone == FocusRail {
+		m.rail.Sync(m.store)
+		return m.threadView.SetFocused(false)
+	}
+	return m.threadView.SetFocused(true)
+}
+
+func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	// 1. Terminal color / OSC messages.
+	if handled, cmd := m.palette.HandleTerminalMsg(msg, m.activeTheme, m.fills); handled {
+		m.threadView.SyncTheme(&m.palette)
+		return m, cmd
+	}
+
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		m.applySize()
+		return m, nil
+
+	case tickMsg:
+		m.now = msg.now
+		return m, tickEverySecond()
+
+	case dirRefreshTickMsg:
+		return m, tea.Batch(m.loadDirectoryCmd(), dirRefreshEvery())
+
+	// Server edge events -> Store.
+	case helloMsg:
+		m.store.ApplyHello(msg.hello, msg.err)
+		return m, nil
+
+	case dirLoadedMsg:
+		if msg.seq != m.dirSeq {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.store.Notice = "Directory: " + text.OneLine(msg.err.Error())
+			m.store.NoticeRole = theme.RoleWarning
+			return m, nil
+		}
+		m.store.ApplyDirectory(msg.threads, msg.workspaces)
+		m.rail.Sync(m.store)
+		var cmds []tea.Cmd
+		if !m.store.ActiveThreadID.Valid() {
+			if id := m.store.DefaultThreadChoice(); id.Valid() {
+				cmds = append(cmds, m.switchThread(id))
+			}
+		} else {
+			cmds = append(cmds, m.syncDirectoryWatch())
+		}
+		return m, tea.Batch(cmds...)
+
+	case dirWatchMsg:
+		if msg.token != m.dirWatch.token {
+			return m, nil
+		}
+		if msg.update.Err == nil {
+			m.store.ApplyDirectoryWatch(msg.update.Report)
+			m.rail.Sync(m.store)
+		}
+		return m, nextFromChan(m.ctx, msg.token, m.dirWatch.ch,
+			func(t uint64, u sdk.ThreadDirectoryUpdate) tea.Msg { return dirWatchMsg{token: t, update: u} },
+			func(t uint64) tea.Msg { return dirWatchClosedMsg{token: t} },
+		)
+
+	case dirWatchClosedMsg:
+		if msg.token == m.dirWatch.token {
+			m.dirWatch.ch = nil
+		}
+		return m, nil
+
+	case threadStateMsg:
+		if msg.token != m.threadFeed.token {
+			return m, nil
+		}
+		if msg.update.Err != nil {
+			m.store.ConnectErr = text.OneLine(msg.update.Err.Error())
+		} else {
+			m.store.ApplySnapshot(msg.update.Snapshot, m.now)
+			m.rail.Sync(m.store)
+		}
+		return m, nextFromChan(m.ctx, msg.token, m.threadFeed.ch,
+			func(t uint64, u sdk.StateUpdate) tea.Msg {
+				return threadStateMsg{token: t, threadID: msg.threadID, update: u}
+			},
+			func(t uint64) tea.Msg { return threadStateClosedMsg{token: t} },
+		)
+
+	case threadStateClosedMsg:
+		if msg.token == m.threadFeed.token {
+			m.threadFeed.ch = nil
+		}
+		return m, nil
+
+	case historyLoadedMsg:
+		if msg.token != m.threadFeed.token {
+			return m, nil
+		}
+		if msg.err == nil {
+			m.store.ApplyHistory(msg.threadID, msg.page)
+		} else {
+			m.store.HistoryLoading = false
+		}
+		return m, nil
+
+	case gitDiffMsg:
+		if msg.token != m.gitFeed.token {
+			return m, nil
+		}
+		m.store.ApplyGitDiff(msg.update)
+		return m, nextFromChan(m.ctx, msg.token, m.gitFeed.ch,
+			func(t uint64, u sdk.GitDiffUpdate) tea.Msg { return gitDiffMsg{token: t, update: u} },
+			func(t uint64) tea.Msg { return gitDiffClosedMsg{token: t} },
+		)
+
+	case gitDiffClosedMsg:
+		if msg.token == m.gitFeed.token {
+			m.gitFeed.ch = nil
+		}
+		return m, nil
+
+	case introMsg:
+		if msg.token != m.introFeed.token {
+			return m, nil
+		}
+		if msg.update.Err == nil {
+			m.store.ApplyIntro(msg.update.Report)
+		}
+		return m, nextFromChan(m.ctx, msg.token, m.introFeed.ch,
+			func(t uint64, u sdk.IntroUpdate) tea.Msg { return introMsg{token: t, update: u} },
+			func(t uint64) tea.Msg { return introClosedMsg{token: t} },
+		)
+
+	case introClosedMsg:
+		if msg.token == m.introFeed.token {
+			m.introFeed.ch = nil
+		}
+		return m, nil
+
+	case threadCreatedMsg:
+		if msg.err != nil {
+			m.store.Notice = "New thread failed: " + text.OneLine(msg.err.Error())
+			m.store.NoticeRole = theme.RoleError
+			return m, nil
+		}
+		m.store.AddCreatedThread(msg.row, msg.workspaceID, msg.cwd)
+		cmds := []tea.Cmd{
+			m.switchThread(msg.row.ID),
+			m.setFocus(FocusComposer),
+			m.loadDirectoryCmd(),
+		}
+		if msg.autoSubmit != "" {
+			cmds = append(cmds, m.submitCmd(msg.row.ID, msg.autoSubmit, false))
+		}
+		return m, tea.Batch(cmds...)
+
+	case submitResultMsg:
+		if msg.err != nil {
+			m.store.Notice = "Submit failed: " + text.OneLine(msg.err.Error())
+			m.store.NoticeRole = theme.RoleError
+		} else {
+			m.store.Notice = ""
+		}
+		return m, nil
+
+	case abortResultMsg:
+		if msg.err != nil {
+			m.store.Notice = "Stop failed: " + text.OneLine(msg.err.Error())
+			m.store.NoticeRole = theme.RoleWarning
+		} else {
+			m.store.Notice = ""
+		}
+		return m, nil
+
+	// Child-to-root intents.
+	case FocusRailMsg:
+		return m, m.setFocus(FocusRail)
+
+	case FocusComposerMsg:
+		return m, m.setFocus(FocusComposer)
+
+	case SwitchThreadMsg:
+		return m, tea.Batch(m.switchThread(msg.ThreadID), m.setFocus(FocusComposer))
+
+	case ExpandWorkspaceMsg:
+		if msg.Expanded {
+			m.store.ExpandedWorkspaceID = msg.WorkspaceID
+			m.store.ExpandedWorkspaceCollapsed = false
+		} else if m.store.ExpandedWorkspaceID == msg.WorkspaceID {
+			m.store.ExpandedWorkspaceID = ""
+			m.store.ExpandedWorkspaceCollapsed = true
+		}
+		m.rail.Sync(m.store)
+		return m, m.syncDirectoryWatch()
+
+	case ToggleShowAllThreadsMsg:
+		m.store.ShowAllThreadsWorkspace[msg.WorkspaceID] = !m.store.ShowAllThreadsWorkspace[msg.WorkspaceID]
+		m.rail.Sync(m.store)
+		return m, nil
+
+	case ToggleWorkspacesSectionMsg:
+		m.store.WorkspacesSectionCollapsed = !m.store.WorkspacesSectionCollapsed
+		m.rail.Sync(m.store)
+		return m, nil
+
+	case CreateThreadMsg:
+		m.store.Notice = "Creating thread…"
+		m.store.NoticeRole = theme.RoleQuiet
+		return m, m.createThreadCmd(msg.WorkspaceID, msg.CWD, "")
+
+	case SubmitPromptMsg:
+		m.store.Notice = ""
+		if !m.store.ActiveThreadID.Valid() {
+			ws := m.rail.SelectedWorkspace(m.store)
+			wsID, cwd := "", m.opts.CWD
+			if ws != nil {
+				wsID, cwd = ws.ID, ws.CWD
+			}
+			return m, m.createThreadCmd(wsID, cwd, msg.Text)
+		}
+		return m, m.submitCmd(m.store.ActiveThreadID, msg.Text, msg.FollowUp)
+
+	case SlashCommandMsg:
+		switch msg.Command {
+		case "/commands", "/hotkeys", "/help":
+			m.showHelp = true
+			m.store.Notice = ""
+			return m, nil
+		case "/new":
+			wsID, cwd := "", m.opts.CWD
+			if ws := m.store.WorkspaceByID(m.store.FocusedWorkspaceID); ws != nil {
+				wsID, cwd = ws.ID, ws.CWD
+			}
+			m.store.Notice = "Creating thread…"
+			m.store.NoticeRole = theme.RoleQuiet
+			return m, m.createThreadCmd(wsID, cwd, "")
+		case "/quit", "/exit":
+			return m, tea.Quit
+		default:
+			label := text.Truncate(text.OneLine(msg.Raw), 32)
+			m.store.Notice = "Unknown command " + label + " — press ? for available keys"
+			m.store.NoticeRole = theme.RoleQuiet
+			return m, nil
+		}
+
+	case AbortThreadMsg:
+		if m.store.ActiveThreadID.Valid() {
+			return m, m.abortCmd(m.store.ActiveThreadID)
+		}
+		return m, nil
+
+	case ToggleHelpMsg:
+		m.showHelp = !m.showHelp
+		if m.showHelp {
+			m.store.Notice = ""
+		}
+		return m, nil
+
+	// Mouse routing: rail column scrolls & clicks independently of focus zone.
+	case tea.MouseWheelMsg:
+		mouse := msg.Mouse()
+		railW := m.visibleRailWidth()
+		if railW > 0 && mouse.X < railW {
+			delta := 3
+			if mouse.Button == tea.MouseWheelUp {
+				delta = -3
+			}
+			m.rail.ScrollBy(delta)
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.threadView, cmd = m.threadView.Update(msg, m.store, m.focus == FocusComposer)
+		return m, cmd
+
+	case tea.MouseClickMsg:
+		mouse := msg.Mouse()
+		if mouse.Button != tea.MouseLeft {
+			return m, nil
+		}
+		railW := m.visibleRailWidth()
+		if railW > 0 && mouse.X < railW {
+			cmd := m.rail.HandleClick(mouse.X, mouse.Y, railW, m.store)
+			return m, cmd
+		}
+		if m.focus == FocusRail {
+			return m, m.setFocus(FocusComposer)
+		}
+		return m, nil
+
+	// Global keyboard handling before delegating to focused child.
+	case tea.KeyPressMsg:
+		if key.Matches(msg, m.cKeys.Quit) {
+			return m, tea.Quit
+		}
+		if msg.String() == "ctrl+d" && m.focus == FocusComposer && m.threadView.ComposerEmpty() {
+			return m, tea.Quit
+		}
+		if m.showHelp {
+			if msg.String() == "esc" || msg.String() == "?" {
+				m.showHelp = false
+			}
+			return m, nil
+		}
+		if key.Matches(msg, m.cKeys.NewThread) {
+			ws := m.rail.SelectedWorkspace(m.store)
+			wsID, cwd := "", m.opts.CWD
+			if ws != nil {
+				wsID, cwd = ws.ID, ws.CWD
+			}
+			return m, m.createThreadCmd(wsID, cwd, "")
+		}
+	}
+
+	// Delegate to focused child model.
+	if m.focus == FocusRail {
+		var cmd tea.Cmd
+		m.rail, cmd = m.rail.Update(msg, m.store)
+		return m, cmd
+	}
+	var cmd tea.Cmd
+	m.threadView, cmd = m.threadView.Update(msg, m.store, true)
+	return m, cmd
+}
+
+func (m *Model) View() tea.View {
+	var content string
+	switch {
+	case m.width < MinCols || m.height < MinRows:
+		content = m.renderTooSmall()
+	case m.layout == LayoutWide:
+		content = m.renderWide()
+	default:
+		content = m.renderCompact()
+	}
+	v := tea.NewView(content)
+	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
+	return v
+}
+
+func (m *Model) renderTooSmall() string {
+	msg := text.Truncate("Terminal too small for Hush", max(1, m.width))
+	return m.palette.Ink(theme.RoleQuiet, msg)
+}
+
+func (m *Model) renderWide() string {
+	railLines := m.rail.ViewLines(m.store, &m.palette, RailWidth, m.height, m.focus == FocusRail, m.now)
+	mainLines := m.threadView.ViewLines(m.store, &m.palette, m.focus, m.now, false)
+	if m.showHelp {
+		mainLines = overlayBottom(mainLines, m.threadView.RenderFullHelp(&m.palette, m.focus, m.mainWidth()))
+	}
+
+	div := m.palette.Ink(theme.RoleQuiet, "│")
+	rows := make([]string, m.height)
+	for y := range m.height {
+		rl := text.Spaces(RailWidth)
+		if y < len(railLines) {
+			rl = railLines[y]
+		}
+		ml := text.Spaces(m.mainWidth())
+		if y < len(mainLines) {
+			ml = mainLines[y]
+		}
+		rows[y] = rl + div + ml
+	}
+	return strings.Join(rows, "\n")
+}
+
+func (m *Model) renderCompact() string {
+	mainLines := m.threadView.ViewLines(m.store, &m.palette, m.focus, m.now, true)
+	// Phase 5 builds the full 2-line strip + dimmed drawer; in Phase 2, focusing
+	// the rail in narrow/tiny overlays the rail cleanly on the left so keyboard
+	// navigation already works at any terminal width.
+	rows := mainLines
+	if m.focus == FocusRail {
+		drawerW := min(RailWidth, m.width)
+		if m.layout == LayoutTiny {
+			drawerW = m.width
+		}
+		footerH := min(2, max(0, m.height-1))
+		railH := max(1, m.height-footerH)
+		railLines := m.rail.ViewLines(m.store, &m.palette, drawerW, railH, true, m.now)
+		div := m.palette.Ink(theme.RoleQuiet, "│")
+		rows = make([]string, m.height)
+		for y := range railH {
+			rl := railLines[y]
+			if drawerW >= m.width {
+				rows[y] = rl
+				continue
+			}
+			rem := m.width - drawerW - 1
+			ml := ""
+			if y < len(mainLines) {
+				ml = text.Fit(mainLines[y], rem)
+			}
+			rows[y] = rl + div + ml
+		}
+		if footerH == 2 {
+			rows[m.height-2] = m.threadView.RenderFooterRule(&m.palette, m.width)
+			rows[m.height-1] = m.threadView.RenderFooter(&m.palette, FocusRail, m.width)
+		} else if footerH == 1 {
+			rows[m.height-1] = m.threadView.RenderFooter(&m.palette, FocusRail, m.width)
+		}
+	}
+	if m.showHelp {
+		rows = overlayBottom(rows, m.threadView.RenderFullHelp(&m.palette, m.focus, m.width))
+	}
+	return strings.Join(rows, "\n")
+}
+
+func overlayBottom(base, panel []string) []string {
+	if len(panel) == 0 || len(base) == 0 {
+		return base
+	}
+	out := slices.Clone(base)
+	if len(panel) > len(out) {
+		panel = panel[len(panel)-len(out):]
+	}
+	start := len(out) - len(panel)
+	copy(out[start:], panel)
+	return out
+}

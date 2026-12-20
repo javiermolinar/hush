@@ -19,6 +19,7 @@ var rawPaint = regexp.MustCompile(`(?:#[[:xdigit:]]{6,8}\b|(?:\x1b\[|\x9b)[0-9;:
 func TestComponentStylesStayInTheme(t *testing.T) {
 	allowed := map[string]bool{
 		"color_roles.go": true, "theme.go": true, "theme_files.go": true, "theme_presets.go": true, "theme_intro.go": true,
+		"internal/theme/theme.go": true, "internal/theme/files.go": true, "internal/theme/presets.go": true, "internal/theme/styles.go": true, "internal/theme/terminal.go": true,
 		"image_pixels.go": true, // pixels and image IDs, not UI styling
 	}
 	styleImports := map[string]bool{"image/color": true, "charm.land/lipgloss/v2": true, "github.com/charmbracelet/lipgloss": true, "github.com/muesli/termenv": true}

@@ -1,0 +1,371 @@
+package markdown
+
+import (
+	"strconv"
+	"strings"
+
+	"github.com/charmbracelet/x/ansi"
+	"github.com/javiermolinar/hush/tui/internal/syntax"
+	"github.com/javiermolinar/hush/tui/internal/text"
+	"github.com/javiermolinar/hush/tui/internal/theme"
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
+	gfm "github.com/yuin/goldmark/extension"
+	table "github.com/yuin/goldmark/extension/ast"
+	gtext "github.com/yuin/goldmark/text"
+)
+
+var parser = goldmark.New(goldmark.WithExtensions(gfm.Table, gfm.Strikethrough, gfm.TaskList))
+
+// Renderer renders GFM Markdown and syntax-highlighted code blocks using a shared Palette.
+type Renderer struct {
+	Palette *theme.Palette
+}
+
+// Render lays out Markdown source to lines bounded by width cells.
+func (r Renderer) Render(source string, width int, quiet bool) []string {
+	if width <= 0 {
+		return nil
+	}
+	src := []byte(text.SafeText(source))
+	root := parser.Parser().Parse(gtext.NewReader(src))
+	d := doc{r: r, src: src, quiet: quiet}
+	return d.children(root, width)
+}
+
+// RenderCode lays out a framed syntax-highlighted code block.
+func (r Renderer) RenderCode(source, lang string, width int, copyLabel bool) []string {
+	if width <= 0 {
+		return nil
+	}
+	d := doc{r: r}
+	lines := strings.Split(strings.TrimSuffix(text.SafeText(source), "\n"), "\n")
+	return d.code(lines, strings.ToLower(lang), width, copyLabel)
+}
+
+type doc struct {
+	r     Renderer
+	src   []byte
+	quiet bool
+}
+
+func (d *doc) ink(role theme.Role, s string) string {
+	if d.r.Palette == nil {
+		return s
+	}
+	return d.r.Palette.Ink(role, s)
+}
+
+func (d *doc) meta(s string) string {
+	if d.quiet {
+		return s
+	}
+	return d.ink(theme.RoleQuiet, s)
+}
+
+func (d *doc) children(parent ast.Node, w int) []string {
+	var out []string
+	for n := parent.FirstChild(); n != nil; n = n.NextSibling() {
+		if rows := d.block(n, w); len(rows) > 0 {
+			if len(out) > 0 {
+				out = append(out, "")
+			}
+			out = append(out, rows...)
+		}
+	}
+	return out
+}
+
+func (d *doc) block(n ast.Node, w int) []string {
+	w = max(1, w)
+	switch v := n.(type) {
+	case *ast.ThematicBreak:
+		return []string{d.meta("· · ·")}
+	case *ast.Heading:
+		s := d.inline(n)
+		if !d.quiet {
+			s = d.ink(theme.RoleStrong, s)
+		}
+		return text.Wrap(s, w)
+	case *ast.Paragraph, *ast.TextBlock:
+		return text.Wrap(d.inline(n), w)
+	case *ast.FencedCodeBlock:
+		return d.code(d.codeSource(n), strings.ToLower(string(v.Language(d.src))), w, true)
+	case *ast.CodeBlock:
+		return d.code(d.codeSource(n), "", w, true)
+	case *ast.Blockquote:
+		if w < 4 {
+			return d.children(n, w)
+		}
+		rows := d.children(n, w-2)
+		for i, s := range rows {
+			rows[i] = d.meta("│ ") + s
+		}
+		return rows
+	case *ast.List:
+		var out []string
+		index := v.Start
+		for item := v.FirstChild(); item != nil; item = item.NextSibling() {
+			bullet := "• "
+			if v.IsOrdered() {
+				bullet = strconv.Itoa(index) + ". "
+				index++
+			}
+			if p := item.FirstChild(); p != nil {
+				if task, ok := p.FirstChild().(*table.TaskCheckBox); ok {
+					if task.IsChecked {
+						bullet = "✓ "
+					} else {
+						bullet = "☐ "
+					}
+				}
+			}
+			indent := text.Width(bullet)
+			if w-indent < 2 {
+				out = append(out, d.children(item, w)...)
+				continue
+			}
+			rows := d.children(item, w-indent)
+			for i, s := range rows {
+				if i == 0 {
+					out = append(out, d.meta(bullet)+s)
+				} else {
+					out = append(out, text.Spaces(indent)+s)
+				}
+			}
+		}
+		return out
+	case *table.Table:
+		return d.layoutTable(v, w)
+	case *ast.HTMLBlock:
+		var b strings.Builder
+		for i := 0; i < v.Lines().Len(); i++ {
+			line := v.Lines().At(i)
+			b.Write(line.Value(d.src))
+		}
+		s := strings.TrimSpace(b.String())
+		if strings.HasPrefix(s, "<!--") {
+			return nil
+		}
+		return text.Wrap(d.meta(s), w)
+	default:
+		return text.Wrap(d.inline(n), w)
+	}
+}
+
+func (d *doc) inline(n ast.Node) string {
+	var b strings.Builder
+	for c := n.FirstChild(); c != nil; c = c.NextSibling() {
+		s := ""
+		switch v := c.(type) {
+		case *ast.Text:
+			s = text.SafeText(string(v.Segment.Value(d.src)))
+			if v.HardLineBreak() {
+				s += "\n"
+			} else if v.SoftLineBreak() {
+				s += " "
+			}
+		case *ast.String:
+			s = text.SafeText(string(v.Value))
+		case *ast.CodeSpan:
+			s = strings.TrimSpace(strings.ReplaceAll(d.inline(v), "\n", " "))
+			if !d.quiet && s != "" && d.r.Palette != nil && d.r.Palette.SoftInk != "" {
+				s = theme.Surface(s, d.r.Palette.SoftInk)
+			}
+		case *ast.Link:
+			s = d.inline(v)
+			if !d.quiet {
+				s = d.ink(theme.RoleLink, s)
+			}
+		case *ast.Image:
+			s = "▣ " + d.inline(v)
+		case *ast.AutoLink:
+			s = text.SafeText(string(v.Label(d.src)))
+			if !d.quiet {
+				s = d.ink(theme.RoleLink, s)
+			}
+		case *ast.Emphasis:
+			s = d.inline(v)
+			if v.Level == 2 && !d.quiet {
+				s = d.ink(theme.RoleStrong, s)
+			}
+		case *table.Strikethrough:
+			s = d.inline(v)
+			if !d.quiet {
+				s = theme.StrikeInk.Paint(s)
+			}
+		case *table.TaskCheckBox:
+			continue
+		case *ast.RawHTML:
+			for i := 0; i < v.Segments.Len(); i++ {
+				seg := v.Segments.At(i)
+				s += text.SafeText(string(seg.Value(d.src)))
+			}
+			if strings.HasPrefix(s, "<!--") {
+				s = ""
+			} else {
+				s = d.meta(s)
+			}
+		default:
+			s = d.inline(c)
+		}
+		b.WriteString(s)
+	}
+	return b.String()
+}
+
+func (d *doc) layoutTable(n *table.Table, w int) []string {
+	var data [][]string
+	for row := n.FirstChild(); row != nil; row = row.NextSibling() {
+		var cells []string
+		for cell := row.FirstChild(); cell != nil; cell = cell.NextSibling() {
+			cells = append(cells, d.inline(cell))
+		}
+		data = append(data, cells)
+	}
+	if len(data) == 0 || len(data[0]) == 0 {
+		return nil
+	}
+	widths := make([]int, len(data[0]))
+	for _, r := range data {
+		for i, s := range r[:min(len(r), len(widths))] {
+			widths[i] = max(widths[i], text.Width(s))
+		}
+	}
+	need := 2 * (len(widths) - 1)
+	for _, col := range widths {
+		need += col
+	}
+	var out []string
+	if need > w {
+		for _, r := range data[1:] {
+			if len(r) == 0 {
+				continue
+			}
+			if len(out) > 0 {
+				out = append(out, "")
+			}
+			out = append(out, text.Wrap(r[0], w)...)
+			for j := 1; j < min(len(r), len(widths)); j++ {
+				out = append(out, text.Wrap(d.meta(data[0][j]+": ")+r[j], w)...)
+			}
+		}
+		if len(out) == 0 {
+			out = text.Wrap(strings.Join(data[0], " · "), w)
+		}
+		return out
+	}
+	for i, row := range data {
+		cells := make([]string, len(widths))
+		for j, v := range widths {
+			s := ""
+			if j < len(row) {
+				s = row[j]
+			}
+			cells[j] = text.Fit(s, v)
+		}
+		line := strings.TrimRight(strings.Join(cells, "  "), " ")
+		if i == 0 {
+			out = append(out, line, d.meta(strings.Repeat("─", need)))
+		} else {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func (d *doc) codeSource(n ast.Node) []string {
+	var rows []string
+	for i := 0; i < n.Lines().Len(); i++ {
+		seg := n.Lines().At(i)
+		rows = append(rows, strings.TrimSuffix(string(seg.Value(d.src)), "\n"))
+	}
+	return rows
+}
+
+func frameWidth(w, widest int) int { return min(w, max(40, ((widest+13)/10)*10)) }
+
+func (d *doc) code(source []string, lang string, w int, copyable bool) []string {
+	if len(source) == 0 {
+		source = []string{""}
+	}
+	widest := 0
+	for _, s := range source {
+		widest = max(widest, text.Width(s))
+	}
+	width := frameWidth(w, widest)
+	title := "── " + text.OneLine(lang)
+	if lang != "" {
+		title += " "
+	}
+	action := ""
+	if copyable && width >= 14 {
+		action = "─ copy "
+	}
+	actionWidth := text.Width(action)
+	title = text.Cut(title, max(0, width-actionWidth-1))
+	top := d.meta(title + action + strings.Repeat("─", max(0, width-text.Width(title)-actionWidth)))
+	bottom := d.meta(strings.Repeat("─", width))
+
+	out := []string{top}
+	var st syntax.State
+	for _, s := range source {
+		var rs []string
+		rs, st = d.codeLine(s, lang, width, st)
+		out = append(out, rs...)
+	}
+	return append(out, bottom)
+}
+
+func (d *doc) codeLine(s, lang string, w int, state syntax.State) ([]string, syntax.State) {
+	indent := ""
+	if w >= 4 {
+		indent = "  "
+	}
+	w = max(1, w-len(indent))
+	switch lang {
+	case "diff", "patch":
+		rs := d.diffRows(s, w)
+		for i := range rs {
+			rs[i] = indent + rs[i]
+		}
+		return rs, state
+	}
+	if sx := syntax.Lookup(lang); sx != nil && !d.quiet {
+		var spans []syntax.Span
+		spans, state = sx.Tokens(s, state)
+		var b strings.Builder
+		b.Grow(len(s) + len(spans)*16)
+		for _, part := range spans {
+			b.WriteString(d.ink(part.Role, part.Text))
+		}
+		s = b.String()
+	}
+	var out []string
+	for i, r := range strings.Split(ansi.Hardwrap(s, w, true), "\n") {
+		if i == 0 || indent == "" {
+			out = append(out, indent+r)
+		} else {
+			out = append(out, d.meta("↪ ")+r)
+		}
+	}
+	return out, state
+}
+
+func (d *doc) diffRows(s string, w int) []string {
+	rows := strings.Split(ansi.Hardwrap(s, max(1, w), true), "\n")
+	if d.quiet {
+		return rows
+	}
+	role := theme.RoleQuiet
+	switch {
+	case strings.HasPrefix(s, "+") && !strings.HasPrefix(s, "+++"):
+		role = theme.RoleSuccess
+	case strings.HasPrefix(s, "-") && !strings.HasPrefix(s, "---"):
+		role = theme.RoleNormal
+	}
+	for i, r := range rows {
+		rows[i] = d.ink(role, r)
+	}
+	return rows
+}
