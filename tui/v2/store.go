@@ -177,11 +177,14 @@ type Store struct {
 	Images    map[sdk.ImageRef]*ImageAsset
 	ImagesRev uint64
 
-	ActiveState     *sdk.State
-	Transcript      *sdk.Transcript
-	HistoryLoading  bool
-	HistoryComplete bool
-	OldestEntryID   *sdk.ID
+	ActiveState         *sdk.State
+	DraftModel          *sdk.Model // staged model before the first thread exists
+	DraftThinking       string     // staged thinking level before the first thread exists
+	DraftThinkingLevels []string
+	Transcript          *sdk.Transcript
+	HistoryLoading      bool
+	HistoryComplete     bool
+	OldestEntryID       *sdk.ID
 
 	GitDiff    *sdk.GitDiffSummary
 	GitDiffErr error
@@ -336,8 +339,15 @@ func (s *Store) applyDirectory(rows []sdk.ThreadDirectoryRow, workspaces []*sdk.
 			ws = &Workspace{ID: wsID, Name: wsName}
 			nextWS[wsID] = ws
 		}
-		if cwd != "" && (ws.CWD == "" || (row.Checkout != nil && row.Checkout.Kind == "shared")) {
-			ws.CWD = cwd
+		if cwd != "" {
+			switch {
+			case ws.CWD == "":
+				ws.CWD = cwd
+			case s.matchesLaunchCWD(cwd):
+				ws.CWD = cwd
+			case row.Checkout != nil && row.Checkout.Kind == "shared" && !s.matchesLaunchCWD(ws.CWD):
+				ws.CWD = cwd
+			}
 		}
 
 		info := s.Threads[row.ID]
@@ -800,6 +810,11 @@ func (s *Store) SetActiveThread(id sdk.ID) {
 	}
 	s.saveWarmActiveThread()
 	s.ActiveThreadID = id
+	if id.Valid() {
+		s.DraftModel = nil
+		s.DraftThinking = ""
+		s.DraftThinkingLevels = nil
+	}
 	s.subagentsRev++
 	s.toolActivity = toolActivity{}
 	s.GitDiffErr = nil
@@ -1229,9 +1244,14 @@ func (s *Store) ActiveBranchName() string {
 func (s *Store) ActiveModelLabel() string {
 	var model *sdk.Model
 	var thinking string
-	if s.ActiveState != nil {
-		model = s.ActiveState.Agent.Model
-		thinking = s.ActiveState.Agent.ThinkingLevel
+	if s.ActiveThreadID.Valid() {
+		if s.ActiveState != nil {
+			model = s.ActiveState.Agent.Model
+			thinking = s.ActiveState.Agent.ThinkingLevel
+		}
+	} else {
+		model = s.DraftModel
+		thinking = s.DraftThinking
 	}
 	if model == nil && s.Intro != nil {
 		model = s.Intro.Model

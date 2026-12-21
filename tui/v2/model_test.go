@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"image/color"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,28 +19,31 @@ import (
 )
 
 type fakeBackend struct {
-	mu              sync.Mutex
-	threads         []sdk.ThreadDirectoryRow
-	workspaces      []*sdk.ThreadWorkspace
-	entries         map[sdk.ID][]sdk.Entry
-	states          map[sdk.ID]sdk.State
-	gitDiffs        map[sdk.ID]sdk.GitDiffSummary
-	intro           sdk.IntroReport
-	plans           []sdk.PlanSummary
-	planDetails     map[string]sdk.Plan
-	planHistory     map[string][]sdk.PlanRunRecord
-	subagents       map[sdk.ID][]sdk.Subagent
-	catalog         sdk.ModelCatalog
-	searchCatalogFn func(context.Context, sdk.ID, string) (sdk.ModelCatalog, error)
-	catalogQueries  []string
-	catalogThreads  []sdk.ID
-	settings        sdk.SettingsSnapshot
-	diffPatches     map[int]sdk.GitDiffPatch
-	configured      []string
-	submitted       []sdk.Input
-	aborted         []sdk.ID
-	createdCWDs     []string
-	nextID          int
+	mu                  sync.Mutex
+	threads             []sdk.ThreadDirectoryRow
+	workspaces          []*sdk.ThreadWorkspace
+	entries             map[sdk.ID][]sdk.Entry
+	states              map[sdk.ID]sdk.State
+	gitDiffs            map[sdk.ID]sdk.GitDiffSummary
+	intro               sdk.IntroReport
+	plans               []sdk.PlanSummary
+	planDetails         map[string]sdk.Plan
+	planHistory         map[string][]sdk.PlanRunRecord
+	subagents           map[sdk.ID][]sdk.Subagent
+	catalog             sdk.ModelCatalog
+	searchCatalogFn     func(context.Context, sdk.ID, string) (sdk.ModelCatalog, error)
+	catalogQueries      []string
+	catalogThreads      []sdk.ID
+	settings            sdk.SettingsSnapshot
+	diffPatches         map[int]sdk.GitDiffPatch
+	configured          []string
+	configureErr        error
+	createdCatalog      []string
+	planWorktreeSources []sdk.PlanWorktreeSource
+	submitted           []sdk.Input
+	aborted             []sdk.ID
+	createdCWDs         []string
+	nextID              int
 }
 
 func newFakeBackend() *fakeBackend {
@@ -358,7 +362,10 @@ func (f *fakeBackend) RunPlan(_ context.Context, _ sdk.ID, _ sdk.PlanSelection) 
 	return "801", nil
 }
 
-func (f *fakeBackend) RunPlanInWorktree(_ context.Context, _ sdk.PlanWorktreeSource, _ sdk.PlanSelection) (sdk.PlanWorktreeRun, error) {
+func (f *fakeBackend) RunPlanInWorktree(_ context.Context, source sdk.PlanWorktreeSource, _ sdk.PlanSelection) (sdk.PlanWorktreeRun, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.planWorktreeSources = append(f.planWorktreeSources, source)
 	return sdk.PlanWorktreeRun{RunID: "802", ThreadID: "803", Title: "worktree run"}, nil
 }
 
@@ -426,12 +433,35 @@ func (f *fakeBackend) SearchModelCatalog(ctx context.Context, thread sdk.ID, que
 	return cat, nil
 }
 
+func (f *fakeBackend) NewCatalogThread(_ context.Context, cwd string, model sdk.Model, level string) (sdk.Thread, error) {
+	if model.Provider == "" || model.ModelID == "" || !slices.Contains(allThinkingLevels, level) {
+		return sdk.Thread{}, sdk.ErrProtocol
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextID++
+	id := sdk.ID(strconv.Itoa(f.nextID))
+	f.createdCWDs = append(f.createdCWDs, cwd)
+	f.createdCatalog = append(f.createdCatalog, cwd+":"+model.Provider+"/"+model.ModelID+"@"+level)
+	row := sdk.ThreadDirectoryRow{
+		ID:       id,
+		Status:   "idle",
+		Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: cwd},
+	}
+	f.threads = append([]sdk.ThreadDirectoryRow{row}, f.threads...)
+	f.workspaces = append([]*sdk.ThreadWorkspace{{ID: "dir:" + cwd, Name: "new"}}, f.workspaces...)
+	return sdk.Thread{ID: id}, nil
+}
+
 func (f *fakeBackend) ConfigureCatalogThread(_ context.Context, thread sdk.ID, model *sdk.Model, level string) error {
 	if !thread.Valid() || !slices.Contains(allThinkingLevels, level) {
 		return sdk.ErrProtocol
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.configureErr != nil {
+		return f.configureErr
+	}
 	tag := string(thread) + ":"
 	if model != nil {
 		tag += model.Provider + "/" + model.ModelID

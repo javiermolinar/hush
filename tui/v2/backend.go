@@ -35,6 +35,7 @@ type Backend interface {
 	WatchSubagents(context.Context, sdk.ID) <-chan sdk.SubagentUpdate
 	ModelCatalog(context.Context, sdk.ID) (sdk.ModelCatalog, error)
 	SearchModelCatalog(context.Context, sdk.ID, string) (sdk.ModelCatalog, error)
+	NewCatalogThread(context.Context, string, sdk.Model, string) (sdk.Thread, error)
 	ConfigureCatalogThread(context.Context, sdk.ID, *sdk.Model, string) error
 	Settings(context.Context) (sdk.SettingsSnapshot, error)
 	ConfigureSettings(context.Context, sdk.SettingsChange) (sdk.SettingsSnapshot, error)
@@ -51,9 +52,12 @@ var _ Backend = (*sdk.Client)(nil)
 // entering RootModel.Update so state mutations stay single-threaded.
 
 type helloMsg struct {
+	token uint64
 	hello sdk.Hello
 	err   error
 }
+
+type helloProbeRetryMsg uint64
 
 type dirRetryMsg struct{ seq uint64 }
 
@@ -197,6 +201,9 @@ type threadCreatedMsg struct {
 	workspaceID  string
 	cwd          string
 	autoSubmit   *SubmitPromptMsg
+	model        *sdk.Model
+	thinking     string
+	notice       string
 	err          error
 }
 
@@ -278,9 +285,10 @@ type CloseOverlayMsg struct{}
 type RunPaletteActionMsg struct{ ActionID string }
 type SearchModelCatalogMsg struct{ Query string }
 type ApplyModelMsg struct {
-	Model   sdk.Model
-	Level   string
-	Default bool
+	Model          sdk.Model
+	Level          string
+	ThinkingLevels []string
+	Default        bool
 }
 type ApplyThinkingMsg struct {
 	Level   string

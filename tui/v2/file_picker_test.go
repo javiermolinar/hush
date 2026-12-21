@@ -3,6 +3,7 @@ package v2
 import (
 	"context"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -637,5 +638,279 @@ func TestV2FileScopeDoesNotLeakAcrossThreadSwitch(t *testing.T) {
 	}
 	if _, _, open := m.threadView.fileSuggestions(); open {
 		t.Fatal("stale file reply from thread 1 opened picker on thread 2")
+	}
+}
+
+type coldStartFileBackend struct {
+	*fileFakeBackend
+	hellos atomic.Int32
+	misses int32
+}
+
+func (b *coldStartFileBackend) Hello(ctx context.Context) (sdk.Hello, error) {
+	if b.hellos.Add(1) <= b.misses {
+		return sdk.Hello{}, &sdk.TransportError{Err: io.EOF}
+	}
+	return b.fileFakeBackend.Hello(ctx)
+}
+
+func TestV2ColdStartRetriesMissedHelloProbeForAtAndModels(t *testing.T) {
+	oldBase := helloProbeRetryBase
+	oldSearchDelay := catalogSearchDelay
+	helloProbeRetryBase = time.Millisecond
+	catalogSearchDelay = 0
+	t.Cleanup(func() {
+		helloProbeRetryBase = oldBase
+		catalogSearchDelay = oldSearchDelay
+	})
+
+	base := newFakeBackend()
+	fb := &coldStartFileBackend{
+		fileFakeBackend: &fileFakeBackend{
+			fakeBackend: base,
+			caps: map[string]uint64{
+				"workspaceFiles": sdk.WorkspaceFileProjectPathsVersion,
+				"modelCatalog":   sdk.ModelCatalogDraftVersion,
+			},
+			scope: sdk.WorkspaceFileScope{Workspace: true},
+			list: func(_ context.Context, target sdk.WorkspaceFileTarget, root, dir string, _ int, _ string) (sdk.WorkspaceFilePage, error) {
+				if target != (sdk.WorkspaceFileTarget{CWD: "/workspace"}) || root != "workspace" || dir != "" {
+					t.Errorf("unexpected prospective list: target=%+v root=%q dir=%q", target, root, dir)
+				}
+				return sdk.WorkspaceFilePage{Entries: []sdk.WorkspaceFileEntry{{Name: "README.md"}}}, nil
+			},
+		},
+		misses: 1,
+	}
+
+	m := New(context.Background(), fb, Options{
+		CWD:            "/workspace",
+		WorkspaceLocal: true,
+		ReducedMotion:  true,
+		NoSaveTheme:    true,
+		Fills:          FillOff,
+	})
+	t.Cleanup(m.Close)
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+
+	// Startup Hello misses the cold backend: schedule one retry and enable nothing.
+	_, retryCmd := m.Update(m.startHelloProbe()())
+	scheduled := m.helloProbe.retry
+	if retryCmd == nil || scheduled == 0 || m.helloProbe.pending || m.helloProbe.known ||
+		m.threadView.fileAvailable("") || m.fileScope.generation != 0 {
+		t.Fatalf("missed probe should schedule one retry and enable nothing: %+v", m.helloProbe)
+	}
+
+	// Retry fires and negotiates workspaceFiles:3 + modelCatalog:3.
+	_, probeCmd := m.Update(retryCmd())
+	if probeCmd == nil || !m.helloProbe.pending {
+		t.Fatal("scheduled retry did not start a second Hello probe")
+	}
+	_, afterHello := m.Update(probeCmd())
+	if fb.hellos.Load() != 2 || !m.helloProbe.known || m.helloProbe.pending || m.helloProbe.retry != 0 {
+		t.Fatalf("second probe not applied: hellos=%d state=%+v", fb.hellos.Load(), m.helloProbe)
+	}
+	if m.fileScope.target != (sdk.WorkspaceFileTarget{CWD: "/workspace"}) {
+		t.Fatalf("expected prospective file scope target after retried Hello, got %+v", m.fileScope)
+	}
+
+	// Deliver scope reply from afterHello batch.
+	if afterHello != nil {
+		var scopeMsg fileScopeMsg
+		var findScope func(tea.Cmd)
+		findScope = func(c tea.Cmd) {
+			if c == nil {
+				return
+			}
+			msg := c()
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				for _, sub := range batch {
+					findScope(sub)
+				}
+				return
+			}
+			if sm, ok := msg.(fileScopeMsg); ok {
+				scopeMsg = sm
+			}
+		}
+		findScope(afterHello)
+		m.Update(scopeMsg)
+	}
+
+	// @ file picker now works before starting a thread.
+	_, listCmd := m.Update(tea.KeyPressMsg{Code: '@', Text: "@"})
+	runFilePageCmd(t, m, listCmd)
+	checkFileChoices(t, m, "README.md")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m.threadView.ClearComposer()
+
+	// /models also works before starting a thread without creating one.
+	_, modelCmd := m.Update(SlashCommandMsg{Command: "/models", Raw: "/models"})
+	runCatalogCmd(t, m, modelCmd)
+	if m.Overlay() != OverlayModelPicker || m.overlay.catalogErr != "" || m.overlay.catalog == nil || len(m.overlay.catalog.Models) == 0 {
+		t.Fatalf("expected draft model picker loaded after retried Hello: overlay=%v err=%q", m.Overlay(), m.overlay.catalogErr)
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if m.store.ActiveThreadID.Valid() || len(base.createdCWDs) != 0 {
+		t.Fatal("enabling @ and /models created a thread")
+	}
+
+	// Once capabilities are known, intro/directory/stale retries must not probe again.
+	latest := m.helloProbe.latest
+	m.Update(helloProbeRetryMsg(scheduled))
+	m.Update(introMsg{token: m.introFeed.token, update: sdk.IntroUpdate{Report: sdk.IntroReport{}}})
+	m.Update(dirLoadedMsg{seq: m.dirSeq})
+	if m.retryHelloProbe() != nil || m.helloProbe.latest != latest || fb.hellos.Load() != 2 {
+		t.Fatalf("unexpected extra Hello probe after capabilities became known: hellos=%d state=%+v", fb.hellos.Load(), m.helloProbe)
+	}
+}
+
+func TestV2ColdStartHelloProbeRetriesImmediatelyOnIntroAndBackoffIsCapped(t *testing.T) {
+	want := []time.Duration{
+		250 * time.Millisecond,
+		500 * time.Millisecond,
+		time.Second,
+		2 * time.Second,
+		4 * time.Second,
+		4 * time.Second,
+	}
+	for i, exp := range want {
+		if got := helloProbeRetryDelay(i); got != exp {
+			t.Fatalf("helloProbeRetryDelay(%d) = %v, want %v", i, got, exp)
+		}
+	}
+	if got := helloProbeRetryDelay(1 << 20); got != helloProbeRetryMax {
+		t.Fatalf("helloProbeRetryDelay(large) = %v, want %v", got, helloProbeRetryMax)
+	}
+
+	base := newFakeBackend()
+	fb := &coldStartFileBackend{
+		fileFakeBackend: &fileFakeBackend{
+			fakeBackend: base,
+			caps: map[string]uint64{
+				"workspaceFiles": sdk.WorkspaceFileProjectPathsVersion,
+				"modelCatalog":   sdk.ModelCatalogDraftVersion,
+			},
+			scope: sdk.WorkspaceFileScope{Workspace: true},
+		},
+		misses: 1,
+	}
+	m := New(context.Background(), fb, Options{
+		CWD:            "/workspace",
+		WorkspaceLocal: true,
+		ReducedMotion:  true,
+		NoSaveTheme:    true,
+		Fills:          FillOff,
+	})
+	t.Cleanup(m.Close)
+	m.introFeed.token = 7
+
+	// First startup probe misses.
+	m.Update(m.startHelloProbe()())
+	if m.helloProbe.retry == 0 || m.helloProbe.failures != 1 {
+		t.Fatalf("expected scheduled retry after first miss: %+v", m.helloProbe)
+	}
+
+	// A successful intro update proves reachability and probes immediately,
+	// superseding the scheduled backoff retry with at most one probe in flight.
+	_, cmd := m.Update(introMsg{token: 7, update: sdk.IntroUpdate{Report: sdk.IntroReport{}}})
+	if cmd == nil || !m.helloProbe.pending || m.helloProbe.retry != 0 {
+		t.Fatalf("intro update did not trigger immediate Hello probe: %+v", m.helloProbe)
+	}
+	inFlight := m.helloProbe.latest
+	m.Update(introMsg{token: 7, update: sdk.IntroUpdate{Report: sdk.IntroReport{}}})
+	if m.helloProbe.latest != inFlight {
+		t.Fatal("started a second Hello probe while one was already in flight")
+	}
+}
+
+func TestV2HelloProbeUsesSnapshotEpochAndRejectsStaleReply(t *testing.T) {
+	fb := newFakeBackend()
+	m := New(t.Context(), fb, Options{CWD: "/workspace", NoSaveTheme: true, ReducedMotion: true, Fills: FillOff})
+	defer m.Close()
+	m.store.SetActiveThread("1")
+	m.threadFeed.token = 7
+	m.Update(helloMsg{hello: sdk.Hello{Version: 1, Epoch: "e1", Capabilities: map[string]uint64{
+		"modelCatalog": sdk.ModelCatalogSearchVersion,
+	}}})
+
+	// A delayed probe from e1 is still in flight when a recovered snapshot
+	// arrives from e2. The error that preceded this snapshot may have been
+	// coalesced away by sdk.Watch, so the epoch must invalidate the old probe.
+	m.startHelloProbe()
+	staleToken := m.helloProbe.latest
+	staleReply := helloMsg{token: staleToken, hello: sdk.Hello{Version: 1, Epoch: "e1", Capabilities: map[string]uint64{
+		"modelCatalog": sdk.ModelCatalogSearchVersion,
+	}}}
+	m.Update(threadStateMsg{token: 7, threadID: "1", update: sdk.StateUpdate{Snapshot: sdk.Snapshot{
+		Epoch: "e2",
+		Rev:   1,
+		State: sdk.State{Thread: sdk.Thread{ID: "1"}},
+	}}})
+	if !m.helloProbe.pending || m.helloProbe.latest == staleToken || m.helloProbe.epoch != "e2" {
+		t.Fatalf("epoch change did not start a fresh probe: %+v", m.helloProbe)
+	}
+	m.Update(staleReply)
+	if m.helloProbe.known || m.store.Capabilities["modelCatalog"] != sdk.ModelCatalogSearchVersion {
+		t.Fatalf("stale e1 reply certified e2 capabilities: probe=%+v caps=%+v", m.helloProbe, m.store.Capabilities)
+	}
+
+	m.Update(helloMsg{token: m.helloProbe.latest, hello: sdk.Hello{Version: 1, Epoch: "e2", Capabilities: map[string]uint64{
+		"modelCatalog": sdk.ModelCatalogDraftVersion,
+	}}})
+	if !m.helloProbe.known || m.store.Capabilities["modelCatalog"] != sdk.ModelCatalogDraftVersion {
+		t.Fatalf("fresh e2 capabilities were not applied: probe=%+v caps=%+v", m.helloProbe, m.store.Capabilities)
+	}
+}
+
+func TestV2FreshSessionIntroRecoveryInvalidatesHelloProbe(t *testing.T) {
+	fb := newFakeBackend()
+	m := New(t.Context(), fb, Options{CWD: "/workspace", NoSaveTheme: true, ReducedMotion: true, Fills: FillOff})
+	defer m.Close()
+	m.introFeed.token = 7
+	m.Update(helloMsg{hello: sdk.Hello{Version: 1, Epoch: "e1", Capabilities: map[string]uint64{
+		"modelCatalog": sdk.ModelCatalogSearchVersion,
+	}}})
+	m.startHelloProbe()
+	staleReply := helloMsg{token: m.helloProbe.latest, hello: sdk.Hello{Version: 1, Epoch: "e1"}}
+
+	m.Update(introMsg{token: 7, update: sdk.IntroUpdate{Err: io.EOF}})
+	if m.helloProbe.known || m.helloProbe.pending {
+		t.Fatalf("intro transport loss did not invalidate capabilities: %+v", m.helloProbe)
+	}
+	m.Update(staleReply)
+	if m.helloProbe.known {
+		t.Fatal("stale reply restored capabilities after intro transport loss")
+	}
+	m.Update(introMsg{token: 7, update: sdk.IntroUpdate{Report: sdk.IntroReport{Revision: 2}}})
+	if !m.helloProbe.pending {
+		t.Fatalf("intro recovery did not start a fresh probe: %+v", m.helloProbe)
+	}
+	latest := m.helloProbe.latest
+	m.Update(introMsg{token: 7, update: sdk.IntroUpdate{Report: sdk.IntroReport{Revision: 3}}})
+	if m.helloProbe.latest != latest {
+		t.Fatal("intro updates started multiple concurrent recovery probes")
+	}
+	m.Update(helloMsg{token: latest, hello: sdk.Hello{Version: 1, Epoch: "e2", Capabilities: map[string]uint64{
+		"modelCatalog": sdk.ModelCatalogDraftVersion,
+	}}})
+	if !m.helloProbe.known || m.store.Capabilities["modelCatalog"] != sdk.ModelCatalogDraftVersion {
+		t.Fatalf("fresh-session recovery did not apply new capabilities: probe=%+v caps=%+v", m.helloProbe, m.store.Capabilities)
+	}
+}
+
+func TestV2ApplyDirectoryKeepsLaunchCWDForProspectiveFilePicker(t *testing.T) {
+	store := NewStore("/workspace")
+	rows := []sdk.ThreadDirectoryRow{
+		{ID: "10", Status: "idle", LastMessageMS: 2000, Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: "/workspace"}},
+		{ID: "9", Status: "idle", LastMessageMS: 1000, Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: "/workspace/old-subdir"}},
+	}
+	ws := []*sdk.ThreadWorkspace{
+		{ID: "repo:workspace", Name: "workspace"},
+		{ID: "repo:workspace", Name: "workspace"},
+	}
+	store.ApplyDirectory(rows, ws, time.Now())
+	if got := store.FocusedWorkspaceCWD(); got != "/workspace" {
+		t.Fatalf("FocusedWorkspaceCWD = %q, want %q", got, "/workspace")
 	}
 }

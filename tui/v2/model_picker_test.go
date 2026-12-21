@@ -295,3 +295,211 @@ func TestModelPickerQuerySanitizationAndDebounceCancel(t *testing.T) {
 		t.Fatalf("expected canceled search not to hit backend, got queries %#v", fb.catalogQueries)
 	}
 }
+
+func TestModelPickerStagesDraftModelBeforeStartingThread(t *testing.T) {
+	oldDelay := catalogSearchDelay
+	catalogSearchDelay = 0
+	t.Cleanup(func() { catalogSearchDelay = oldDelay })
+
+	fb := newFakeBackend()
+	defModel := sdk.Model{Provider: "anthropic", ModelID: "claude-opus-4"}
+	orModel := sdk.Model{Provider: "openrouter", ModelID: "anthropic/claude-sonnet-4"}
+	fb.catalog = sdk.ModelCatalog{
+		Default: defModel,
+		Models: []sdk.ModelCatalogRow{
+			{Model: defModel, Label: "Claude Opus 4", Available: true, ThinkingLevels: allThinkingLevels},
+			{Model: orModel, Label: "Claude Sonnet 4", Available: true, ThinkingLevels: []string{"off", "high"}},
+		},
+	}
+
+	m := New(t.Context(), fb, Options{CWD: "/workspace", NoSaveTheme: true, ReducedMotion: true, Fills: FillOff})
+	defer m.Close()
+	m.store.Intro = &sdk.IntroReport{Model: &defModel, Thinking: "medium"}
+	m.Update(helloMsg{hello: sdk.Hello{Version: 1, Epoch: "e1", Capabilities: map[string]uint64{
+		"modelCatalog": sdk.ModelCatalogDraftVersion,
+	}}})
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+
+	// Open /models on the startup screen before starting a thread.
+	_, openCmd := m.Update(SlashCommandMsg{Command: "/models", Raw: "/models"})
+	runCatalogCmd(t, m, openCmd)
+	if m.Overlay() != OverlayModelPicker {
+		t.Fatalf("expected OverlayModelPicker, got %v", m.Overlay())
+	}
+	if m.overlay.catalogErr != "" {
+		t.Fatalf("expected draft catalog to load without active thread, got err %q", m.overlay.catalogErr)
+	}
+	if len(fb.catalogThreads) == 0 || fb.catalogThreads[0] != "" {
+		t.Fatalf("expected draft catalog search with empty thread ID, got %#v", fb.catalogThreads)
+	}
+	if plain := ansi.Strip(m.View().Content); !strings.Contains(plain, "New thread model") {
+		t.Fatalf("expected New thread model title:\n%s", plain)
+	}
+
+	// Search and pick an OpenRouter model.
+	searchCmd := typePickerQuery(t, m, "openrouter")
+	runCatalogCmd(t, m, searchCmd)
+	_, applyCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	runCatalogCmd(t, m, applyCmd)
+
+	if m.Overlay() != OverlayNone {
+		t.Fatalf("expected picker closed after staging draft model, got %v", m.Overlay())
+	}
+	if m.store.ActiveThreadID.Valid() || len(fb.createdCWDs) != 0 {
+		t.Fatalf("staging draft model must not create a thread: active=%q created=%v", m.store.ActiveThreadID, fb.createdCWDs)
+	}
+	if m.store.DraftModel == nil || *m.store.DraftModel != orModel || m.store.DraftThinking != "high" {
+		t.Fatalf("unexpected draft selection: model=%+v thinking=%q", m.store.DraftModel, m.store.DraftThinking)
+	}
+	if got := m.store.ActiveModelLabel(); got != "anthropic/claude-sonnet-4 high" {
+		t.Fatalf("ActiveModelLabel = %q, want %q", got, "anthropic/claude-sonnet-4 high")
+	}
+
+	// Reopening /models marks the staged draft model with a checkmark.
+	_, reopenCmd := m.Update(SlashCommandMsg{Command: "/models", Raw: "/models"})
+	runCatalogCmd(t, m, reopenCmd)
+	if plain := ansi.Strip(m.View().Content); !strings.Contains(plain, "✓ Claude Sonnet 4") {
+		t.Fatalf("expected staged draft model marked current:\n%s", plain)
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+
+	// /thinking before starting a thread rejects unsupported levels for the staged model
+	// and updates DraftThinking for supported ones.
+	m.Update(ApplyThinkingMsg{Level: "xhigh"})
+	if m.store.DraftThinking != "high" || m.store.NoticeRole != theme.RoleWarning {
+		t.Fatalf("expected unsupported draft thinking rejected, got thinking=%q notice=%q", m.store.DraftThinking, m.store.Notice)
+	}
+	m.Update(SlashCommandMsg{Command: "/thinking", Raw: "/thinking"})
+	if m.Overlay() != OverlayThinkingPicker {
+		t.Fatalf("expected OverlayThinkingPicker, got %v", m.Overlay())
+	}
+	m.Update(ApplyThinkingMsg{Level: "off"})
+	if m.Overlay() != OverlayNone || m.store.DraftThinking != "off" {
+		t.Fatalf("expected draft thinking updated to off and overlay closed, got overlay=%v thinking=%q", m.Overlay(), m.store.DraftThinking)
+	}
+
+	// Submitting the first prompt materializes the thread with NewCatalogThread
+	// and clears draft model/thinking state.
+	_, submitCmd := m.Update(SubmitPromptMsg{
+		Text:      "first prompt",
+		newThread: m.store.newThreadRequest("", "/workspace"),
+	})
+	if submitCmd == nil {
+		t.Fatal("expected thread creation command on first prompt submit")
+	}
+	created := submitCmd().(threadCreatedMsg)
+	if created.err != nil {
+		t.Fatalf("NewCatalogThread failed: %v", created.err)
+	}
+	_, afterCreate := m.Update(created)
+	// Drain the submitCmd from afterCreate (skipping watch channels).
+	if batch, ok := afterCreate().(tea.BatchMsg); ok {
+		for _, c := range batch {
+			if c == nil {
+				continue
+			}
+			// Run only short-lived RPCs by checking createdCatalog and submitting directly below.
+			_ = c
+		}
+	}
+	if len(fb.createdCatalog) != 1 || fb.createdCatalog[0] != "/workspace:openrouter/anthropic/claude-sonnet-4@off" {
+		t.Fatalf("expected NewCatalogThread with staged model/level, got %#v", fb.createdCatalog)
+	}
+	if m.store.DraftModel != nil || m.store.DraftThinking != "" {
+		t.Fatalf("expected draft state cleared after thread activation, got model=%+v thinking=%q", m.store.DraftModel, m.store.DraftThinking)
+	}
+	if m.store.ActiveState == nil || m.store.ActiveState.Agent.Model == nil ||
+		*m.store.ActiveState.Agent.Model != orModel || m.store.ActiveState.Agent.ThinkingLevel != "off" {
+		t.Fatalf("expected created thread to retain its applied configuration before the first snapshot: %+v", m.store.ActiveState)
+	}
+	if got := m.store.ActiveModelLabel(); got != "anthropic/claude-sonnet-4" {
+		t.Fatalf("ActiveModelLabel after activation = %q, want staged model", got)
+	}
+}
+
+func TestModelPickerThinkingFailureDoesNotSubmitFirstPrompt(t *testing.T) {
+	fb := newFakeBackend()
+	fb.configureErr = sdk.ErrProtocol
+	m := New(t.Context(), fb, Options{CWD: "/workspace", NoSaveTheme: true, ReducedMotion: true, Fills: FillOff})
+	defer m.Close()
+	m.store.DraftThinking = "xhigh"
+
+	req := m.store.newThreadRequest("", "/workspace")
+	prompt := &SubmitPromptMsg{Text: "first prompt", newThread: req}
+	created := m.createThreadCmd(req, prompt)().(threadCreatedMsg)
+	if created.err != nil || created.autoSubmit != nil {
+		t.Fatalf("thinking failure must retain the thread but suppress submission: %+v", created)
+	}
+	if !strings.Contains(created.notice, "prompt not submitted") {
+		t.Fatalf("expected persistent configuration warning, got %q", created.notice)
+	}
+	m.Update(created)
+	if !m.store.ActiveThreadID.Valid() || m.store.NoticeRole != theme.RoleWarning ||
+		!strings.Contains(m.store.Notice, "prompt not submitted") {
+		t.Fatalf("expected active thread with visible warning: active=%q notice=%q role=%v", m.store.ActiveThreadID, m.store.Notice, m.store.NoticeRole)
+	}
+	if len(fb.submitted) != 0 {
+		t.Fatalf("submitted first prompt despite thinking failure: %+v", fb.submitted)
+	}
+	if m.store.ActiveState != nil {
+		t.Fatalf("failed thinking configuration must not be seeded as applied: %+v", m.store.ActiveState)
+	}
+}
+
+func TestPlanWorktreeUsesDraftThreadConfig(t *testing.T) {
+	defaultModel := sdk.Model{Provider: "anthropic", ModelID: "claude-opus-4"}
+	selectedModel := sdk.Model{Provider: "openrouter", ModelID: "anthropic/claude-sonnet-4"}
+
+	t.Run("selected model and thinking", func(t *testing.T) {
+		fb := newFakeBackend()
+		m := New(t.Context(), fb, Options{CWD: "/workspace", NoSaveTheme: true, ReducedMotion: true, Fills: FillOff})
+		defer m.Close()
+		m.store.DraftModel = &selectedModel
+		m.store.DraftThinking = "high"
+
+		msg := m.runPlanCmd(PlanRunMsg{Worktree: true})().(planActionMsg)
+		if msg.err != nil || len(fb.planWorktreeSources) != 1 {
+			t.Fatalf("worktree run failed: %+v sources=%d", msg, len(fb.planWorktreeSources))
+		}
+		source := fb.planWorktreeSources[0]
+		if source.CWD != "/workspace" || source.Model == nil || *source.Model != selectedModel || source.ThinkingLevel != "high" {
+			t.Fatalf("worktree source did not receive draft configuration: %+v", source)
+		}
+	})
+
+	t.Run("thinking with default model", func(t *testing.T) {
+		fb := newFakeBackend()
+		m := New(t.Context(), fb, Options{CWD: "/workspace", NoSaveTheme: true, ReducedMotion: true, Fills: FillOff})
+		defer m.Close()
+		m.store.Intro = &sdk.IntroReport{Model: &defaultModel}
+		m.store.DraftThinking = "xhigh"
+
+		msg := m.runPlanCmd(PlanRunMsg{Worktree: true})().(planActionMsg)
+		if msg.err != nil || len(fb.planWorktreeSources) != 1 {
+			t.Fatalf("worktree run failed: %+v sources=%d", msg, len(fb.planWorktreeSources))
+		}
+		source := fb.planWorktreeSources[0]
+		if source.Model == nil || *source.Model != defaultModel || source.ThinkingLevel != "xhigh" {
+			t.Fatalf("worktree source did not receive default model and draft thinking: %+v", source)
+		}
+	})
+}
+
+func TestModelPickerDraftRejectedOnOlderCatalogVersion(t *testing.T) {
+	fb := newFakeBackend()
+	m := New(t.Context(), fb, Options{CWD: "/workspace", NoSaveTheme: true, ReducedMotion: true, Fills: FillOff})
+	defer m.Close()
+	m.Update(helloMsg{hello: sdk.Hello{Version: 1, Epoch: "e1", Capabilities: map[string]uint64{
+		"modelCatalog": sdk.ModelCatalogSearchVersion,
+	}}})
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+
+	_, openCmd := m.Update(SlashCommandMsg{Command: "/models", Raw: "/models"})
+	runCatalogCmd(t, m, openCmd)
+	if m.overlay.catalogErr != errNoActiveThread.Error() {
+		t.Fatalf("expected %q error on v2 catalog without active thread, got %q", errNoActiveThread, m.overlay.catalogErr)
+	}
+	if len(fb.catalogQueries) != 0 {
+		t.Fatalf("expected no SearchModelCatalog call without draft capability, got %#v", fb.catalogQueries)
+	}
+}

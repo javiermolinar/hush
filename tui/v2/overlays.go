@@ -789,8 +789,9 @@ func (o OverlayModel) updateModelPicker(k tea.KeyPressMsg, store *Store) (Overla
 			isDef := o.settingsDefault
 			cur := currentThinking(store, o.settings, isDef)
 			lvl := compatibleThinking(row.ThinkingLevels, cur)
+			levels := slices.Clone(row.ThinkingLevels)
 			return o, func() tea.Msg {
-				return ApplyModelMsg{Model: row.Model, Level: lvl, Default: isDef}
+				return ApplyModelMsg{Model: row.Model, Level: lvl, ThinkingLevels: levels, Default: isDef}
 			}
 		}
 		return o, nil
@@ -1133,6 +1134,8 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 		scope := "Thread model"
 		if o.settingsDefault {
 			scope = "Default model"
+		} else if !store.ActiveThreadID.Valid() {
+			scope = "New thread model"
 		}
 		title = scope
 		if o.query != "" {
@@ -1155,6 +1158,14 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 			if o.settingsDefault {
 				if o.settings != nil && o.settings.Model.ModelID != "" {
 					m := o.settings.Model
+					activeModel = &m
+				} else if o.catalog != nil && o.catalog.Default.ModelID != "" {
+					m := o.catalog.Default
+					activeModel = &m
+				}
+			} else if !store.ActiveThreadID.Valid() {
+				if store.DraftModel != nil {
+					m := *store.DraftModel
 					activeModel = &m
 				} else if o.catalog != nil && o.catalog.Default.ModelID != "" {
 					m := o.catalog.Default
@@ -1629,8 +1640,14 @@ func compatibleThinking(available []string, current string) string {
 }
 
 func currentThinking(store *Store, settings *sdk.SettingsSnapshot, defaultScope bool) string {
-	if !defaultScope && store.ActiveState != nil && store.ActiveState.Agent.ThinkingLevel != "" {
-		return store.ActiveState.Agent.ThinkingLevel
+	if !defaultScope {
+		if store.ActiveThreadID.Valid() {
+			if store.ActiveState != nil && store.ActiveState.Agent.ThinkingLevel != "" {
+				return store.ActiveState.Agent.ThinkingLevel
+			}
+		} else if store.DraftThinking != "" {
+			return store.DraftThinking
+		}
 	}
 	if settings != nil && settings.ThinkingLevel != "" {
 		return settings.ThinkingLevel

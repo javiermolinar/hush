@@ -134,6 +134,7 @@ type Model struct {
 	rKeys      RailKeys
 
 	archivePending        sdk.ID
+	helloProbe            helloProbeState
 	workspaceTrust        workspaceTrustProbe
 	fileScope             fileScopeLease
 	fileScopePushDisabled bool
@@ -141,21 +142,21 @@ type Model struct {
 	fileReqGen            uint64
 	fileReqTarget         sdk.WorkspaceFileTarget
 	catalogSearchToken    uint64
-	catalogSearchCancel context.CancelFunc
-	catalogSearchFailed bool
-	showHelp            bool
-	leaderPending       string // "", "ctrl+x", or "ctrl+x i"
-	detailsOverridden   bool   // true after explicit Ctrl+O so /config load does not reset it
-	useKittyImages      bool
-	nextKittyID         int
-	kittyResizeGen      uint64
-	tickGen             uint64
-	tickFast            bool
-	reducedMotion       bool
-	waveGen             uint64
-	waveFrame           uint64
-	waveRunning         bool
-	now                 time.Time
+	catalogSearchCancel   context.CancelFunc
+	catalogSearchFailed   bool
+	showHelp              bool
+	leaderPending         string // "", "ctrl+x", or "ctrl+x i"
+	detailsOverridden     bool   // true after explicit Ctrl+O so /config load does not reset it
+	useKittyImages        bool
+	nextKittyID           int
+	kittyResizeGen        uint64
+	tickGen               uint64
+	tickFast              bool
+	reducedMotion         bool
+	waveGen               uint64
+	waveFrame             uint64
+	waveRunning           bool
+	now                   time.Time
 
 	// Progressive directory pagination accumulator for current dirSeq.
 	dirRetryCount  int
@@ -400,7 +401,7 @@ func (m *Model) stopAllWatches() {
 func (m *Model) Init() tea.Cmd {
 	cmds := []tea.Cmd{
 		theme.TerminalQueries(),
-		m.helloCmd(),
+		m.startHelloProbe(),
 		m.loadDirectoryCmd(),
 		m.startIntroWatch(sdk.IntroScope{CWD: m.opts.CWD}),
 		m.scheduleNextTick(),
@@ -516,16 +517,133 @@ func dirRefreshEvery() tea.Cmd {
 	return tea.Tick(60*time.Second, func(time.Time) tea.Msg { return dirRefreshTickMsg{} })
 }
 
-func (m *Model) helloCmd() tea.Cmd {
+// A cold backend can miss the startup capability probe, and a fresh session
+// has no thread feed whose connection would probe again. helloProbeState keeps
+// at most one probe in flight: failures retry with capped backoff, successful
+// intro/directory/feed responses probe at once, and retries stop once capabilities
+// are known.
+type helloProbeState struct {
+	latest   uint64 // newest probe token; replies to older ones are ignored
+	pending  bool   // the newest probe has not replied
+	known    bool   // a probe succeeded for the current backend epoch
+	epoch    string // backend epoch from the latest probe or thread snapshot
+	cancel   context.CancelFunc
+	failures int    // consecutive failures, selecting the next delay
+	retry    uint64 // scheduled retry token; 0 when none
+}
+
+var (
+	helloProbeTimeout   = 5 * time.Second
+	helloProbeRetryBase = 250 * time.Millisecond
+	helloProbeRetryMax  = 4 * time.Second
+)
+
+func helloProbeRetryDelay(failures int) time.Duration {
+	return min(helloProbeRetryMax, helloProbeRetryBase<<min(failures, 4))
+}
+
+func (m *Model) retryHelloProbe() tea.Cmd {
+	if m.helloProbe.known || m.helloProbe.pending {
+		return nil
+	}
+	return m.startHelloProbe()
+}
+
+// invalidateHelloProbe rejects any in-flight reply immediately. A later
+// successful backend response or scheduled retry will start a fresh probe.
+func (m *Model) invalidateHelloProbe(epoch string) {
+	if m.helloProbe.cancel != nil {
+		m.helloProbe.cancel()
+		m.helloProbe.cancel = nil
+	}
+	m.helloProbe.latest = m.allocToken()
+	m.helloProbe.pending = false
+	m.helloProbe.known = false
+	if epoch != "" {
+		m.helloProbe.epoch = epoch
+	}
+}
+
+func (m *Model) startHelloProbe() tea.Cmd {
 	b := m.backend
+	if b == nil {
+		return nil
+	}
+	if m.helloProbe.cancel != nil {
+		m.helloProbe.cancel()
+	}
+	tok := m.allocToken()
 	ctx := m.ctx
+	probeCtx, cancel := context.WithCancel(ctx)
+	m.helloProbe.latest = tok
+	m.helloProbe.pending = true
+	m.helloProbe.cancel = cancel
+	m.helloProbe.retry = 0
+	timeout := helloProbeTimeout
 	return func() tea.Msg {
-		if b == nil {
+		callCtx, timeoutCancel := context.WithTimeout(probeCtx, timeout)
+		defer timeoutCancel()
+		defer cancel()
+		h, err := b.Hello(callCtx)
+		if ctx.Err() != nil {
 			return nil
 		}
-		h, err := b.Hello(ctx)
-		return helloMsg{hello: h, err: err}
+		return helloMsg{token: tok, hello: h, err: err}
 	}
+}
+
+func (m *Model) scheduleHelloProbeRetry() tea.Cmd {
+	delay := helloProbeRetryDelay(m.helloProbe.failures)
+	m.helloProbe.failures++
+	retryTok := m.allocToken()
+	m.helloProbe.retry = retryTok
+	ctx := m.ctx
+	return func() tea.Msg {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-timer.C:
+			return helloProbeRetryMsg(retryTok)
+		}
+	}
+}
+
+func (m *Model) receiveHello(msg helloMsg) tea.Cmd {
+	if msg.token != 0 && msg.token != m.helloProbe.latest {
+		return nil
+	}
+	if msg.err != nil {
+		m.store.ApplyHello(msg.hello, msg.err)
+		if msg.token != 0 && m.helloProbe.pending {
+			m.helloProbe.pending = false
+			m.helloProbe.cancel = nil
+			if !m.helloProbe.known {
+				return m.scheduleHelloProbeRetry()
+			}
+		}
+		return nil
+	}
+	wasRetrying := m.helloProbe.failures > 0
+	m.store.ApplyHello(msg.hello, nil)
+	m.helloProbe = helloProbeState{latest: m.helloProbe.latest, known: true, epoch: msg.hello.Epoch}
+	var cmds []tea.Cmd
+	if cmd := m.syncFileScope(); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	if wasRetrying && !m.store.initialDirLoaded {
+		cmds = append(cmds, m.loadDirectoryCmd())
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m *Model) receiveHelloProbeRetry(token uint64) tea.Cmd {
+	if token == 0 || token != m.helloProbe.retry {
+		return nil
+	}
+	m.helloProbe.retry = 0
+	return m.retryHelloProbe()
 }
 
 // Poll for about 15 seconds before falling back to the normal refresh.
@@ -866,11 +984,29 @@ func (m *Model) runPlanCmd(req PlanRunMsg) tea.Cmd {
 	}
 	threadID := m.store.ActiveThreadID
 	cwd := m.store.FocusedWorkspaceCWD()
+	draftModel, draftThinking := m.draftThreadConfig()
+	if draftModel == nil && draftThinking != "" {
+		switch {
+		case m.overlay.settings != nil && m.overlay.settings.Model.ModelID != "":
+			model := m.overlay.settings.Model
+			draftModel = &model
+		case m.store.Intro != nil && m.store.Intro.Model != nil:
+			model := *m.store.Intro.Model
+			draftModel = &model
+		case m.overlay.catalog != nil && m.overlay.catalog.Default.ModelID != "":
+			model := m.overlay.catalog.Default
+			draftModel = &model
+		}
+	}
 	return func() tea.Msg {
 		if req.Worktree {
 			src := sdk.PlanWorktreeSource{Thread: threadID}
 			if !src.Thread.Valid() {
 				src = sdk.PlanWorktreeSource{CWD: cwd}
+				if draftModel != nil {
+					src.Model = draftModel
+					src.ThinkingLevel = draftThinking
+				}
 			}
 			res, err := b.RunPlanInWorktree(ctx, src, sel)
 			return planActionMsg{kind: "run-worktree", threadID: res.ThreadID, err: err}
@@ -926,14 +1062,12 @@ func (m *Model) loadCatalogCmd(query string, delay time.Duration) tea.Cmd {
 	if defaultScope && (!threadID.Valid() || capVer == sdk.ModelCatalogDraftVersion) {
 		threadID = ""
 	}
-	if !defaultScope && !threadID.Valid() {
-		return func() tea.Msg {
-			return catalogLoadedMsg{token: tok, err: errNoActiveThread}
-		}
-	}
-	if threadID == "" && capVer != 0 && capVer != sdk.ModelCatalogDraftVersion {
-		return func() tea.Msg {
-			return catalogLoadedMsg{token: tok, err: errNoActiveThread}
+	if !threadID.Valid() {
+		threadID = ""
+		if capVer != 0 && capVer != sdk.ModelCatalogDraftVersion {
+			return func() tea.Msg {
+				return catalogLoadedMsg{token: tok, err: errNoActiveThread}
+			}
 		}
 	}
 	useSearch := m.canSearchModelCatalog()
@@ -966,6 +1100,9 @@ func (m *Model) loadCatalogCmd(query string, delay time.Duration) tea.Cmd {
 				return nil
 			}
 			if err == nil || !sdk.IsCode(err, "unsupported_capability") || !threadID.Valid() {
+				if err != nil && !threadID.Valid() && !defaultScope && sdk.IsCode(err, "unsupported_capability") {
+					err = errNoActiveThread
+				}
 				return catalogLoadedMsg{token: tok, query: cleanQuery, remote: true, catalog: cat, err: err}
 			}
 		}
@@ -1127,6 +1264,22 @@ func (m *Model) applyModelCmd(msg ApplyModelMsg) tea.Cmd {
 	if !msg.Default && level == "" {
 		level = currentThinking(m.store, m.overlay.settings, false)
 	}
+	if !msg.Default && !threadID.Valid() {
+		if capVer := m.store.Capabilities["modelCatalog"]; capVer != 0 && capVer != sdk.ModelCatalogDraftVersion {
+			return func() tea.Msg { return configAppliedMsg{err: errNoActiveThread} }
+		}
+		model := msg.Model
+		m.store.DraftModel = &model
+		m.store.DraftThinking = level
+		m.store.DraftThinkingLevels = slices.Clone(msg.ThinkingLevels)
+		m.store.Notice = "Model for first prompt: " + msg.Model.ModelID
+		m.store.NoticeRole = theme.RoleQuiet
+		if m.overlay.Kind() == OverlayModelPicker {
+			m.stopCatalogSearch()
+			m.overlay.Close()
+		}
+		return m.syncFilePicker()
+	}
 	return func() tea.Msg {
 		if b == nil {
 			return nil
@@ -1139,9 +1292,6 @@ func (m *Model) applyModelCmd(msg ApplyModelMsg) tea.Cmd {
 			snap, err := b.ConfigureSettings(ctx, change)
 			return configAppliedMsg{notice: "Default model: " + msg.Model.ModelID, settings: &snap, err: err}
 		}
-		if !threadID.Valid() {
-			return configAppliedMsg{err: errNoActiveThread}
-		}
 		err := b.ConfigureCatalogThread(ctx, threadID, &msg.Model, level)
 		return configAppliedMsg{notice: "Model: " + msg.Model.ModelID, err: err}
 	}
@@ -1151,6 +1301,23 @@ func (m *Model) applyThinkingCmd(msg ApplyThinkingMsg) tea.Cmd {
 	b := m.backend
 	ctx := m.ctx
 	threadID := m.store.ActiveThreadID
+	if !msg.Default && !threadID.Valid() {
+		if capVer := m.store.Capabilities["modelCatalog"]; capVer != 0 && capVer != sdk.ModelCatalogDraftVersion {
+			return func() tea.Msg { return configAppliedMsg{err: errNoActiveThread} }
+		}
+		if m.store.DraftModel != nil && len(m.store.DraftThinkingLevels) > 0 && !slices.Contains(m.store.DraftThinkingLevels, msg.Level) {
+			m.store.Notice = "Thinking " + msg.Level + " unavailable for " + m.store.DraftModel.ModelID
+			m.store.NoticeRole = theme.RoleWarning
+			return nil
+		}
+		m.store.DraftThinking = msg.Level
+		m.store.Notice = "Thinking for first prompt: " + msg.Level
+		m.store.NoticeRole = theme.RoleQuiet
+		if m.overlay.Kind() == OverlayThinkingPicker {
+			m.overlay.Close()
+		}
+		return m.syncFilePicker()
+	}
 	return func() tea.Msg {
 		if b == nil {
 			return nil
@@ -1158,9 +1325,6 @@ func (m *Model) applyThinkingCmd(msg ApplyThinkingMsg) tea.Cmd {
 		if msg.Default {
 			snap, err := b.ConfigureSettings(ctx, sdk.SettingsChange{ThinkingLevel: msg.Level})
 			return configAppliedMsg{notice: "Default thinking: " + msg.Level, settings: &snap, err: err}
-		}
-		if !threadID.Valid() {
-			return configAppliedMsg{err: errNoActiveThread}
 		}
 		err := b.ConfigureCatalogThread(ctx, threadID, nil, msg.Level)
 		return configAppliedMsg{notice: "Thinking: " + msg.Level, err: err}
@@ -1338,6 +1502,25 @@ func (m *Model) startIntroWatch(scope sdk.IntroScope) tea.Cmd {
 	)
 }
 
+func (m *Model) draftThreadConfig() (*sdk.Model, string) {
+	if m.store.ActiveThreadID.Valid() {
+		return nil, ""
+	}
+	var model *sdk.Model
+	if m.store.DraftModel != nil {
+		cp := *m.store.DraftModel
+		model = &cp
+	}
+	thinking := m.store.DraftThinking
+	if model != nil && thinking == "" {
+		thinking = currentThinking(m.store, m.overlay.settings, false)
+		if thinking == "" {
+			thinking = "off"
+		}
+	}
+	return model, thinking
+}
+
 func (m *Model) createThreadCmd(req CreateThreadMsg, autoSubmit *SubmitPromptMsg) tea.Cmd {
 	if req.selectionSeq == 0 {
 		req = m.store.newThreadRequest(req.WorkspaceID, req.CWD)
@@ -1352,6 +1535,7 @@ func (m *Model) createThreadCmd(req CreateThreadMsg, autoSubmit *SubmitPromptMsg
 			cwd = m.opts.CWD
 		}
 	}
+	draftModel, draftThinking := m.draftThreadConfig()
 	return func() tea.Msg {
 		if b == nil {
 			return nil
@@ -1364,6 +1548,18 @@ func (m *Model) createThreadCmd(req CreateThreadMsg, autoSubmit *SubmitPromptMsg
 					return threadCreatedMsg{selectionSeq: req.selectionSeq, err: err}
 				}
 			}
+		}
+		if draftModel != nil {
+			th, err := b.NewCatalogThread(ctx, cwd, *draftModel, draftThinking)
+			if err != nil {
+				return threadCreatedMsg{selectionSeq: req.selectionSeq, err: err}
+			}
+			row := sdk.ThreadDirectoryRow{
+				ID:       th.ID,
+				Status:   "idle",
+				Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: cwd},
+			}
+			return threadCreatedMsg{selectionSeq: req.selectionSeq, row: row, workspaceID: wsID, cwd: cwd, autoSubmit: autoSubmit, model: draftModel, thinking: draftThinking}
 		}
 		row, err := b.CreateThread(ctx, sdk.ThreadCreation{CWD: cwd})
 		if err != nil {
@@ -1378,7 +1574,19 @@ func (m *Model) createThreadCmd(req CreateThreadMsg, autoSubmit *SubmitPromptMsg
 				Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: cwd},
 			}
 		}
-		return threadCreatedMsg{selectionSeq: req.selectionSeq, row: row, workspaceID: wsID, cwd: cwd, autoSubmit: autoSubmit}
+		var notice, appliedThinking string
+		if draftThinking != "" {
+			if cfgErr := b.ConfigureCatalogThread(ctx, row.ID, nil, draftThinking); cfgErr != nil {
+				notice = "Thinking was not applied: " + text.OneLine(cfgErr.Error())
+				if autoSubmit != nil {
+					notice = "Thinking was not applied; prompt not submitted: " + text.OneLine(cfgErr.Error())
+					autoSubmit = nil
+				}
+			} else {
+				appliedThinking = draftThinking
+			}
+		}
+		return threadCreatedMsg{selectionSeq: req.selectionSeq, row: row, workspaceID: wsID, cwd: cwd, autoSubmit: autoSubmit, thinking: appliedThinking, notice: notice}
 	}
 }
 
@@ -1489,7 +1697,7 @@ func (m *Model) setFocus(zone FocusZone) tea.Cmd {
 	if zone == FocusRail {
 		m.rail.Sync(m.store)
 	}
-	return tea.Batch(m.threadView.SetFocused(zone == FocusComposer), m.ensureWaveTick())
+	return tea.Batch(m.threadView.SetFocused(zone == FocusComposer), m.syncFilePicker(), m.ensureWaveTick())
 }
 
 func (m *Model) jumpOpenThread(delta int) tea.Cmd {
@@ -1639,8 +1847,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	// Server edge events -> Store.
 	case helloMsg:
-		m.store.ApplyHello(msg.hello, msg.err)
-		return m, m.syncFileScope()
+		return m, m.receiveHello(msg)
+
+	case helloProbeRetryMsg:
+		return m, m.receiveHelloProbeRetry(uint64(msg))
 
 	case fileScopeMsg:
 		return m, m.receiveFileScope(msg)
@@ -1670,11 +1880,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.err != nil || !msg.indexing {
 			m.dirRetryCount = 0
-			if m.store.Notice == "Indexing threads…" {
+			if m.store.Notice == "Indexing threads…" || (msg.err == nil && strings.HasPrefix(m.store.Notice, "Directory: ")) {
 				m.store.Notice = ""
 			}
 		}
 		if msg.err != nil {
+			m.invalidateHelloProbe("")
 			if len(m.dirAccRows) == 0 {
 				m.store.Notice = "Directory: " + text.OneLine(msg.err.Error())
 				m.store.NoticeRole = theme.RoleWarning
@@ -1706,7 +1917,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.rail.SyncPreserveScroll(m.store)
 		// Directory updates populate the rail; startup stays on the intro until
 		// the user opens a thread or submits the first prompt.
-		cmds = append(cmds, m.notifyOpenTransition(prevOpen), m.syncDirectoryWatch(), m.syncFileScope(), m.syncWorkspaceTrust(), m.ensureFastTick(), m.ensureWaveTick())
+		cmds = append(cmds, m.notifyOpenTransition(prevOpen), m.retryHelloProbe(), m.syncDirectoryWatch(), m.syncFileScope(), m.syncWorkspaceTrust(), m.ensureFastTick(), m.ensureWaveTick())
 		if !msg.indexing && msg.nextCursor != "" && msg.page > 0 && msg.page < 5 {
 			cmds = append(cmds, m.loadDirectoryPageCmd(msg.seq, msg.page+1, msg.nextCursor))
 		}
@@ -1732,12 +1943,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.rail.SyncPreserveScroll(m.store)
 			notify = m.notifyOpenTransition(prevOpen)
+		} else {
+			m.invalidateHelloProbe("")
 		}
 		next := nextFromChan(m.ctx, msg.token, m.dirWatch.ch,
 			func(t uint64, u sdk.ThreadDirectoryUpdate) tea.Msg { return dirWatchMsg{token: t, update: u} },
 			func(t uint64) tea.Msg { return dirWatchClosedMsg{token: t} },
 		)
-		return m, tea.Batch(next, refresh, notify, m.ensureFastTick(), m.ensureWaveTick())
+		return m, tea.Batch(next, refresh, notify, m.retryHelloProbe(), m.ensureFastTick(), m.ensureWaveTick())
 
 	case dirWatchClosedMsg:
 		if msg.token == m.dirWatch.token {
@@ -1751,12 +1964,22 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		var cmds []tea.Cmd
 		if msg.update.Err != nil {
+			m.invalidateHelloProbe("")
 			m.store.ConnectErr = text.OneLine(msg.update.Err.Error())
 		} else {
+			if epoch := msg.update.Snapshot.Epoch; epoch != "" && epoch != m.helloProbe.epoch {
+				m.invalidateHelloProbe(epoch)
+			}
 			prevOpen := m.snapshotOpenAttention()
 			if m.store.ApplySnapshot(msg.update.Snapshot, m.now) {
 				cmds = append(cmds, m.notifyOpenTransition(prevOpen))
 				m.rail.SyncPreserveScroll(m.store)
+			}
+			if probeCmd := m.retryHelloProbe(); probeCmd != nil {
+				cmds = append(cmds, probeCmd)
+			}
+			if scopeCmd := m.syncFileScope(); scopeCmd != nil {
+				cmds = append(cmds, scopeCmd)
 			}
 			if tCmd := m.ensureFastTick(); tCmd != nil {
 				cmds = append(cmds, tCmd)
@@ -1903,8 +2126,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			prevOpen := m.snapshotOpenAttention()
 			m.store.ApplyIntro(msg.update.Report)
 			m.rail.SyncPreserveScroll(m.store)
-			cmds = append(cmds, m.notifyOpenTransition(prevOpen), m.ensureFastTick(), m.ensureWaveTick())
+			cmds = append(cmds, m.notifyOpenTransition(prevOpen), m.retryHelloProbe(), m.ensureFastTick(), m.ensureWaveTick())
 		} else {
+			m.invalidateHelloProbe("")
 			m.store.ApplyIntroErr(msg.update.Err)
 		}
 		cmds = append(cmds, nextFromChan(m.ctx, msg.token, m.introFeed.ch,
@@ -1935,6 +2159,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds := []tea.Cmd{m.loadDirectoryCmd()}
 		if current {
 			cmds = append(cmds, m.switchThread(msg.row.ID), m.setFocus(FocusComposer))
+			if msg.model != nil || msg.thinking != "" {
+				var model *sdk.Model
+				if msg.model != nil {
+					cp := *msg.model
+					model = &cp
+				}
+				m.store.ActiveState = &sdk.State{
+					Thread: sdk.Thread{ID: msg.row.ID},
+					Agent:  sdk.Agent{Model: model, ThinkingLevel: msg.thinking, CWD: msg.cwd},
+				}
+			}
+			if msg.notice != "" {
+				m.store.Notice = msg.notice
+				m.store.NoticeRole = theme.RoleWarning
+			}
 		} else {
 			m.rail.SyncPreserveScroll(m.store)
 		}
@@ -2153,7 +2392,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case CloseOverlayMsg:
 		m.stopCatalogSearch()
 		m.overlay.Close()
-		return m, m.syncWorkspaceTrust()
+		return m, tea.Batch(m.syncWorkspaceTrust(), m.syncFilePicker())
 
 	case RunPaletteActionMsg:
 		if msg.ActionID == "load-catalog" {
@@ -2605,12 +2844,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Match v1: close overlays/help or clear non-empty draft before quitting.
 			if m.showHelp {
 				m.showHelp = false
-				return m, m.syncWorkspaceTrust()
+				return m, tea.Batch(m.syncWorkspaceTrust(), m.syncFilePicker())
 			}
 			if m.overlay.Active() {
 				m.stopCatalogSearch()
 				m.overlay.Close()
-				return m, m.syncWorkspaceTrust()
+				return m, tea.Batch(m.syncWorkspaceTrust(), m.syncFilePicker())
 			}
 			if m.mainMode == MainThread && !m.threadView.ComposerEmpty() {
 				m.threadView.ClearComposer()
@@ -2627,7 +2866,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.showHelp {
 			if msg.String() == "esc" || msg.String() == "?" {
 				m.showHelp = false
-				return m, m.syncWorkspaceTrust()
+				return m, tea.Batch(m.syncWorkspaceTrust(), m.syncFilePicker())
 			}
 			return m, nil
 		}
