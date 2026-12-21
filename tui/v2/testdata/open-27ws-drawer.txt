@@ -1,4 +1,4 @@
- HUSH           esc close │                               ⏎1 ◐1 ✓1   tab ▸ rail 
+ HUSH ▅▄▃▂▄▆    esc close │                               ⏎1 ◐1 ✓1   tab ▸ rail 
 ──────────────────────────│ions to workspace trust, plan tools and coding… 7/8  
  ▾ WORKSPACES          27 │─────────────────────────────────────────────────────
  ▾ open                 4 │ allocates extra slices on patch.                    

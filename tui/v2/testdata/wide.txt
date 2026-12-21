@@ -1,4 +1,4 @@
- HUSH             ● up 4m │ code look · hush · ⌥ main                                                    ctx ▰▰▱▱▱ 31% · 38.3M tok / $25.12 
+ HUSH ▅▄▃▂▄▆      ● up 4m │ code look · hush · ⌥ main                                                    ctx ▰▰▱▱▱ 31% · 38.3M tok / $25.12 
 ──────────────────────────│─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  ▾ WORKSPACES           5 │  │ Look at how the review simplifications touch workspace trust.                                                
  ▾ open                 1 │                                                                                                                 

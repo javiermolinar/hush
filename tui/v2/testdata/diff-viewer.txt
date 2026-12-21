@@ -1,4 +1,4 @@
- HUSH             ● up 4m │ Diff · internal/trust/policy.go                                                                             1/2 
+ HUSH ▅▄▃▂▄▆      ● up 4m │ Diff · internal/trust/policy.go                                                                             1/2 
 ──────────────────────────│─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  ▾ WORKSPACES           5 │          @@ -10,4 +10,5 @@ func NewClient() *http.Client {                                                      
  ▾ open                 1 │  10   10  func NewClient() *http.Client {                                                                       

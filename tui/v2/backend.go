@@ -189,6 +189,7 @@ type threadCreatedMsg struct {
 	workspaceID string
 	cwd         string
 	autoSubmit  string
+	autoImages  []sdk.Image
 	err         error
 }
 
@@ -206,6 +207,10 @@ type abortResultMsg struct {
 type tickMsg struct {
 	gen uint64
 	now time.Time
+}
+
+type waveTickMsg struct {
+	gen uint64
 }
 
 type dirRefreshTickMsg struct{}

@@ -601,6 +601,7 @@ func TestFocusRailNavigationAndThreadSwitch(t *testing.T) {
 	m.Update(dirLoadedMsg{seq: m.dirSeq, threads: fb.threads, workspaces: fb.workspaces})
 	m.store.SetActiveThread("1")
 	m.rail.Sync(m.store)
+	m.rail.FocusActiveThread("1")
 
 	// Tab on empty composer focuses the rail immediately on the first Update.
 	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})

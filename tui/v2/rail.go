@@ -2,6 +2,7 @@ package v2
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,7 +21,11 @@ const (
 	defaultVisibleOpen      = 8
 	minWorkspacesScrollRows = 6
 	railHeaderRows          = 2 // brand row + divider
+	brandWaveMaxCols        = 6
+	brandWavePeriod         = 80 * time.Millisecond
 )
+
+var brandWaveGlyphs = [...]string{"▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"}
 
 const (
 	railSecWorkspaces = iota
@@ -169,6 +174,8 @@ type railCacheKey struct {
 	attRunning       int
 	attUnread        int
 	runningNowSec    int64
+	brandWave        bool
+	reducedMotion    bool
 }
 
 // RailModel owns the single flat-cursor left rail across WORKSPACES (including
@@ -198,10 +205,13 @@ type RailModel struct {
 	filterActive     bool
 	filterQuery      string
 
-	syncRev     uint64
-	cacheKey    railCacheKey
-	cachedLines []string
-	cacheValid  bool
+	syncRev         uint64
+	waveFrame       uint64
+	cachedWaveFrame uint64
+	reducedMotion   bool
+	cacheKey        railCacheKey
+	cachedLines     []string
+	cacheValid      bool
 }
 
 func NewRailModel(keys RailKeys) RailModel {
@@ -220,6 +230,17 @@ func (r *RailModel) SetHeight(height int) {
 
 func (r *RailModel) SetPlusSelectedOnly(v bool) {
 	r.plusSelectedOnly = v
+}
+
+func (r *RailModel) SetReducedMotion(v bool) {
+	if r.reducedMotion != v {
+		r.reducedMotion = v
+		r.cacheValid = false
+	}
+}
+
+func (r *RailModel) SetWaveFrame(frame uint64) {
+	r.waveFrame = frame
 }
 
 func (r *RailModel) SetActiveOverlay(planID string, agentID sdk.ID) {
@@ -1272,6 +1293,8 @@ func (r *RailModel) buildCacheKey(store *Store, pal *theme.Palette, width, heigh
 		attRunning:       attRun,
 		attUnread:        attUnread,
 		runningNowSec:    runningSec,
+		brandWave:        store.HasRunningAgent(),
+		reducedMotion:    r.reducedMotion,
 	}
 }
 
@@ -1284,6 +1307,10 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 	}
 	ck := r.buildCacheKey(store, pal, width, height, focused, drawer, now)
 	if r.cacheValid && r.cacheKey == ck && len(r.cachedLines) == height {
+		if ck.brandWave && r.cachedWaveFrame != r.waveFrame {
+			r.cachedLines[0] = r.renderBrand(store, pal, width, drawer, now)
+			r.cachedWaveFrame = r.waveFrame
+		}
 		return r.cachedLines
 	}
 
@@ -1297,6 +1324,7 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 	}
 
 	appendRow(r.renderBrand(store, pal, width, drawer, now), -1)
+	r.cachedWaveFrame = r.waveFrame
 	if height == 1 {
 		r.renderedRows = rowMap
 		r.cachedLines = out
@@ -1486,6 +1514,26 @@ func (r *RailModel) ensureVisible(bodyHeight int) {
 	r.clampScrollAllocated()
 }
 
+func renderBrandWave(cols int, frame uint64, reducedMotion bool, pal *theme.Palette) string {
+	if cols <= 0 {
+		return ""
+	}
+	phase := float64(frame) * 0.35
+	if reducedMotion {
+		phase = 0
+	}
+	var b strings.Builder
+	for i := range cols {
+		x := float64(i)
+		v := 0.5 + 0.32*math.Sin(phase-x*0.9) + 0.18*math.Sin(phase*1.7+x*1.4)
+		taper := 1.0 - 0.35*(x/float64(max(1, cols)))
+		level := int(math.Round(v * taper * float64(len(brandWaveGlyphs)-1)))
+		level = max(0, min(len(brandWaveGlyphs)-1, level))
+		b.WriteString(brandWaveGlyphs[level])
+	}
+	return pal.Ink(theme.RoleAccent, b.String())
+}
+
 func (r *RailModel) renderBrand(store *Store, pal *theme.Palette, width int, drawer bool, now time.Time) string {
 	if r.filterActive || r.filterQuery != "" {
 		q := text.Truncate(text.OneLine(r.filterQuery), max(1, width-6))
@@ -1494,18 +1542,24 @@ func (r *RailModel) renderBrand(store *Store, pal *theme.Palette, width int, dra
 		return joinLeftRight(left, right, width)
 	}
 	left := " " + pal.Ink(theme.RoleStrong, "HUSH")
-	if drawer {
-		right := pal.Ink(theme.RoleQuiet, "esc close") + " "
-		return joinLeftRight(left, right, width)
-	}
 	var right string
-	switch {
-	case !store.Connected:
-		right = pal.Ink(theme.RoleQuiet, "○ offline") + " "
-	case !store.StartedAt.IsZero() && now.After(store.StartedAt):
-		right = pal.Ink(theme.RoleAccent, "●") + " " + pal.Ink(theme.RoleQuiet, "up "+FormatShortElapsed(now.Sub(store.StartedAt))) + " "
-	default:
-		right = pal.Ink(theme.RoleAccent, "●") + " " + pal.Ink(theme.RoleQuiet, "online") + " "
+	if drawer {
+		right = pal.Ink(theme.RoleQuiet, "esc close") + " "
+	} else {
+		switch {
+		case !store.Connected:
+			right = pal.Ink(theme.RoleQuiet, "○ offline") + " "
+		case !store.StartedAt.IsZero() && now.After(store.StartedAt):
+			right = pal.Ink(theme.RoleAccent, "●") + " " + pal.Ink(theme.RoleQuiet, "up "+FormatShortElapsed(now.Sub(store.StartedAt))) + " "
+		default:
+			right = pal.Ink(theme.RoleAccent, "●") + " " + pal.Ink(theme.RoleQuiet, "online") + " "
+		}
+	}
+	if store.HasRunningAgent() {
+		avail := width - text.Width(left) - text.Width(right) - 3
+		if cols := min(brandWaveMaxCols, avail); cols >= 3 {
+			left += " " + renderBrandWave(cols, r.waveFrame, r.reducedMotion, pal)
+		}
 	}
 	return joinLeftRight(left, right, width)
 }

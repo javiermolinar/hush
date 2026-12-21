@@ -122,6 +122,11 @@ type mainPaneCacheKey struct {
 	failureDetail   string
 	stoppedAtUnix   int64
 	cacheSize       int
+	introRev        uint64
+	introConnected  bool
+	introErr        string
+	introThreads    int
+	introMinute     int64
 }
 
 type ThreadViewModel struct {
@@ -174,6 +179,7 @@ type ThreadViewModel struct {
 	diffBadgeStartX int
 	diffBadgeEndX   int
 	hitRegions      []hitRegion
+	introHits       []introHitRegion
 	slashPopupY     int
 	slashPopupEndY  int
 	slashPopupIDs   []string
@@ -667,7 +673,7 @@ func (tv ThreadViewModel) Update(msg tea.Msg, store *Store, focused bool) (Threa
 // SyncTranscript refreshes only the visible viewport rows lazily from the
 // newest block back (or from the current scroll anchor), reusing cached entry
 // layouts across streaming tokens and thread switches.
-func (tv *ThreadViewModel) SyncTranscript(store *Store, pal *theme.Palette) {
+func (tv *ThreadViewModel) SyncTranscript(store *Store, pal *theme.Palette, now time.Time) {
 	tv.SyncTheme(pal)
 	if tv.cacheThreadID != store.ActiveThreadID {
 		tv.cacheThreadID = store.ActiveThreadID
@@ -679,16 +685,16 @@ func (tv *ThreadViewModel) SyncTranscript(store *Store, pal *theme.Palette) {
 	}
 
 	entries := store.Entries()
-	sig := transcriptSignature(store, len(entries), tv.width, tv.vpHeight, pal.Revision, tv.showReasoning, &tv.vp)
+	sig := transcriptSignature(store, len(entries), tv.width, tv.vpHeight, pal.Revision, tv.showReasoning, &tv.vp, now)
 	if sig == tv.lastRenderedSig {
 		return
 	}
 	tv.lastRenderedSig = sig
 
-	tv.renderVisibleTranscript(store, entries, pal)
+	tv.renderVisibleTranscript(store, entries, pal, now)
 }
 
-func transcriptSignature(store *Store, entryCount, width, vpHeight int, themeRev uint64, showReasoning bool, vp *transcriptViewport) string {
+func transcriptSignature(store *Store, entryCount, width, vpHeight int, themeRev uint64, showReasoning bool, vp *transcriptViewport, now time.Time) string {
 	var b strings.Builder
 	b.WriteString(string(store.ActiveThreadID))
 	b.WriteByte('|')
@@ -699,6 +705,24 @@ func transcriptSignature(store *Store, entryCount, width, vpHeight int, themeRev
 	b.WriteString(strconv.Itoa(vpHeight))
 	b.WriteByte('|')
 	b.WriteString(strconv.FormatUint(themeRev, 10))
+	if !store.ActiveThreadID.Valid() {
+		b.WriteString("|intro:")
+		b.WriteString(strconv.FormatUint(store.IntroRev, 10))
+		if store.Connected {
+			b.WriteString(":1:")
+		} else {
+			b.WriteString(":0:")
+		}
+		b.WriteString(strconv.Itoa(len(store.Threads)))
+		b.WriteByte(':')
+		b.WriteString(strconv.FormatInt(introAgeMinute(store, now), 10))
+		b.WriteByte(':')
+		b.WriteString(store.ActiveWorkspaceName())
+		b.WriteByte(':')
+		b.WriteString(store.ConnectErr)
+		b.WriteByte(':')
+		b.WriteString(store.IntroErr)
+	}
 	if vp != nil {
 		if vp.atBottom {
 			b.WriteString("|bot")
@@ -903,7 +927,7 @@ func entryHasImage(e sdk.Entry) bool {
 	return false
 }
 
-func (tv *ThreadViewModel) renderVisibleTranscript(store *Store, entries []sdk.Entry, pal *theme.Palette) {
+func (tv *ThreadViewModel) renderVisibleTranscript(store *Store, entries []sdk.Entry, pal *theme.Palette, now time.Time) {
 	vpH := max(1, tv.vpHeight)
 	bodyW := max(10, tv.width-3) // 2-cell left margin + 1 right margin
 	cwd := store.ActiveThreadCWD()
@@ -919,6 +943,20 @@ func (tv *ThreadViewModel) renderVisibleTranscript(store *Store, entries []sdk.E
 		tv.lastCacheEnv = env
 	}
 	md := markdown.Renderer{Palette: pal, Workspace: cwd}
+
+	if !store.ActiveThreadID.Valid() {
+		rows, hits := tv.renderStartupIntro(store, pal, now, vpH)
+		tv.introHits = hits
+		tv.blocks = nil
+		tv.blockState = blockIndexState{}
+		tv.lastBlockKey = blockIndexKey{}
+		tv.vp.atBottom = true
+		tv.atBottom = true
+		tv.vp.pendingScroll = 0
+		tv.vp.setVisibleRows(rows, tv.width, vpH, false)
+		return
+	}
+	tv.introHits = tv.introHits[:0]
 
 	if len(entries) == 0 && (store.ActiveState == nil || store.ActiveState.Streaming == nil) {
 		wsName := store.ActiveWorkspaceName()
@@ -1706,6 +1744,11 @@ func (tv *ThreadViewModel) buildMainCacheKey(store *Store, pal *theme.Palette, f
 		failureDetail:   failDetail,
 		stoppedAtUnix:   store.StoppedAt.UnixMilli(),
 		cacheSize:       len(tv.cache),
+		introRev:        store.IntroRev,
+		introConnected:  store.Connected,
+		introErr:        store.IntroErr,
+		introThreads:    len(store.Threads),
+		introMinute:     introAgeMinute(store, now),
 	}
 }
 
@@ -1730,7 +1773,7 @@ func (tv *ThreadViewModel) ViewLines(store *Store, pal *theme.Palette, focus Foc
 	headerLines := tv.renderHeaderLines(store, pal, layout)
 	tv.headerRows = len(headerLines)
 	tv.resizeInternal()
-	tv.SyncTranscript(store, pal)
+	tv.SyncTranscript(store, pal, now)
 
 	lines := make([]string, 0, tv.height)
 
@@ -1831,9 +1874,21 @@ func (tv *ThreadViewModel) HandleClick(localX, y int, store *Store) tea.Cmd {
 			return func() tea.Msg { return OpenURLLinkMsg{URL: target.url} }
 		}
 	}
-	// 4. Transcript-internal interactive rows: code-block copy rules & burst/thought toggles.
+	// 4. Transcript-internal interactive rows: startup links, code-block copy rules & burst/thought toggles.
 	if y >= tv.vpStartY && y < tv.vpStartY+tv.vpHeight {
 		row := y - tv.vpStartY
+		for _, ih := range tv.introHits {
+			if row == ih.row && localX >= ih.startX && localX < ih.endX {
+				if ih.threadID.Valid() {
+					tid := ih.threadID
+					return func() tea.Msg { return SwitchThreadMsg{ThreadID: tid} }
+				}
+				if ih.action != "" {
+					act := ih.action
+					return func() tea.Msg { return RunPaletteActionMsg{ActionID: act} }
+				}
+			}
+		}
 		if row >= 0 && row < len(tv.vp.visibleHasCodeCopy) && tv.vp.visibleHasCodeCopy[row] {
 			ref := tv.vp.visibleCodeCopy[row]
 			return func() tea.Msg { return ref }

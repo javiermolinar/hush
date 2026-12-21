@@ -154,11 +154,14 @@ func TestLaunchWorkspacePaginationReplacesSyntheticOnLaterPage(t *testing.T) {
 		threads:    []sdk.ThreadDirectoryRow{olderRow},
 		workspaces: []*sdk.ThreadWorkspace{{ID: "git:/work/older-repo/.git", Name: "older-repo"}},
 	})
-	if m.store.ActiveThreadID != "77" {
-		t.Fatalf("expected page 2 to select launch workspace thread 77, got %q", m.store.ActiveThreadID)
+	if m.store.ActiveThreadID.Valid() {
+		t.Fatalf("expected page 2 to stay on startup screen instead of auto-selecting thread, got %q", m.store.ActiveThreadID)
 	}
 	if m.store.Workspaces[0].ID != "git:/work/older-repo/.git" {
 		t.Fatalf("expected canonical older-repo at index 0, got %+v", m.store.Workspaces[0])
+	}
+	if len(m.store.Workspaces[0].Threads) != 1 || m.store.Workspaces[0].Threads[0] != "77" {
+		t.Fatalf("expected older-repo workspace to contain thread 77, got %v", m.store.Workspaces[0].Threads)
 	}
 }
 
