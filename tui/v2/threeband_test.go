@@ -221,6 +221,9 @@ func TestThreeBandLayoutInvariants(t *testing.T) {
 			}
 
 			// Rail wheel scroll ONLY reacts inside body (ignored on header row 0).
+			m.store.ShowAllWorkspaces = true
+			m.rail.Sync(m.store)
+			_ = m.View()
 			scrollBefore := m.rail.sections[railSecWorkspaces].scroll
 			m.Update(tea.MouseWheelMsg{X: 5, Y: 0, Button: tea.MouseWheelDown})
 			if m.rail.sections[railSecWorkspaces].scroll != scrollBefore {
@@ -230,6 +233,8 @@ func TestThreeBandLayoutInvariants(t *testing.T) {
 			if m.rail.sections[railSecWorkspaces].scroll <= scrollBefore {
 				t.Fatal("wheel scroll inside rail body must scroll WORKSPACES")
 			}
+			m.store.ShowAllWorkspaces = false
+			m.rail.Sync(m.store)
 
 			// 2. Wide rail focused (180x36): rail last row shows contextual bubbles/help hints on Chrome.
 			m.setFocus(FocusRail)

@@ -229,6 +229,7 @@ type ExpandWorkspaceMsg struct {
 	WorkspaceID string
 	Expanded    bool
 }
+type ToggleShowAllWorkspacesMsg struct{}
 type ToggleShowAllThreadsMsg struct {
 	WorkspaceID string
 }

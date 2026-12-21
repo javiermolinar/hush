@@ -806,9 +806,13 @@ func TestRailCapsThreadsStaysCollapsedAndScrollsWithMouse(t *testing.T) {
 	m.rail.Sync(m.store)
 
 	plain := ansi.Strip(m.View().Content)
-	// Expanded waypoint should show "older · 7" instead of dumping all 12 threads, leaving other workspaces visible.
+	// Expanded waypoint should show "older · 7" instead of dumping all 12 threads, leaving other workspaces visible,
+	// and fold the remaining workspaces behind "more · 10".
 	if !strings.Contains(plain, "older · 7") {
 		t.Fatalf("expected 'older · 7' cap row in rail:\n%s", plain)
+	}
+	if !strings.Contains(plain, "more · 10") {
+		t.Fatalf("expected 'more · 10' workspace fold row in rail:\n%s", plain)
 	}
 	if !strings.Contains(plain, "repo-30") {
 		t.Fatalf("expected sibling workspaces to remain visible in rail:\n%s", plain)
@@ -830,7 +834,9 @@ func TestRailCapsThreadsStaysCollapsedAndScrollsWithMouse(t *testing.T) {
 		t.Fatalf("expected collapsed workspace to stay collapsed after refresh, got %q", m.store.ExpandedWorkspaceID)
 	}
 
-	// Mouse wheel down over rail scrolls the rail list.
+	// Expanding "more · 10" exposes all workspaces; mouse wheel down scrolls the rail list.
+	m.Update(ToggleShowAllWorkspacesMsg{})
+	_ = m.View()
 	beforeScroll := m.rail.scroll
 	m.Update(tea.MouseWheelMsg{X: 4, Y: 5, Button: tea.MouseWheelDown})
 	if m.rail.scroll <= beforeScroll {

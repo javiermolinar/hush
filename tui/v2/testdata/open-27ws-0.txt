@@ -7,22 +7,22 @@
    ✓ hush hist 3          │                                                                                                                 
    ✓ hush hist 4          │                                                                                                                 
  ▸ tempo ·                │                                                                                                                 
- ▸ grafana                │                                                                                                                 
- ▸ mimir                  │                                                                                                                 
  ▸ loki ·                 │                                                                                                                 
- ▸ alloy                  │                                                                                                                 
- ▸ beyla                  │                                                                                                                 
- ▸ pyroscope              │                                                                                                                 
- ▸ k6                     │                                                                                                                 
  ▸ canvas ·               │                                                                                                                 
  ▸ francix ·              │                                                                                                                 
- ▸ waypoint               │                                                                                                                 
- ▸ rex                    │                                                                                                                 
- ▸ lumbrera               │                                                                                                                 
- ▸ hunk                   │                                                                                                                 
- ▸ ketch                  │                                                                                                                 
- ▸ scratch                │                                                                                                                 
  ▸ infra ·                │                                                                                                                 
+   more · 21              │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
                           │                                                                                                                 
  ▸ PLANS     ◐ 2 · 9 open │                                                                                                                 
                           │╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────╮

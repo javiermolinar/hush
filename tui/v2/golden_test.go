@@ -984,13 +984,25 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 		m.Update(tea.WindowSizeMsg{Width: 140, Height: 24})
 		m.rail.Sync(m.store)
 
-		// 1. Even with 30 workspaces and PLANS/AGENTS collapsed, all 3 headers are visible.
+		// 1. Even with 30+ workspaces and PLANS/AGENTS collapsed, default fold shows "more · 26"
+		//    and all 3 headers are visible.
 		v := m.View()
 		assertFrameGeometry(t, v.Content, 140, 24)
 		plain := ansi.Strip(v.Content)
+		for _, want := range []string{"WORKSPACES", "PLANS", "AGENTS", "more · 26"} {
+			if !strings.Contains(plain, want) {
+				t.Fatalf("expected %q visible with 30 workspaces:\n%s", want, plain)
+			}
+		}
+
+		// Expand all 30 workspaces so WORKSPACES overflows a 24-row terminal.
+		m.Update(ToggleShowAllWorkspacesMsg{})
+		v = m.View()
+		assertFrameGeometry(t, v.Content, 140, 24)
+		plain = ansi.Strip(v.Content)
 		for _, want := range []string{"WORKSPACES", "PLANS", "AGENTS"} {
 			if !strings.Contains(plain, want) {
-				t.Fatalf("expected pinned %q header visible with 30 workspaces:\n%s", want, plain)
+				t.Fatalf("expected pinned %q header visible with 30 expanded workspaces:\n%s", want, plain)
 			}
 		}
 

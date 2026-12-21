@@ -1767,7 +1767,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.token != m.gitFeed.token {
 			return m, nil
 		}
+		wasDirty := m.store.ChangedFileCount() > 0
 		m.store.ApplyGitDiff(msg.update)
+		if (m.store.ChangedFileCount() > 0) != wasDirty {
+			m.rail.SyncPreserveScroll(m.store)
+		}
 		return m, nextFromChan(m.ctx, msg.token, m.gitFeed.ch,
 			func(t uint64, u sdk.GitDiffUpdate) tea.Msg { return gitDiffMsg{token: t, update: u} },
 			func(t uint64) tea.Msg { return gitDiffClosedMsg{token: t} },
@@ -2087,6 +2091,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.rail.Sync(m.store)
 		return m, m.syncDirectoryWatch()
+
+	case ToggleShowAllWorkspacesMsg:
+		m.store.ShowAllWorkspaces = !m.store.ShowAllWorkspaces
+		m.rail.Sync(m.store)
+		return m, nil
 
 	case ToggleShowAllThreadsMsg:
 		m.store.ShowAllThreadsWorkspace[msg.WorkspaceID] = !m.store.ShowAllThreadsWorkspace[msg.WorkspaceID]
@@ -2690,6 +2699,7 @@ func (m *Model) dispatchRailIntent(intent tea.Msg) (tea.Model, tea.Cmd) {
 	case FocusComposerMsg,
 		ToggleHelpMsg,
 		ExpandWorkspaceMsg,
+		ToggleShowAllWorkspacesMsg,
 		ToggleShowAllThreadsMsg,
 		ToggleOpenRowMsg,
 		ToggleShowAllOpenMsg,

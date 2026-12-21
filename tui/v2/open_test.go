@@ -222,7 +222,12 @@ func TestOpenVirtualWorkspaceRowGoldens(t *testing.T) {
 			}
 		}
 		// Idle thread in `open` must have NO ○ glyph and omit current workspace prefix.
-		for _, line := range strings.Split(plain, "\n") {
+		openStart := m.lastTopH + m.rail.openStartY
+		openEnd := m.lastTopH + m.rail.openEndY
+		for y, line := range strings.Split(plain, "\n") {
+			if y < openStart || y >= openEnd {
+				continue
+			}
 			railPart := strings.Split(line, "│")[0]
 			if strings.Contains(railPart, "replica apply") && strings.Contains(railPart, "○") {
 				t.Errorf("idle child in `open` must have no glyph, got %q", railPart)
@@ -298,6 +303,7 @@ func TestOpenVirtualWorkspaceRowGoldens(t *testing.T) {
 			Revision: 2,
 			Threads:  []sdk.ThreadDirectoryRow{{ID: "104", Status: "done", LastMessageMS: 950000}},
 		}, now.Add(10*time.Second))
+		m.store.ShowAllWorkspaces = true
 		m.rail.Sync(m.store)
 		m.Update(tea.WindowSizeMsg{Width: 140, Height: 24})
 		m.setFocus(FocusRail)
@@ -736,5 +742,73 @@ func TestOpen27WorkspacesDarkAndLight(t *testing.T) {
 			m.setFocus(FocusRail)
 			capture("27ws-drawer", 80, 24)
 		})
+	}
+}
+
+func TestWorkspaceFoldMoreFilterAndDirtyRetention(t *testing.T) {
+	m, fb, _ := new27WorkspaceHistoricFixture(t, Options{Fills: FillOn, ThemeName: "panther"})
+	defer m.Close()
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+
+	// 1. Default fold on 27 workspaces: 6 active/attention workspaces visible, 21 folded behind "more · 21".
+	plain := ansi.Strip(m.View().Content)
+	if !strings.Contains(plain, "more · 21") {
+		t.Fatalf("expected 'more · 21' fold row on 27-workspace fixture:\n%s", plain)
+	}
+	if strings.Contains(plain, "helm-charts") {
+		t.Fatalf("expected idle folded workspace 'helm-charts' hidden by default:\n%s", plain)
+	}
+
+	// 2. Dirty workspace beyond the top 6 stays visible even after switching back to hush.
+	openFixtureThreads(m, fb, "119") // helm-charts (workspace #20)
+	added, removed := int64(3), int64(1)
+	m.store.ApplyGitDiff(sdk.GitDiffUpdate{
+		Summary: sdk.GitDiffSummary{
+			Branch: "main",
+			Files:  []sdk.GitDiffFile{{Path: "Chart.yaml", Added: &added, Removed: &removed}},
+		},
+	})
+	openFixtureThreads(m, fb, "100") // switch back to hush; helm-charts diff cached in warmThreads
+	m.rail.Sync(m.store)
+	dirtyPlain := ansi.Strip(m.View().Content)
+	if !strings.Contains(dirtyPlain, "helm-charts") {
+		t.Fatalf("expected dirty workspace 'helm-charts' kept visible when folded:\n%s", dirtyPlain)
+	}
+	if !strings.Contains(dirtyPlain, "more · 20") {
+		t.Fatalf("expected 'more · 20' with 1 extra dirty workspace visible:\n%s", dirtyPlain)
+	}
+
+	// 3. Filter-as-you-type bypasses the workspace fold and finds folded workspaces (e.g. "docs").
+	m.setFocus(FocusRail)
+	m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+	for _, r := range "docs" {
+		m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	filterPlain := ansi.Strip(m.View().Content)
+	if !strings.Contains(filterPlain, "▸ docs") {
+		t.Fatalf("expected filter-as-you-type to find folded workspace 'docs':\n%s", filterPlain)
+	}
+	if strings.Contains(filterPlain, "more ·") {
+		t.Fatalf("expected fold row hidden while filtering:\n%s", filterPlain)
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if !strings.Contains(ansi.Strip(m.View().Content), "more · 20") {
+		t.Fatalf("expected fold row restored after clearing filter")
+	}
+
+	// 4. Activating "more · 20" unfolds all 27 workspaces with "show fewer"; collapsing restores the fold.
+	m.rail.FocusByKey("more:workspaces")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if !m.store.ShowAllWorkspaces {
+		t.Fatal("expected Enter on 'more · 20' to set ShowAllWorkspaces")
+	}
+	m.rail.FocusByKey("more:workspaces")
+	expPlain := ansi.Strip(m.View().Content)
+	if !strings.Contains(expPlain, "show fewer") || !strings.Contains(expPlain, "▸ docs") {
+		t.Fatalf("expected unfolded workspaces and 'show fewer' row:\n%s", expPlain)
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyLeft})
+	if m.store.ShowAllWorkspaces {
+		t.Fatal("expected Left on 'show fewer' to refold workspaces")
 	}
 }

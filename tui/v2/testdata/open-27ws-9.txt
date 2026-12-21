@@ -13,20 +13,20 @@
                           │                                                                                                                 
  ▸ hush ·                 │                                                                                                                 
  ▸ tempo ·                │                                                                                                                 
- ▸ grafana                │                                                                                                                 
- ▸ mimir                  │                                                                                                                 
  ▸ loki ·                 │                                                                                                                 
- ▸ alloy                  │                                                                                                                 
- ▸ beyla                  │                                                                                                                 
- ▸ pyroscope              │                                                                                                                 
- ▸ k6                     │                                                                                                                 
  ▸ canvas ·               │                                                                                                                 
  ▸ francix ·              │                                                                                                                 
- ▸ waypoint               │                                                                                                                 
- ▸ rex                    │                                                                                                                 
- ▸ lumbrera               │                                                                                                                 
- ▸ hunk                   │                                                                                                                 
- ▸ ketch                  │                                                                                                                 
+ ▸ infra ·                │                                                                                                                 
+ ▾ sdk-go            ±1 + │                                                                                                                 
+   ○ replica apply        │                                                                                                                 
+   ✓ sdk-go hist 1        │                                                                                                                 
+   ✓ sdk-go hist 2        │                                                                                                                 
+   ✓ sdk-go hist 3        │                                                                                                                 
+   ✓ sdk-go hist 4        │                                                                                                                 
+   more · 20              │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
+                          │                                                                                                                 
                           │                                                                                                                 
  ▸ PLANS     ◐ 2 · 9 open │ WAITING  ⏎ 2 waiting · ctrl+j next                                                 ±1 +12 -4  claude-opus-4 max 
                           │╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────╮

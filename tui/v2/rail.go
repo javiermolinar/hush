@@ -21,8 +21,9 @@ const (
 	RailMaxWidth            = 32
 	railGrowStartCols       = 150
 	railGrowEndCols         = 180
-	defaultVisibleThreads   = 5
-	defaultVisibleOpen      = 8
+	defaultVisibleThreads    = 5
+	defaultVisibleWorkspaces = 6
+	defaultVisibleOpen       = 8
 	minWorkspacesScrollRows = 6
 	brandWaveMaxCols        = 6
 	brandWavePeriod         = 80 * time.Millisecond
@@ -55,6 +56,7 @@ const (
 	railSectionHeader railItemKind = iota
 	railSubheader
 	railWorkspaceRow
+	railMoreWorkspacesRow
 	railThreadRow
 	railMoreThreadsRow
 	railOpenHeader
@@ -89,6 +91,7 @@ func (it railItem) selectable() bool {
 	switch it.kind {
 	case railSectionHeader,
 		railWorkspaceRow,
+		railMoreWorkspacesRow,
 		railThreadRow,
 		railMoreThreadsRow,
 		railOpenHeader,
@@ -112,6 +115,8 @@ func (it railItem) key() string {
 		return "sec:workspaces"
 	case railWorkspaceRow:
 		return "ws:" + it.workspaceID
+	case railMoreWorkspacesRow:
+		return "more:workspaces"
 	case railThreadRow:
 		return "th:" + string(it.threadID)
 	case railMoreThreadsRow:
@@ -160,6 +165,7 @@ type railCacheKey struct {
 	hasOpen          bool
 	openExpanded     bool
 	showAllOpen      bool
+	showAllWS        bool
 	cursor           int
 	scrollWS         int
 	scrollOpen       int
@@ -293,6 +299,42 @@ func (r *RailModel) matchesFilter(hay string) bool {
 	return strings.Contains(strings.ToLower(hay), q)
 }
 
+// visibleWorkspaces returns the workspaces shown under WORKSPACES when not
+// filtering. Active, expanded, attention-bearing, and dirty workspaces stay
+// visible alongside the top recent repos up to defaultVisibleWorkspaces; the
+// rest fold behind "more · N".
+func visibleWorkspaces(store *Store) (shown []*Workspace, hidden int) {
+	if len(store.Workspaces) == 0 {
+		return nil, 0
+	}
+	if store.ShowAllWorkspaces || len(store.Workspaces) <= defaultVisibleWorkspaces {
+		return store.Workspaces, 0
+	}
+
+	selected := make(map[string]bool, defaultVisibleWorkspaces+2)
+	for _, ws := range store.Workspaces {
+		if ws.ID == store.FocusedWorkspaceID ||
+			ws.ID == store.ExpandedWorkspaceID ||
+			store.WorkspaceHasAttention(ws.ID) ||
+			store.WorkspaceIsDirty(ws) {
+			selected[ws.ID] = true
+		}
+	}
+	for _, ws := range store.Workspaces {
+		if len(selected) >= defaultVisibleWorkspaces {
+			break
+		}
+		selected[ws.ID] = true
+	}
+	shown = make([]*Workspace, 0, len(selected))
+	for _, ws := range store.Workspaces {
+		if selected[ws.ID] {
+			shown = append(shown, ws)
+		}
+	}
+	return shown, len(store.Workspaces) - len(shown)
+}
+
 // visibleThreadsForWorkspace returns the threads shown under an expanded workspace.
 func visibleThreadsForWorkspace(store *Store, ws *Workspace) (shown []sdk.ID, hidden int) {
 	if ws == nil || len(ws.Threads) == 0 {
@@ -417,8 +459,16 @@ func (r *RailModel) sync(store *Store, scrollToCursor bool) {
 			}
 		}
 		wsScrollStart = len(items)
+		if len(store.Workspaces) <= defaultVisibleWorkspaces {
+			store.ShowAllWorkspaces = false
+		}
+		workspaces := store.Workspaces
+		hiddenWS := 0
+		if !filtering {
+			workspaces, hiddenWS = visibleWorkspaces(store)
+		}
 
-		for _, ws := range store.Workspaces {
+		for _, ws := range workspaces {
 			wsMatches := r.matchesFilter(ws.Name)
 			var matchingThreads []sdk.ID
 			if filtering {
@@ -479,6 +529,20 @@ func (r *RailModel) sync(store *Store, scrollToCursor bool) {
 						label:       "show fewer",
 					})
 				}
+			}
+		}
+		if !filtering {
+			if hiddenWS > 0 {
+				items = append(items, railItem{
+					kind:        railMoreWorkspacesRow,
+					label:       fmt.Sprintf("more · %d", hiddenWS),
+					hiddenCount: hiddenWS,
+				})
+			} else if store.ShowAllWorkspaces && len(store.Workspaces) > defaultVisibleWorkspaces {
+				items = append(items, railItem{
+					kind:  railMoreWorkspacesRow,
+					label: "show fewer",
+				})
 			}
 		}
 	}
@@ -898,6 +962,8 @@ func (r *RailModel) activateIntent(it railItem, clickX, width int, isClick bool,
 		}
 		expanded := store.ExpandedWorkspaceID != it.workspaceID
 		return ExpandWorkspaceMsg{WorkspaceID: it.workspaceID, Expanded: expanded}
+	case railMoreWorkspacesRow:
+		return ToggleShowAllWorkspacesMsg{}
 	case railThreadRow:
 		return SwitchThreadMsg{ThreadID: it.threadID}
 	case railMoreThreadsRow:
@@ -1032,6 +1098,8 @@ func (r RailModel) updateIntent(msg tea.Msg, store *Store) (RailModel, tea.Msg) 
 					return r, ToggleAgentsSectionMsg{}
 				}
 				return r, nil
+			case railMoreWorkspacesRow:
+				return r, ToggleShowAllWorkspacesMsg{}
 			case railMoreThreadsRow:
 				return r, ToggleShowAllThreadsMsg{WorkspaceID: it.workspaceID}
 			case railWorkspaceRow:
@@ -1090,6 +1158,14 @@ func (r RailModel) updateIntent(msg tea.Msg, store *Store) (RailModel, tea.Msg) 
 						r.ensureVisible(r.lastBodyH)
 						break
 					}
+				}
+			case railMoreWorkspacesRow:
+				if store.ShowAllWorkspaces {
+					return r, ToggleShowAllWorkspacesMsg{}
+				}
+				if h := r.sections[railSecWorkspaces].headerIdx; h >= 0 && h < len(r.items) {
+					r.cursor = h
+					r.ensureVisible(r.lastBodyH)
 				}
 			case railWorkspaceRow:
 				if store.ExpandedWorkspaceID == it.workspaceID {
@@ -1291,6 +1367,7 @@ func (r *RailModel) buildCacheKey(store *Store, pal *theme.Palette, width, heigh
 		hasOpen:          r.openHeaderIdx >= 0,
 		openExpanded:     store.OpenRowExpanded,
 		showAllOpen:      store.ShowAllOpen,
+		showAllWS:        store.ShowAllWorkspaces,
 		cursor:           r.cursor,
 		scrollWS:         r.sections[railSecWorkspaces].scroll,
 		scrollOpen:       r.openScroll,
@@ -1868,7 +1945,7 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 		}
 		return pal.PaintChrome(row)
 
-	case railMoreThreadsRow:
+	case railMoreWorkspacesRow, railMoreThreadsRow:
 		label := text.Truncate(it.label, max(1, width-5))
 		row := text.Fit("   "+pal.Ink(theme.RoleQuiet, label), width)
 		if isSelected {

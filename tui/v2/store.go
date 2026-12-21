@@ -144,6 +144,7 @@ type Store struct {
 	// directory refreshes do not re-expand it.
 	ExpandedWorkspaceID        string
 	ExpandedWorkspaceCollapsed bool
+	ShowAllWorkspaces          bool
 	ShowAllThreadsWorkspace    map[string]bool
 	OpenRowExpanded            bool
 	ShowAllOpen                bool
@@ -1704,6 +1705,23 @@ func (s *Store) WorkspaceHasRunning(ws *Workspace) bool {
 	}
 	for _, id := range ws.Threads {
 		if t := s.Threads[id]; t != nil && t.Status == "running" {
+			return true
+		}
+	}
+	return false
+}
+
+// WorkspaceIsDirty reports whether ws has known uncommitted changes in the
+// active checkout or in a cached thread snapshot from this session.
+func (s *Store) WorkspaceIsDirty(ws *Workspace) bool {
+	if ws == nil {
+		return false
+	}
+	if ws.ID == s.FocusedWorkspaceID && s.ChangedFileCount() > 0 {
+		return true
+	}
+	for _, id := range ws.Threads {
+		if warm := s.warmThreads[id]; warm != nil && warm.gitDiff != nil && len(warm.gitDiff.Files) > 0 {
 			return true
 		}
 	}
