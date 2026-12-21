@@ -1753,7 +1753,10 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 		case isSelected:
 			return pal.PaintSelectedBarRow(row, true)
 		case isActive && !focused:
-			return pal.PaintSelectedBarRow(row, true)
+			if pal.Fills {
+				return pal.PaintSelectedBarRow(row, true)
+			}
+			return pal.PaintHighlight(row)
 		default:
 			return pal.PaintHighlight(row)
 		}

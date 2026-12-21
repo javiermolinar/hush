@@ -213,3 +213,76 @@ func TestRailCursorMatchesFullRender(t *testing.T) {
 		}
 	}
 }
+
+func TestLightModeRailTintAndSelectionNoReverseInRexAndFillOff(t *testing.T) {
+	t.Run("rex_auto_uses_subtle_rail_tint_and_periwinkle_selection", func(t *testing.T) {
+		t.Setenv("TERM_PROGRAM", "rex")
+		m, _ := newGoldenFixtureModel(t, Options{Fills: FillAuto, ThemeName: "terminal"})
+		defer m.Close()
+		m.Update(tea.ColorProfileMsg{Profile: colorprofile.TrueColor})
+		m.Update(tea.BackgroundColorMsg{Color: theme.RGB(0xffffff)})
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+
+		if !m.palette.Fills || !m.palette.Light {
+			t.Fatalf("expected light mode fills enabled in Rex with FillAuto, got Light=%v Fills=%v", m.palette.Light, m.palette.Fills)
+		}
+		if m.palette.Chrome != theme.RGB(0xf6f7f9) {
+			t.Fatalf("Chrome = %#v, want #f6f7f9", m.palette.Chrome)
+		}
+		if m.palette.Highlight != theme.RGB(0xd0def7) {
+			t.Fatalf("Highlight = %#v, want #d0def7", m.palette.Highlight)
+		}
+
+		frame := m.View().Content
+		assertFrameGeometry(t, frame, 140, 30)
+		lines := strings.Split(frame, "\n")
+
+		// Active open row (composer focused) uses soft periwinkle HighlightInk, never reverse video.
+		activeLine := lines[m.lastTopH+m.rail.openStartY+1]
+		railPart := strings.SplitN(activeLine, m.palette.V2().RailDividerGlyph, 2)[0]
+		if !strings.Contains(railPart, m.palette.HighlightInk) {
+			t.Fatalf("expected active open row painted with HighlightInk (#d0def7), got %q", railPart)
+		}
+		if strings.Contains(railPart, theme.ReverseSelection.Start) {
+			t.Fatalf("active open row must not emit reverse video: %q", railPart)
+		}
+
+		// Non-open rail rows carry the barely-there #f6f7f9 ChromeInk tint.
+		wsRow := lines[m.lastTopH+m.rail.openEndY+1]
+		wsRail := strings.SplitN(wsRow, m.palette.V2().RailDividerGlyph, 2)[0]
+		if !strings.HasPrefix(wsRail, m.palette.ChromeInk) {
+			t.Fatalf("expected left rail row painted with ChromeInk (#f6f7f9), got %q", wsRail)
+		}
+
+		// Focusing the rail switches the divider to FocusLeftGlyph and still avoids reverse video.
+		m.setFocus(FocusRail)
+		railFrame := m.View().Content
+		assertFrameGeometry(t, railFrame, 140, 30)
+		if strings.Contains(railFrame, theme.ReverseSelection.Start) {
+			t.Fatalf("rail-focused frame must not emit reverse video when fills are enabled")
+		}
+	})
+
+	t.Run("explicit_fill_off_unfocused_active_row_avoids_reverse_video", func(t *testing.T) {
+		m, _ := newGoldenFixtureModel(t, Options{Fills: FillOff, ThemeName: "terminal"})
+		defer m.Close()
+		m.Update(tea.ColorProfileMsg{Profile: colorprofile.TrueColor})
+		m.Update(tea.BackgroundColorMsg{Color: theme.RGB(0xffffff)})
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+
+		if m.palette.Fills {
+			t.Fatal("expected Fills=false under FillOff")
+		}
+		frame := m.View().Content
+		assertFrameGeometry(t, frame, 140, 30)
+		lines := strings.Split(frame, "\n")
+		activeLine := lines[m.lastTopH+m.rail.openStartY+1]
+		railPart := strings.SplitN(activeLine, m.palette.V2().RailDividerGlyph, 2)[0]
+		if strings.Contains(railPart, theme.ReverseSelection.Start) {
+			t.Fatalf("unfocused active rail row must not emit reverse video under FillOff: %q", railPart)
+		}
+		if !strings.Contains(ansi.Strip(railPart), "›") {
+			t.Fatalf("expected › active marker under FillOff, got %q", ansi.Strip(railPart))
+		}
+	})
+}

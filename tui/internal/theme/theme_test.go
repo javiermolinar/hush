@@ -62,8 +62,8 @@ func TestFillPreferenceIsNotTerminalSpecific(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("TERM_PROGRAM", "rex")
-	if ResolveSavedFills("") != FillAuto || EffectiveFills(FillAuto) != FillOff || EffectiveFills(FillOn) != FillOn {
-		t.Fatal("auto must respect Rex, explicit on must override it")
+	if ResolveSavedFills("") != FillAuto || EffectiveFills(FillAuto) != FillOn || EffectiveFills(FillOn) != FillOn || EffectiveFills(FillOff) != FillOff {
+		t.Fatal("auto should enable fills in Rex; explicit off must disable them")
 	}
 	for _, mode := range []FillMode{FillOn, FillOff, FillAuto} {
 		if err := SaveSelectionIn(filepath.Join(home, ".hush"), "panther", mode); err != nil {
@@ -222,6 +222,7 @@ func TestSemanticRoleContrastOnRealSurfaces(t *testing.T) {
 	}{
 		{"dark", false, RGB(0x0e1116)},
 		{"light", true, RGB(0xf8f9fb)},
+		{"light-white", true, RGB(0xffffff)},
 	}
 	textRoles := []struct {
 		name string

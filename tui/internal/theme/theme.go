@@ -3,7 +3,6 @@ package theme
 import (
 	"image/color"
 	"math"
-	"os"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -102,9 +101,9 @@ const (
 	FillOff  FillMode = "off"
 )
 
-// EffectiveFills resolves Auto for this terminal without changing the saved preference.
+// EffectiveFills resolves Auto without changing the saved preference.
 func EffectiveFills(mode FillMode) FillMode {
-	if mode == FillOff || (mode != FillOn && os.Getenv("TERM_PROGRAM") == "rex") {
+	if mode == FillOff {
 		return FillOff
 	}
 	return FillOn
