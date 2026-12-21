@@ -140,6 +140,8 @@ type planActivityClosedMsg struct{ token uint64 }
 type planActionMsg struct {
 	kind     string
 	threadID sdk.ID
+	model    *sdk.Model
+	thinking string
 	err      error
 }
 

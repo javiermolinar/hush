@@ -559,9 +559,9 @@ func (m *Model) invalidateHelloProbe(epoch string) {
 	m.helloProbe.latest = m.allocToken()
 	m.helloProbe.pending = false
 	m.helloProbe.known = false
-	if epoch != "" {
-		m.helloProbe.epoch = epoch
-	}
+	// Errors alone do not identify the next backend. Only a snapshot pins the
+	// epoch that subsequent Hello replies must match.
+	m.helloProbe.epoch = epoch
 }
 
 func (m *Model) startHelloProbe() tea.Cmd {
@@ -614,6 +614,14 @@ func (m *Model) receiveHello(msg helloMsg) tea.Cmd {
 	if msg.token != 0 && msg.token != m.helloProbe.latest {
 		return nil
 	}
+	if msg.err == nil && msg.token != 0 && m.helloProbe.pending &&
+		msg.hello.Epoch != "" && m.helloProbe.epoch != "" && msg.hello.Epoch != m.helloProbe.epoch {
+		// A current token proves ownership of the reply, not that the shared
+		// command session reached the same backend epoch as the thread feed.
+		m.helloProbe.pending = false
+		m.helloProbe.cancel = nil
+		return m.scheduleHelloProbeRetry()
+	}
 	if msg.err != nil {
 		m.store.ApplyHello(msg.hello, msg.err)
 		if msg.token != 0 && m.helloProbe.pending {
@@ -627,7 +635,11 @@ func (m *Model) receiveHello(msg helloMsg) tea.Cmd {
 	}
 	wasRetrying := m.helloProbe.failures > 0
 	m.store.ApplyHello(msg.hello, nil)
-	m.helloProbe = helloProbeState{latest: m.helloProbe.latest, known: true, epoch: msg.hello.Epoch}
+	epoch := msg.hello.Epoch
+	if epoch == "" {
+		epoch = m.helloProbe.epoch
+	}
+	m.helloProbe = helloProbeState{latest: m.helloProbe.latest, known: true, epoch: epoch}
 	var cmds []tea.Cmd
 	if cmd := m.syncFileScope(); cmd != nil {
 		cmds = append(cmds, cmd)
@@ -1000,6 +1012,9 @@ func (m *Model) runPlanCmd(req PlanRunMsg) tea.Cmd {
 	}
 	return func() tea.Msg {
 		if req.Worktree {
+			if !threadID.Valid() && draftThinking != "" && draftModel == nil {
+				return planActionMsg{kind: "run-worktree", err: errDraftModelRequired}
+			}
 			src := sdk.PlanWorktreeSource{Thread: threadID}
 			if !src.Thread.Valid() {
 				src = sdk.PlanWorktreeSource{CWD: cwd}
@@ -1009,7 +1024,12 @@ func (m *Model) runPlanCmd(req PlanRunMsg) tea.Cmd {
 				}
 			}
 			res, err := b.RunPlanInWorktree(ctx, src, sel)
-			return planActionMsg{kind: "run-worktree", threadID: res.ThreadID, err: err}
+			msg := planActionMsg{kind: "run-worktree", threadID: res.ThreadID, err: err}
+			if err == nil && src.Model != nil {
+				msg.model = src.Model
+				msg.thinking = src.ThinkingLevel
+			}
+			return msg
 		}
 		_, err := b.RunPlan(ctx, threadID, sel)
 		return planActionMsg{kind: "run", threadID: threadID, err: err}
@@ -1462,7 +1482,10 @@ type staticErr string
 
 func (e staticErr) Error() string { return string(e) }
 
-const errNoActiveThread staticErr = "open a thread first"
+const (
+	errNoActiveThread     staticErr = "open a thread first"
+	errDraftModelRequired staticErr = "draft thinking needs a model; open /models and select one"
+)
 
 func (m *Model) startGitDiffWatch(threadID sdk.ID, cwd string) tea.Cmd {
 	if m.backend == nil {
@@ -1500,6 +1523,20 @@ func (m *Model) startIntroWatch(scope sdk.IntroScope) tea.Cmd {
 		func(t uint64, u sdk.IntroUpdate) tea.Msg { return introMsg{token: t, update: u} },
 		func(t uint64) tea.Msg { return introClosedMsg{token: t} },
 	)
+}
+
+func (m *Model) seedActiveThreadConfig(id sdk.ID, model *sdk.Model, thinking, cwd string) {
+	if m.store.ActiveThreadID != id {
+		return
+	}
+	if model != nil {
+		cp := *model
+		model = &cp
+	}
+	m.store.ActiveState = &sdk.State{
+		Thread: sdk.Thread{ID: id},
+		Agent:  sdk.Agent{Model: model, ThinkingLevel: thinking, CWD: cwd},
+	}
 }
 
 func (m *Model) draftThreadConfig() (*sdk.Model, string) {
@@ -2160,15 +2197,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if current {
 			cmds = append(cmds, m.switchThread(msg.row.ID), m.setFocus(FocusComposer))
 			if msg.model != nil || msg.thinking != "" {
-				var model *sdk.Model
-				if msg.model != nil {
-					cp := *msg.model
-					model = &cp
-				}
-				m.store.ActiveState = &sdk.State{
-					Thread: sdk.Thread{ID: msg.row.ID},
-					Agent:  sdk.Agent{Model: model, ThinkingLevel: msg.thinking, CWD: msg.cwd},
-				}
+				m.seedActiveThreadConfig(msg.row.ID, msg.model, msg.thinking, msg.cwd)
 			}
 			if msg.notice != "" {
 				m.store.Notice = msg.notice
@@ -2296,7 +2325,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.kind == "run-worktree" && msg.threadID.Valid() {
-			return m, tea.Batch(m.loadDirectoryCmd(), m.switchThread(msg.threadID), m.setFocus(FocusComposer))
+			cmds := []tea.Cmd{m.loadDirectoryCmd(), m.switchThread(msg.threadID), m.setFocus(FocusComposer)}
+			if msg.model != nil || msg.thinking != "" {
+				m.seedActiveThreadConfig(msg.threadID, msg.model, msg.thinking, "")
+			}
+			return m, tea.Batch(cmds...)
 		}
 		return m, nil
 

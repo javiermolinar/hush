@@ -855,6 +855,20 @@ func TestV2HelloProbeUsesSnapshotEpochAndRejectsStaleReply(t *testing.T) {
 		t.Fatalf("stale e1 reply certified e2 capabilities: probe=%+v caps=%+v", m.helloProbe, m.store.Capabilities)
 	}
 
+	// Even the replacement probe's current token must not certify capabilities
+	// from the old shared command session.
+	_, retry := m.Update(helloMsg{token: m.helloProbe.latest, hello: sdk.Hello{Version: 1, Epoch: "e1", Capabilities: map[string]uint64{
+		"modelCatalog": sdk.ModelCatalogDraftVersion,
+	}}})
+	if retry == nil || m.helloProbe.pending || m.helloProbe.known || m.helloProbe.retry == 0 ||
+		m.store.Capabilities["modelCatalog"] != sdk.ModelCatalogSearchVersion {
+		t.Fatalf("wrong-epoch current reply was accepted: probe=%+v caps=%+v", m.helloProbe, m.store.Capabilities)
+	}
+	m.Update(helloProbeRetryMsg(m.helloProbe.retry))
+	if !m.helloProbe.pending {
+		t.Fatalf("wrong-epoch reply did not schedule another probe: %+v", m.helloProbe)
+	}
+
 	m.Update(helloMsg{token: m.helloProbe.latest, hello: sdk.Hello{Version: 1, Epoch: "e2", Capabilities: map[string]uint64{
 		"modelCatalog": sdk.ModelCatalogDraftVersion,
 	}}})

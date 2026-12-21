@@ -454,6 +454,7 @@ func TestPlanWorktreeUsesDraftThreadConfig(t *testing.T) {
 		fb := newFakeBackend()
 		m := New(t.Context(), fb, Options{CWD: "/workspace", NoSaveTheme: true, ReducedMotion: true, Fills: FillOff})
 		defer m.Close()
+		m.store.Intro = &sdk.IntroReport{Model: &defaultModel, Thinking: "medium"}
 		m.store.DraftModel = &selectedModel
 		m.store.DraftThinking = "high"
 
@@ -464,6 +465,14 @@ func TestPlanWorktreeUsesDraftThreadConfig(t *testing.T) {
 		source := fb.planWorktreeSources[0]
 		if source.CWD != "/workspace" || source.Model == nil || *source.Model != selectedModel || source.ThinkingLevel != "high" {
 			t.Fatalf("worktree source did not receive draft configuration: %+v", source)
+		}
+		m.Update(msg)
+		if m.store.ActiveThreadID != msg.threadID || m.store.ActiveState == nil || m.store.ActiveState.Agent.Model == nil ||
+			*m.store.ActiveState.Agent.Model != selectedModel || m.store.ActiveState.Agent.ThinkingLevel != "high" {
+			t.Fatalf("worktree activation lost applied config before its snapshot: active=%q state=%+v", m.store.ActiveThreadID, m.store.ActiveState)
+		}
+		if m.store.ActiveState.Agent.CWD != "" {
+			t.Fatalf("worktree activation reused the source CWD %q for a new checkout", m.store.ActiveState.Agent.CWD)
 		}
 	})
 
@@ -481,6 +490,21 @@ func TestPlanWorktreeUsesDraftThreadConfig(t *testing.T) {
 		source := fb.planWorktreeSources[0]
 		if source.Model == nil || *source.Model != defaultModel || source.ThinkingLevel != "xhigh" {
 			t.Fatalf("worktree source did not receive default model and draft thinking: %+v", source)
+		}
+	})
+
+	t.Run("thinking without a resolvable model", func(t *testing.T) {
+		fb := newFakeBackend()
+		m := New(t.Context(), fb, Options{CWD: "/workspace", NoSaveTheme: true, ReducedMotion: true, Fills: FillOff})
+		defer m.Close()
+		m.store.DraftThinking = "xhigh"
+
+		msg := m.runPlanCmd(PlanRunMsg{Worktree: true})().(planActionMsg)
+		if msg.err != errDraftModelRequired {
+			t.Fatalf("expected explicit model requirement, got %+v", msg)
+		}
+		if len(fb.planWorktreeSources) != 0 {
+			t.Fatalf("worktree ran after dropping unresolved thinking: %+v", fb.planWorktreeSources)
 		}
 	})
 }
