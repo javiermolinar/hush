@@ -16,7 +16,7 @@ import (
 )
 
 const usage = `Usage:
-  hush [--backend BUNDLE | --socket PATH] [--thread ID | -t ID] [--local] [--theme NAME] [--fills auto|on|off] [--images auto|kitty|blocks|none] [--motion=false]
+  hush [--mode v1|v2] [--backend BUNDLE | --socket PATH] [--thread ID | -t ID] [--local] [--theme NAME] [--fills auto|on|off] [--images auto|kitty|blocks|none] [--motion=false]
   hush (--print | --mode text) [--socket PATH] [--thread ID] [--request-id KEY] [PROMPT...]
   hush [--socket PATH] [--thread ID] [--request-id KEY] -- PROMPT...
   hush --no-wait [--json] [--thread ID] [--request-id KEY] [PROMPT...]
@@ -94,6 +94,7 @@ type InteractiveOptions struct {
 	PaneEpoch                            string // private attach-only pane launch
 	Local                                *bool  // nil: infer from socket selection
 	Motion                               bool
+	V2                                   bool // true when --mode v2 or HUSH_TUI=v2
 }
 
 type options struct {
@@ -181,7 +182,8 @@ func parse(args []string) (options, error) {
 	}
 	rest := f.Args()
 	if f.Changed("pane-epoch") {
-		view := len(rest) == 0 && (!f.Changed("thread") || sdk.ID(thread).Valid()) && !o.noWait && !o.ephemeral && !o.forcePrint && mode == "" && o.key == ""
+		tuiMode := mode == "" || mode == "v1" || mode == "v2"
+		view := len(rest) == 0 && (!f.Changed("thread") || sdk.ID(thread).Valid()) && !o.noWait && !o.ephemeral && !o.forcePrint && tuiMode && o.key == ""
 		if !view || o.socket == "" || f.Changed("backend") || len(o.paneEpoch) == 0 || len(o.paneEpoch) > 160 ||
 			strings.Trim(o.paneEpoch, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != "" {
 			return o, errors.New("pane attachment requires an explicit socket and a valid backend epoch")
@@ -191,7 +193,7 @@ func parse(args []string) (options, error) {
 		if o.ui.Theme == "" {
 			return o, errors.New("--theme must not be empty")
 		}
-		if f.Changed("mode") || f.Changed("print") || f.Changed("no-session") || f.Changed("no-wait") ||
+		if (f.Changed("mode") && mode != "v1" && mode != "v2") || f.Changed("print") || f.Changed("no-session") || f.Changed("no-wait") ||
 			len(rest) != 0 && !(len(rest) == 1 && rest[0] == "restart" && o.restartOpen && f.ArgsLenAtDash() != 0) {
 			return o, errors.New("--theme requires the interactive TUI")
 		}
@@ -322,6 +324,13 @@ func parse(args []string) (options, error) {
 	}
 	switch mode {
 	case "":
+		if strings.EqualFold(strings.TrimSpace(os.Getenv("HUSH_TUI")), "v2") {
+			o.ui.V2 = true
+		}
+	case "v1":
+		o.ui.V2 = false
+	case "v2":
+		o.ui.V2 = true
 	case "print":
 		o.forcePrint = true
 	case "text":
@@ -329,7 +338,7 @@ func parse(args []string) (options, error) {
 	case "protocol":
 		o.command = rawProtocol
 	default:
-		return o, fmt.Errorf("unknown mode %q; use --json on native commands for JSON output", mode)
+		return o, fmt.Errorf("unknown mode %q; use v1, v2, print, text, or protocol (use --json on native commands for JSON output)", mode)
 	}
 
 	escaped := f.ArgsLenAtDash() == 0
@@ -401,7 +410,7 @@ func parse(args []string) (options, error) {
 	}
 	o.thread, o.submission, o.atEntry = sdk.ID(thread), sdk.ID(submission), sdk.ID(atEntry)
 	o.ui.Socket, o.ui.Bundle, o.ui.Thread, o.ui.PaneEpoch = o.socket, o.bundle, o.thread, o.paneEpoch
-	o.uiFlags = o.paneEpoch != "" || f.Changed("local") || f.Changed("fills") || f.Changed("images") || f.Changed("motion") || f.Changed("theme")
+	o.uiFlags = o.paneEpoch != "" || mode == "v1" || mode == "v2" || f.Changed("local") || f.Changed("fills") || f.Changed("images") || f.Changed("motion") || f.Changed("theme")
 	if f.Changed("local") {
 		o.ui.Local = &local
 	}
@@ -466,7 +475,8 @@ func parse(args []string) (options, error) {
 		var invalid string
 		f.Visit(func(v *pflag.Flag) {
 			if invalid == "" && !slices.Contains([]string{"backend", "profile", "open", "thread"}, v.Name) &&
-				!(v.Name == "theme" && o.restartOpen) {
+				!(v.Name == "theme" && o.restartOpen) &&
+				!(v.Name == "mode" && o.restartOpen && (mode == "v1" || mode == "v2")) {
 				invalid = v.Name
 			}
 		})

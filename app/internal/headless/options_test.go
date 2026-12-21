@@ -836,3 +836,36 @@ func TestPaneEpochIsOnlyForExactAttachOnlyViews(t *testing.T) {
 		t.Fatal("attachment could use or start the default backend")
 	}
 }
+
+func TestTUIModeV1AndV2Selection(t *testing.T) {
+	t.Setenv("HUSH_TUI", "")
+	if o, err := parse(nil); err != nil || o.ui.V2 || !o.interactive(true, true) {
+		t.Fatalf("default hush: %+v, %v", o, err)
+	}
+	if o, err := parse([]string{"--mode", "v2", "--theme", "panther"}); err != nil || !o.ui.V2 || o.ui.Theme != "panther" || !o.interactive(true, true) {
+		t.Fatalf("--mode v2 --theme panther: %+v, %v", o, err)
+	}
+	if o, err := parse([]string{"--mode=v1"}); err != nil || o.ui.V2 || !o.interactive(true, true) {
+		t.Fatalf("--mode=v1: %+v, %v", o, err)
+	}
+	if o, err := parse([]string{"restart", "--open", "--mode", "v2"}); err != nil || !o.ui.V2 || !o.restartOpen {
+		t.Fatalf("restart --open --mode v2: %+v, %v", o, err)
+	}
+	t.Setenv("HUSH_TUI", "v2")
+	if o, err := parse(nil); err != nil || !o.ui.V2 {
+		t.Fatalf("HUSH_TUI=v2 default: %+v, %v", o, err)
+	}
+	if o, err := parse([]string{"--mode", "v1"}); err != nil || o.ui.V2 {
+		t.Fatalf("--mode v1 should override HUSH_TUI=v2: %+v, %v", o, err)
+	}
+	for _, bad := range [][]string{
+		{"--mode", "v2", "--print", "hi"},
+		{"--mode", "v2", "status"},
+		{"--mode", "v2", "hello"},
+	} {
+		o, err := parse(bad)
+		if err == nil && !o.uiFlags {
+			t.Fatalf("expected %v to reject or flag interactive-only UI option, got %+v", bad, o)
+		}
+	}
+}
