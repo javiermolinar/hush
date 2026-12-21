@@ -393,9 +393,6 @@ func (tv *ThreadViewModel) ClearComposer() {
 // SaveDraftFor snapshots the current unsent composer text, caret position, and
 // attached images for thread id so switching threads preserves drafts per thread.
 func (tv *ThreadViewModel) SaveDraftFor(id sdk.ID) {
-	if !id.Valid() {
-		return
-	}
 	if tv.threadDrafts == nil {
 		tv.threadDrafts = make(map[sdk.ID]savedThreadDraft)
 	}
@@ -404,7 +401,7 @@ func (tv *ThreadViewModel) SaveDraftFor(id sdk.ID) {
 		delete(tv.threadDrafts, id)
 		return
 	}
-	tv.threadDrafts[id] = savedThreadDraft{draft: d, caretByte: tv.composer.caret(d.text), stagedImages: tv.stagedImages, historyIdx: tv.historyIdx, historyScratch: tv.historyScratch}
+	tv.threadDrafts[id] = savedThreadDraft{draft: d, caretByte: tv.composer.caret(d.text), stagedImages: cloneStagedImages(tv.stagedImages), historyIdx: tv.historyIdx, historyScratch: tv.historyScratch}
 }
 
 // RestoreDraftFor transfers a saved draft, including a history detour, back to the editor.
@@ -413,11 +410,111 @@ func (tv *ThreadViewModel) RestoreDraftFor(id sdk.ID) {
 	if saved, ok := tv.threadDrafts[id]; ok {
 		delete(tv.threadDrafts, id)
 		tv.composer.setDraftAt(saved.draft, saved.caretByte)
-		tv.stagedImages = saved.stagedImages
+		tv.stagedImages = cloneStagedImages(saved.stagedImages)
 		tv.historyIdx, tv.historyScratch = saved.historyIdx, saved.historyScratch
 		tv.resizeInternal()
 	}
 	tv.mainCacheValid = false
+}
+
+// restoreDraftAt merges restored before current, renumbering paste markers if
+// necessary so their payload ranges remain unambiguous.
+func restoreDraftAt(current, restored composerDraft) (composerDraft, int, bool) {
+	if restored.text == "" {
+		return current, 0, true
+	}
+	caret := len(restored.text)
+	if current.text != "" {
+		if len(current.pastes) != 0 && len(restored.pastes) != 0 {
+			restored = foldedComposerPaste(restored.expanded(), current.lastPaste+1)
+		}
+		restored.text += "\n"
+		caret = len(restored.text)
+	}
+	next := current.splice(0, 0, restored)
+	if !next.fits() {
+		return current, 0, false
+	}
+	if len(next.text) > maxComposerBytes {
+		next = foldedComposerPaste(next.expanded(), 1)
+	}
+	return next, caret, true
+}
+
+func restoredImagesFit(current, restored []stagedImage) bool {
+	if len(current)+len(restored) > sdk.MaxImageCount {
+		return false
+	}
+	total := 0
+	for _, images := range [][]stagedImage{current, restored} {
+		for _, image := range images {
+			total += len(image.img.Data)
+		}
+	}
+	return total <= sdk.MaxImageBytes
+}
+
+func (tv *ThreadViewModel) restoreActiveSubmission(restored composerDraft, images []stagedImage) bool {
+	current := tv.composer.draft()
+	next, caret, textOK := restoreDraftAt(current, restored)
+	imagesOK := restoredImagesFit(tv.stagedImages, images)
+	if textOK {
+		tv.composer.setDraftAt(next, caret)
+	}
+	if imagesOK {
+		tv.stagedImages = append(tv.stagedImages, cloneStagedImages(images)...)
+	}
+	tv.historyIdx, tv.historyScratch = -1, composerDraft{}
+	tv.resizeInternal()
+	tv.mainCacheValid = false
+	return textOK && imagesOK
+}
+
+func (tv *ThreadViewModel) restoreSavedSubmission(id sdk.ID, restored composerDraft, images []stagedImage) bool {
+	if tv.threadDrafts == nil {
+		tv.threadDrafts = make(map[sdk.ID]savedThreadDraft)
+	}
+	saved := tv.threadDrafts[id]
+	next, caret, textOK := restoreDraftAt(saved.draft, restored)
+	imagesOK := restoredImagesFit(saved.stagedImages, images)
+	if textOK {
+		saved.draft, saved.caretByte = next, caret
+	}
+	if imagesOK {
+		saved.stagedImages = append(saved.stagedImages, cloneStagedImages(images)...)
+	}
+	saved.historyIdx, saved.historyScratch = -1, composerDraft{}
+	tv.threadDrafts[id] = saved
+	return textOK && imagesOK
+}
+
+// MoveDraft transfers an unsent startup draft to a thread created by Run Here.
+// The source may already have been background-saved after a thread switch.
+func (tv *ThreadViewModel) MoveDraft(from, to, active sdk.ID) {
+	var saved savedThreadDraft
+	if from == active {
+		saved = savedThreadDraft{draft: tv.composer.draft(), caretByte: tv.composer.caret(tv.composer.Value()), stagedImages: cloneStagedImages(tv.stagedImages), historyIdx: tv.historyIdx, historyScratch: tv.historyScratch}
+	} else {
+		var ok bool
+		saved, ok = tv.threadDrafts[from]
+		if !ok {
+			// A retry against the already selected fresh thread has nothing
+			// further to transfer; leave its current composer untouched.
+			return
+		}
+	}
+	delete(tv.threadDrafts, from)
+	if to == active {
+		tv.composer.setDraftAt(saved.draft, saved.caretByte)
+		tv.stagedImages = cloneStagedImages(saved.stagedImages)
+		tv.historyIdx, tv.historyScratch = saved.historyIdx, saved.historyScratch
+		tv.resizeInternal()
+		return
+	}
+	if tv.threadDrafts == nil {
+		tv.threadDrafts = make(map[sdk.ID]savedThreadDraft)
+	}
+	tv.threadDrafts[to] = saved
 }
 
 func (tv *ThreadViewModel) recordHistory(draft composerDraft, body string) {
@@ -681,10 +778,11 @@ func (tv *ThreadViewModel) submitComposer(store *Store, followUp bool) tea.Cmd {
 	if strings.TrimSpace(body) == "" && len(tv.stagedImages) == 0 {
 		return nil
 	}
+	staged := cloneStagedImages(tv.stagedImages)
 	var images []sdk.Image
-	if len(tv.stagedImages) > 0 {
-		images = make([]sdk.Image, len(tv.stagedImages))
-		for i, s := range tv.stagedImages {
+	if len(staged) > 0 {
+		images = make([]sdk.Image, len(staged))
+		for i, s := range staged {
 			images[i] = s.img
 		}
 	}
@@ -703,7 +801,10 @@ func (tv *ThreadViewModel) submitComposer(store *Store, followUp bool) tea.Cmd {
 	}
 	tv.recordHistory(draft, body)
 	tv.atBottom = true
-	prompt := SubmitPromptMsg{ThreadID: store.ActiveThreadID, Text: body, FollowUp: followUp, Images: images}
+	prompt := SubmitPromptMsg{
+		ThreadID: store.ActiveThreadID, Text: body, FollowUp: followUp, Images: images,
+		requestID: newRequestID(), originID: store.ActiveThreadID, draft: draft, stagedImages: staged,
+	}
 	if !prompt.ThreadID.Valid() {
 		prompt.newThread = store.newThreadRequest(store.FocusedWorkspaceID, store.FocusedWorkspaceCWD())
 	}

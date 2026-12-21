@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import type { AssistantMessage, Models } from "@earendil-works/pi-ai";
 import {
@@ -17,7 +18,7 @@ import {
 import type { NativeHost } from "../../../server/src/durable.js";
 import type { ImageBytes, ImagesHost } from "../../../server/src/images.js";
 import { threadStartNoticeKind } from "../../../server/src/pane-control.js";
-import { object } from "../../../server/src/wire.js";
+import { WireError, object } from "../../../server/src/wire.js";
 import {
   ThreadPresentationDoc,
   actionableFailure,
@@ -49,7 +50,7 @@ import {
 import { runChannelBackfill } from "./backfill.js";
 import { isPathExcluded, type ChannelsConfig } from "./config.js";
 import { QueuedImageFitter, checkAggregateImageBytes, isImageAttachment } from "./images.js";
-import { ContainerRateGate, attachLiveProgress } from "./progress.js";
+import { ContainerRateGate, RetryAfterError, attachLiveProgress } from "./progress.js";
 import {
   ChannelIndexDoc,
   ChannelLinkDoc,
@@ -79,6 +80,7 @@ import {
 } from "./mirror.js";
 import type {
   ChannelAdapter,
+  ChannelEventOutcome,
   ChannelPlatform,
   InboundCommandEvent,
   InboundEvent,
@@ -88,9 +90,28 @@ import type {
   ResponseHandle,
   WorkspaceBinding,
 } from "./types.js";
+import { PermanentChannelError } from "./types.js";
 
 const MAX_OBSERVED_QUEUE = 256;
+const DEFAULT_DELIVERY_RETRY_BASE_MS = 250;
+const DEFAULT_DELIVERY_RETRY_MAX_MS = 30_000;
 const ownerless = { kind: "ownerless" } as const;
+
+function failureOutcome(error: unknown): ChannelEventOutcome {
+  if (error instanceof PermanentChannelError) return "permanent";
+  // Wire errors other than internal are deterministic request/admission rejections.
+  // Busy inputs are intentionally rejected rather than retried into a later run.
+  if (error instanceof WireError && error.code !== "internal") return "permanent";
+  return "retryable";
+}
+
+function permanentDeliveryError(error: unknown): boolean {
+  if (failureOutcome(error) === "permanent") return true;
+  const message = error instanceof Error ? error.message : "";
+  return /^(?:slack|telegram)_http_4\d\d\b/.test(message)
+    || /^telegram_api_(?:400|401|403|404)\b/.test(message)
+    || /^slack_api_(?:channel_not_found|invalid_channel|is_archived|not_in_channel|invalid_auth|not_authed|account_inactive|no_permission|missing_scope|not_allowed_token_type|restricted_action|cannot_post)\b/.test(message);
+}
 
 export { resolveWorkspaceDefaultCwd } from "./admission.js";
 
@@ -107,6 +128,8 @@ export interface ChannelRouterOptions {
   readonly adapters: readonly ChannelAdapter[];
   readonly progressIntervalMs?: number;
   readonly backfillPaceMs?: number;
+  readonly deliveryRetryBaseMs?: number;
+  readonly deliveryRetryMaxMs?: number;
   readonly faux?: boolean;
   readonly onWarn?: (code: string) => void;
   readonly now?: () => number;
@@ -367,24 +390,36 @@ export class ChannelRouter {
     this.#waiters.add(tracked);
   }
 
-  async handleEvent(event: InboundEvent): Promise<void> {
-    if (this.#closed) return;
+  async handleEvent(event: InboundEvent): Promise<ChannelEventOutcome> {
+    if (this.#closed) return "permanent";
     const adapter = this.#adapters.get(event.platform);
-    if (!adapter) return;
-    if (!this.#isAuthorized(event.platform, event.author.id, event.author.isBot)) return;
+    if (!adapter) return "permanent";
+    if (!this.#isAuthorized(event.platform, event.author.id, event.author.isBot)) return "permanent";
+
+    // This boundary precedes conversation lookup/creation, commands, Git, downloads,
+    // and submission admission. Slack applies its normal verified-container TTL here.
+    try {
+      await adapter.authorizeContainer?.(event.containerId, this.#life.signal);
+    } catch (error) {
+      if (!this.#life.signal.aborted) this.#warn("channel_container_unauthorized");
+      return failureOutcome(error);
+    }
 
     if (event.kind === "command") {
       // Commands (!stop, !status) execute immediately outside per-thread delivery lanes.
-      await this.#handleCommand(adapter, event);
-      return;
+      return (await this.#handleCommand(adapter, event)) ?? "permanent";
     }
 
     const threadKey = event.threadId ?? event.messageId;
     const laneKey = `${event.platform}:${event.containerId}:${threadKey}`;
-    await this.#withMutex(this.#threadLanes, laneKey, () => this.#handleMessage(adapter, event));
+    let outcome: ChannelEventOutcome = "permanent";
+    await this.#withMutex(this.#threadLanes, laneKey, async () => {
+      outcome = await this.#handleMessage(adapter, event);
+    });
+    return outcome;
   }
 
-  async #handleCommand(adapter: ChannelAdapter, event: InboundCommandEvent): Promise<void> {
+  async #handleCommand(adapter: ChannelAdapter, event: InboundCommandEvent): Promise<ChannelEventOutcome | void> {
     const target: ReplyTarget = {
       platform: event.platform,
       containerId: event.containerId,
@@ -392,6 +427,8 @@ export class ChannelRouter {
       messageId: event.messageId,
     };
     const ctx = this.#ctx();
+    let admitted = false;
+    let mutated = false;
     try {
       if (event.command === "stop") {
         const bound = await this.#lookupBoundThread(event.platform, event.containerId, target.threadId, ctx);
@@ -400,6 +437,7 @@ export class ChannelRouter {
           await handle.complete({ text: "No Hush thread is linked to this conversation." }, this.#life.signal);
           return;
         }
+        mutated = true;
         const stopped = await stopChannelThread(this.#opts.harness, bound.hushThreadId as ConversationId, ctx);
         await handle.complete({ text: stopped ? "Stopped." : "Could not confirm stop." }, this.#life.signal);
         return;
@@ -419,6 +457,7 @@ export class ChannelRouter {
           await handle.complete({ text: "No Hush thread is linked to this conversation." }, this.#life.signal);
           return;
         }
+        mutated = true;
         const reply = await runCompactCommand(this.#opts.harness, this.#opts.host, bound.hushThreadId as ConversationId, event.args, ctx);
         await handle.complete({ text: reply }, this.#life.signal);
         return;
@@ -431,6 +470,7 @@ export class ChannelRouter {
           await handle.complete({ text: "No Hush thread is linked to this conversation." }, this.#life.signal);
           return;
         }
+        mutated = true;
         const reply = await runModelCommand(
           this.#opts.harness,
           this.#opts.host,
@@ -451,6 +491,7 @@ export class ChannelRouter {
           await handle.complete({ text: "No Hush thread is linked to this conversation." }, this.#life.signal);
           return;
         }
+        mutated = true;
         const reply = await runArchiveCommand(this.#opts.harness, bound.hushThreadId as ConversationId, ctx);
         await handle.complete({ text: reply }, this.#life.signal);
         return;
@@ -483,6 +524,7 @@ export class ChannelRouter {
           await handle.complete({ text: "This channel is not bound to an active Hush workspace." }, this.#life.signal);
           return;
         }
+        mutated = true;
         const reply = await runAttachCommand(
           this.#opts.harness,
           this.#opts.trust,
@@ -531,6 +573,7 @@ export class ChannelRouter {
             ctx,
             this.#life.signal,
           );
+          mutated = true;
           await this.#opts.harness.commit(tx => recordThreadBinding(tx, {
             platform: event.platform,
             containerId: event.containerId,
@@ -563,9 +606,17 @@ export class ChannelRouter {
             this.#now(),
             ctx,
           );
-          const active = await this.#acquireResponseHandle(adapter, conv.id, target);
-          await active.handle.ack("started", this.#life.signal).catch(() => {});
-          this.#startSettlementWatch(adapter, pending, submissionId);
+          admitted = true;
+          const responseReady = Promise.withResolvers<void>();
+          this.#startSettlementWatch(adapter, pending, submissionId, responseReady.promise);
+          try {
+            const active = await this.#acquireResponseHandle(adapter, conv.id, target);
+            await active.handle.ack("started", this.#life.signal).catch(() => {});
+          } catch {
+            this.#warn("channel_response_open_failed");
+          } finally {
+            responseReady.resolve();
+          }
         });
         return;
       }
@@ -592,6 +643,7 @@ export class ChannelRouter {
             ownership: ownerless,
             agent: { ...defaults, cwd: trustedCwd },
           }, ctx);
+          mutated = true;
           const channelName = ws.channelName ?? ws.workspaceName;
 
           let bindTarget = target;
@@ -643,9 +695,17 @@ export class ChannelRouter {
             this.#now(),
             ctx,
           );
-          const active = await this.#acquireResponseHandle(adapter, conv.id, bindTarget);
-          await active.handle.ack("started", this.#life.signal).catch(() => {});
-          this.#startSettlementWatch(adapter, pending, submissionId);
+          admitted = true;
+          const responseReady = Promise.withResolvers<void>();
+          this.#startSettlementWatch(adapter, pending, submissionId, responseReady.promise);
+          try {
+            const active = await this.#acquireResponseHandle(adapter, conv.id, bindTarget);
+            await active.handle.ack("started", this.#life.signal).catch(() => {});
+          } catch {
+            this.#warn("channel_response_open_failed");
+          } finally {
+            responseReady.resolve();
+          }
         });
         return;
       }
@@ -653,14 +713,17 @@ export class ChannelRouter {
       const handle = await adapter.openResponse(target, this.#life.signal);
       await handle.complete({ text: `Command \`!${event.command}\` is not available yet.` }, this.#life.signal);
     } catch (error) {
-      if (this.#life.signal.aborted) return;
-      this.#warn("channel_command_failed");
-      try {
-        const handle = await adapter.openResponse(target, this.#life.signal);
-        await handle.fail(publicErrorMessage(error), false, this.#life.signal);
-      } catch {
-        /* best effort */
+      if (!admitted && !mutated && this.#life.signal.aborted) return "retryable";
+      if (!this.#life.signal.aborted) {
+        this.#warn("channel_command_failed");
+        try {
+          const handle = await adapter.openResponse(target, this.#life.signal);
+          await handle.fail(publicErrorMessage(error), false, this.#life.signal);
+        } catch {
+          /* best effort */
+        }
       }
+      return admitted ? "admitted" : mutated ? "permanent" : failureOutcome(error);
     }
   }
 
@@ -718,7 +781,7 @@ export class ChannelRouter {
     return { workspaceName: basename(cwd), defaultCwd: cwd };
   }
 
-  async #handleMessage(adapter: ChannelAdapter, event: InboundMessageEvent): Promise<void> {
+  async #handleMessage(adapter: ChannelAdapter, event: InboundMessageEvent): Promise<ChannelEventOutcome> {
     const ctx = this.#ctx();
     const target: ReplyTarget = {
       platform: event.platform,
@@ -740,7 +803,7 @@ export class ChannelRouter {
 
     if (!conv) {
       const ws = await this.#resolveContainerWorkspace(event.platform, event.containerId, ctx);
-      if (!ws || ws.archived) return;
+      if (!ws || ws.archived) return "permanent";
       channelName = ws.channelName ?? ws.workspaceName;
       try {
         const trustedCwd = await this.#opts.trust.require(ws.defaultCwd, this.#life.signal);
@@ -748,21 +811,27 @@ export class ChannelRouter {
         conv = await this.#opts.harness.createConversation({
           ownership: ownerless,
           agent: { ...defaults, cwd: trustedCwd },
+          init: async (tx, threadId) => {
+            await recordThreadBinding(tx, {
+              platform: event.platform,
+              containerId: event.containerId,
+              threadId: target.threadId,
+              hushThreadId: threadId,
+              ...(channelName ? { channelName } : {}),
+              createdAtMs: this.#now(),
+            });
+          },
         }, ctx);
-        await this.#opts.harness.commit(tx => recordThreadBinding(tx, {
-          platform: event.platform,
-          containerId: event.containerId,
-          threadId: target.threadId,
-          hushThreadId: conv!.id,
-          ...(channelName ? { channelName } : {}),
-          createdAtMs: this.#now(),
-        }), ctx);
       } catch (error) {
-        if (this.#life.signal.aborted) return;
+        if (this.#life.signal.aborted) return "retryable";
         this.#warn("channel_thread_create_failed");
-        const handle = await adapter.openResponse(target, this.#life.signal);
-        await handle.fail(publicErrorMessage(error), true, this.#life.signal);
-        return;
+        try {
+          const handle = await adapter.openResponse(target, this.#life.signal);
+          await handle.fail(publicErrorMessage(error), true, this.#life.signal);
+        } catch {
+          /* best effort */
+        }
+        return failureOutcome(error);
       }
     }
 
@@ -787,14 +856,23 @@ export class ChannelRouter {
         ctx,
         downloadedImages.length > 0 ? { images: downloadedImages, fitter: this.#imageFitter } : undefined,
       );
-      if (existing && this.#watchingKeys.has(pending.key)) return;
-      if (!this.#watchingKeys.has(pending.key)) {
+      if (existing && this.#watchingKeys.has(pending.key)) return "admitted";
+
+      // Arm durable recovery before any response-network setup. The readiness gate
+      // only preserves ack/response-handle ordering; it never gates watch creation.
+      const responseReady = Promise.withResolvers<void>();
+      this.#startSettlementWatch(adapter, pending, submissionId, responseReady.promise);
+      try {
         const active = await this.#acquireResponseHandle(adapter, conv.id, target);
         await active.handle.ack(active.waiters > 1 ? "steered" : "started", this.#life.signal).catch(() => {});
-        this.#startSettlementWatch(adapter, pending, submissionId);
+      } catch {
+        this.#warn("channel_response_open_failed");
+      } finally {
+        responseReady.resolve();
       }
+      return "admitted";
     } catch (error) {
-      if (this.#life.signal.aborted) return;
+      if (this.#life.signal.aborted) return "retryable";
       this.#warn("channel_submit_failed");
       try {
         const handle = await adapter.openResponse(target, this.#life.signal);
@@ -802,6 +880,7 @@ export class ChannelRouter {
       } catch {
         /* best effort */
       }
+      return failureOutcome(error);
     }
   }
 
@@ -882,7 +961,23 @@ export class ChannelRouter {
           await cleanupDuplicatePending();
           return true;
         }
-        await send();
+        let delivered = false;
+        for (let attempt = 0; !delivered; attempt++) {
+          try {
+            await send();
+            delivered = true;
+          } catch (error) {
+            if (this.#life.signal.aborted || permanentDeliveryError(error)) return false;
+            this.#warn("channel_delivery_failed");
+            const base = this.#opts.deliveryRetryBaseMs ?? DEFAULT_DELIVERY_RETRY_BASE_MS;
+            const cap = this.#opts.deliveryRetryMaxMs ?? DEFAULT_DELIVERY_RETRY_MAX_MS;
+            const backoff = Math.min(base * 2 ** Math.min(attempt, 20), cap);
+            const retryMs = error instanceof RetryAfterError ? Math.max(backoff, error.retryAfterMs) : backoff;
+            await delay(retryMs, undefined, { signal: this.#life.signal }).catch(() => {});
+            if (this.#life.signal.aborted) return false;
+          }
+        }
+        // Never repeat a successful external send because its durable claim failed.
         await commitSettled();
         return true;
       } catch {
@@ -896,7 +991,12 @@ export class ChannelRouter {
     return work;
   }
 
-  async #watchSettlement(adapter: ChannelAdapter, pending: PendingReply, submissionId: SubmissionId): Promise<void> {
+  async #watchSettlement(
+    adapter: ChannelAdapter,
+    pending: PendingReply,
+    submissionId: SubmissionId,
+    responseReady?: Promise<void>,
+  ): Promise<void> {
     const ctx = this.#ctx();
     const threadId = pending.hushThreadId as ConversationId;
     const target: ReplyTarget = {
@@ -916,10 +1016,12 @@ export class ChannelRouter {
 
       const settled = await sub.wait(ctx);
       if (this.#life.signal.aborted) return;
+      await responseReady;
 
       if (settled.status === "done" && settled.type === "input") {
         const answerId = settled.answer as EntryId;
         const deliveryKey = `${threadId}:a:${answerId}`;
+        let handle: ResponseHandle | undefined;
         await this.#deliverOnce(
           deliveryKey,
           async () => !!(await this.#opts.harness.snapshot(ChannelLinkDoc, threadId, ctx))?.settledAnswers?.includes(answerId),
@@ -927,7 +1029,7 @@ export class ChannelRouter {
             const conv = await this.#opts.harness.conversation(threadId, ctx);
             const page = conv ? await conv.entries({ minEntryId: answerId, maxEntryId: answerId }, 1, undefined, ctx) : undefined;
             const message = page?.items[0]?.model?.[0];
-            const handle = await this.#consumeResponseHandle(adapter, threadId, target);
+            handle ??= await this.#consumeResponseHandle(adapter, threadId, target);
             if (message?.role === "assistant" && (message as AssistantMessage).stopReason === "aborted") {
               await handle.fail("Stopped.", false, this.#life.signal);
               return;
@@ -957,11 +1059,12 @@ export class ChannelRouter {
         };
         const failureKey = live?.runFailure?.taskId ?? settled.id;
         const deliveryKey = `${threadId}:f:${failureKey}`;
+        let handle: ResponseHandle | undefined;
         await this.#deliverOnce(
           deliveryKey,
           async () => !!(await this.#opts.harness.snapshot(ChannelLinkDoc, threadId, ctx))?.settledFailures?.includes(failureKey),
           async () => {
-            const handle = await this.#consumeResponseHandle(adapter, threadId, target);
+            handle ??= await this.#consumeResponseHandle(adapter, threadId, target);
             if (settled.reason === "aborted") {
               await handle.fail("Stopped.", false, this.#life.signal);
               return;
@@ -992,11 +1095,16 @@ export class ChannelRouter {
     }
   }
 
-  #startSettlementWatch(adapter: ChannelAdapter, pending: PendingReply, submissionId: SubmissionId): void {
+  #startSettlementWatch(
+    adapter: ChannelAdapter,
+    pending: PendingReply,
+    submissionId: SubmissionId,
+    responseReady?: Promise<void>,
+  ): void {
     if (this.#watchingKeys.has(pending.key)) return;
     this.#watchingKeys.add(pending.key);
     this.#trackWaiter(
-      this.#watchSettlement(adapter, pending, submissionId).finally(() => {
+      this.#watchSettlement(adapter, pending, submissionId, responseReady).finally(() => {
         this.#watchingKeys.delete(pending.key);
       }),
     );
@@ -1116,13 +1224,14 @@ export class ChannelRouter {
           const answerId = sub.answer as EntryId;
           if (answerId <= floorEntry) continue;
           const deliveryKey = `${threadId}:a:${answerId}`;
+          let handle: ResponseHandle | undefined;
           await this.#deliverOnce(
             deliveryKey,
             async () => !!(await this.#opts.harness.snapshot(ChannelLinkDoc, threadId, ctx))?.settledAnswers?.includes(answerId),
             async () => {
               const ansPage = await conv.entries({ minEntryId: answerId, maxEntryId: answerId }, 1, undefined, ctx);
               const message = ansPage.items[0]?.model?.[0];
-              const handle = await this.#consumeResponseHandle(adapter, threadId, target);
+              handle ??= await this.#consumeResponseHandle(adapter, threadId, target);
               if (message?.role === "assistant" && (message as AssistantMessage).stopReason === "aborted") {
                 await handle.fail("Stopped.", false, signal);
                 return;
@@ -1149,11 +1258,12 @@ export class ChannelRouter {
           };
           const failureKey = live?.runFailure?.taskId ?? sub.id;
           const deliveryKey = `${threadId}:f:${failureKey}`;
+          let handle: ResponseHandle | undefined;
           await this.#deliverOnce(
             deliveryKey,
             async () => !!(await this.#opts.harness.snapshot(ChannelLinkDoc, threadId, ctx))?.settledFailures?.includes(failureKey),
             async () => {
-              const handle = await this.#consumeResponseHandle(adapter, threadId, target);
+              handle ??= await this.#consumeResponseHandle(adapter, threadId, target);
               if (sub.reason === "aborted") {
                 await handle.fail("Stopped.", false, signal);
                 return;

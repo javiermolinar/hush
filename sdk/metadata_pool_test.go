@@ -116,6 +116,78 @@ func TestMetadataPoolRoundTrips(t *testing.T) {
 	}
 }
 
+func TestMetadataPoolServerErrorReusesPeer(t *testing.T) {
+	ctx, path := runContext(t)
+	settled := make(chan int32, 2)
+	peerDone := make(chan int32, 2)
+	var peers, abandoned atomic.Int32
+	listener(t, path, func(c net.Conn, r *bufio.Reader) {
+		peer := peers.Add(1)
+		if !storeGreeting(t, c, r, "metadata-fixture", fixtureStore, metadataFixtureCaps) {
+			return
+		}
+		pending := make(map[string]struct{})
+		defer func() {
+			if len(pending) != 0 {
+				abandoned.Add(1)
+			}
+			peerDone <- peer
+		}()
+		for {
+			q, err := readReq(r)
+			if err != nil {
+				return
+			}
+			if q.Method != scopeMethod {
+				t.Errorf("unexpected metadata request: %+v", q)
+				return
+			}
+			pending[q.ID] = struct{}{}
+			if q.Params["threadId"] == "9" {
+				reply(c, q, &ServerError{Code: "not_found", Message: "missing thread"})
+			} else {
+				reply(c, q, openScope)
+			}
+			delete(pending, q.ID)
+			settled <- peer
+		}
+	})
+	traffic := &metadataTraffic{}
+	c := newPoolClient(path, traffic)
+	defer c.Close()
+	if _, err := c.WorkspaceFileScope(ctx, WorkspaceFileTarget{ThreadID: "9"}); !IsCode(err, "not_found") {
+		t.Fatalf("metadata server error: %v", err)
+	}
+	scope, err := c.WorkspaceFileScope(ctx, WorkspaceFileTarget{ThreadID: "1"})
+	if err != nil || !scope.Workspace || scope.Home {
+		t.Fatalf("request after server error: %+v, %v", scope, err)
+	}
+	if got := traffic.dials.Load(); got != 1 {
+		t.Fatalf("server error caused another dial: got %d, want 1", got)
+	}
+	var settledPeers []int32
+	for range 2 {
+		select {
+		case peer := <-settled:
+			settledPeers = append(settledPeers, peer)
+		case <-ctx.Done():
+			t.Fatal("server did not settle both metadata requests")
+		}
+	}
+	if settledPeers[0] != settledPeers[1] {
+		t.Fatalf("requests settled on different peers: %v", settledPeers)
+	}
+	c.Close()
+	select {
+	case <-peerDone:
+	case <-ctx.Done():
+		t.Fatal("server peer did not close")
+	}
+	if got := abandoned.Load(); got != 0 {
+		t.Fatalf("server saw %d peers with abandoned pending requests", got)
+	}
+}
+
 func awaitPoolSignal(t *testing.T, ctx context.Context, ch <-chan struct{}, label string) {
 	t.Helper()
 	select {

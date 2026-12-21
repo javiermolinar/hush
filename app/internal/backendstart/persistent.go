@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -36,6 +37,22 @@ type target struct {
 	agent  string // empty for an explicit socket
 }
 
+// unixSocketPathLimit includes the null terminator in sockaddr_un.sun_path.
+// Darwin's 104-byte limit is smaller than Linux's 108-byte limit.
+func unixSocketPathLimit() int {
+	if runtime.GOOS == "darwin" {
+		return 104
+	}
+	return 108
+}
+
+func validateSocketPath(path string) error {
+	if limit := unixSocketPathLimit(); len(path) >= limit {
+		return fmt.Errorf("unix socket path is %d bytes; maximum is %d bytes (%d including the terminator): use a shorter HOME or --socket path", len(path), limit-1, limit)
+	}
+	return nil
+}
+
 func resolveTarget(opts Options) (target, error) {
 	socket := opts.Socket
 	if socket == "" {
@@ -45,13 +62,20 @@ func resolveTarget(opts Options) (target, error) {
 		if opts.Bundle != "" {
 			return target{}, errors.New("--backend selects a local bundle; it cannot be combined with --socket or HUSH_SOCKET")
 		}
+		if err := validateSocketPath(socket); err != nil {
+			return target{}, err
+		}
 		return target{socket: socket}, nil
 	}
 	agent, err := hushDirectory()
 	if err != nil {
 		return target{}, fmt.Errorf("resolve default backend (or use --socket): %w", err)
 	}
-	return target{socket: filepath.Join(agent, "runtime", "hush.sock"), agent: agent}, nil
+	socket = filepath.Join(agent, "runtime", "hush.sock")
+	if err := validateSocketPath(socket); err != nil {
+		return target{}, err
+	}
+	return target{socket: socket, agent: agent}, nil
 }
 
 func (t target) clientOptions(opts sdk.ClientOptions) sdk.ClientOptions {

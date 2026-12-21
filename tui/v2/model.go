@@ -191,6 +191,12 @@ type Model struct {
 	planActivityFeed  watchLease[sdk.PlanActivityUpdate]
 	subagentsFeed     watchLease[sdk.SubagentUpdate]
 	planSubagentsFeed watchLease[sdk.SubagentUpdate]
+
+	// Admission snapshots and receipt evidence are owned by their originating
+	// thread, independently of whichever thread is currently selected.
+	submissions map[string]*pendingSubmission
+	admitted    map[sdk.ID][]admittedSubmission
+	planRuns    map[string]*pendingPlanRun
 }
 
 // New constructs a v2 root model connected to backend.
@@ -259,6 +265,9 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 		nextKittyID:    1 + rand.IntN(0x7fffff),
 		reducedMotion:  reducedMotion,
 		now:            time.Now(),
+		submissions:    make(map[string]*pendingSubmission),
+		admitted:       make(map[sdk.ID][]admittedSubmission),
+		planRuns:       make(map[string]*pendingPlanRun),
 	}
 	if strings.EqualFold(strings.TrimSpace(opts.ImageMode), "none") {
 		m.threadView.SetHideImages(true)
@@ -983,56 +992,83 @@ func (m *Model) loadPlanHistoryCmd(cwd, planID string, before sdk.ID) tea.Cmd {
 }
 
 func (m *Model) runPlanCmd(req PlanRunMsg) tea.Cmd {
-	b := m.backend
-	ctx := m.ctx
+	b, ctx := m.backend, m.ctx
 	if b == nil {
 		return nil
 	}
-	sel := sdk.PlanSelection{
-		PlanID:    req.PlanID,
-		Revision:  req.Revision,
-		StepIDs:   req.StepIDs,
-		RequestID: newRequestID(),
-	}
-	threadID := m.store.ActiveThreadID
-	cwd := m.store.FocusedWorkspaceCWD()
-	draftModel, draftThinking := m.draftThreadConfig()
-	if draftModel == nil && draftThinking != "" {
-		switch {
-		case m.overlay.settings != nil && m.overlay.settings.Model.ModelID != "":
-			model := m.overlay.settings.Model
-			draftModel = &model
-		case m.store.Intro != nil && m.store.Intro.Model != nil:
-			model := *m.store.Intro.Model
-			draftModel = &model
-		case m.overlay.catalog != nil && m.overlay.catalog.Default.ModelID != "":
-			model := m.overlay.catalog.Default
-			draftModel = &model
-		}
-	}
-	return func() tea.Msg {
-		if req.Worktree {
-			if !threadID.Valid() && draftThinking != "" && draftModel == nil {
-				return planActionMsg{kind: "run-worktree", err: errDraftModelRequired}
+	originID := m.store.ActiveThreadID
+	p := m.matchingPlanRun(req, originID)
+	if p == nil {
+		cwd := m.store.FocusedWorkspaceCWD()
+		model, thinking := m.draftThreadConfig()
+		if model == nil && thinking != "" {
+			switch {
+			case m.overlay.settings != nil && m.overlay.settings.Model.ModelID != "":
+				selected := m.overlay.settings.Model
+				model = &selected
+			case m.store.Intro != nil && m.store.Intro.Model != nil:
+				selected := *m.store.Intro.Model
+				model = &selected
+			case m.overlay.catalog != nil && m.overlay.catalog.Default.ModelID != "":
+				selected := m.overlay.catalog.Default
+				model = &selected
 			}
-			src := sdk.PlanWorktreeSource{Thread: threadID}
-			if !src.Thread.Valid() {
-				src = sdk.PlanWorktreeSource{CWD: cwd}
-				if draftModel != nil {
-					src.Model = draftModel
-					src.ThinkingLevel = draftThinking
+		}
+		p = &pendingPlanRun{
+			selection: planSelection(req), originID: originID, threadID: originID,
+			worktree: req.Worktree, fresh: !req.Worktree && !originID.Valid(),
+			workspaceID: m.store.FocusedWorkspaceID, cwd: cwd, model: model, thinking: thinking,
+		}
+		if req.Worktree {
+			if !originID.Valid() && thinking != "" && model == nil {
+				return func() tea.Msg { return planActionMsg{kind: "run-worktree", err: errDraftModelRequired} }
+			}
+			p.source = sdk.PlanWorktreeSource{Thread: originID}
+			if !originID.Valid() {
+				p.source = sdk.PlanWorktreeSource{CWD: cwd}
+				if model != nil {
+					p.source.Model, p.source.ThinkingLevel = model, thinking
 				}
 			}
-			res, err := b.RunPlanInWorktree(ctx, src, sel)
-			msg := planActionMsg{kind: "run-worktree", threadID: res.ThreadID, err: err}
-			if err == nil && src.Model != nil {
-				msg.model = src.Model
-				msg.thinking = src.ThinkingLevel
-			}
+		}
+		m.planRuns[p.selection.RequestID] = p
+	}
+	if p.createUncertain {
+		m.store.Notice = "Plan thread creation unconfirmed · inspect threads before retrying"
+		m.store.NoticeRole = theme.RoleWarning
+		return nil
+	}
+	if p.sending {
+		return nil
+	}
+	p.sending = true
+	snapshot := *p
+	return func() tea.Msg {
+		msg := planActionMsg{
+			requestID: snapshot.selection.RequestID, originID: snapshot.originID,
+			fresh: snapshot.fresh, row: snapshot.row, workspaceID: snapshot.workspaceID,
+			cwd: snapshot.cwd, model: snapshot.model, thinking: snapshot.thinking,
+		}
+		if snapshot.worktree {
+			msg.kind = "run-worktree"
+			res, err := b.RunPlanInWorktree(ctx, snapshot.source, snapshot.selection)
+			msg.threadID, msg.err = res.ThreadID, err
 			return msg
 		}
-		_, err := b.RunPlan(ctx, threadID, sel)
-		return planActionMsg{kind: "run", threadID: threadID, err: err}
+		msg.kind, msg.threadID = "run", snapshot.threadID
+		if !msg.threadID.Valid() {
+			row, err := createThreadForPlan(ctx, b, snapshot.cwd, snapshot.model, snapshot.thinking)
+			msg.row, msg.threadID, msg.err = row, row.ID, err
+			if err != nil {
+				return msg
+			}
+		}
+		if !msg.threadID.Valid() {
+			msg.err = &sdk.TransportError{Err: sdk.ErrProtocol, Indeterminate: true}
+			return msg
+		}
+		_, msg.err = b.RunPlan(ctx, msg.threadID, snapshot.selection)
+		return msg
 	}
 }
 
@@ -1563,8 +1599,7 @@ func (m *Model) createThreadCmd(req CreateThreadMsg, autoSubmit *SubmitPromptMsg
 		req = m.store.newThreadRequest(req.WorkspaceID, req.CWD)
 	}
 	wsID, cwd := req.WorkspaceID, req.CWD
-	b := m.backend
-	ctx := m.ctx
+	b, ctx := m.backend, m.ctx
 	if cwd == "" {
 		if ws := m.store.WorkspaceByID(wsID); ws != nil && ws.CWD != "" {
 			cwd = ws.CWD
@@ -1573,47 +1608,55 @@ func (m *Model) createThreadCmd(req CreateThreadMsg, autoSubmit *SubmitPromptMsg
 		}
 	}
 	draftModel, draftThinking := m.draftThreadConfig()
+	requestID := ""
+	if autoSubmit != nil {
+		requestID = autoSubmit.requestID
+	}
 	return func() tea.Msg {
+		fail := func(err error) tea.Msg {
+			return threadCreatedMsg{selectionSeq: req.selectionSeq, autoSubmit: autoSubmit, requestID: requestID, err: err}
+		}
 		if b == nil {
-			return nil
+			return fail(staticErr("backend unavailable"))
 		}
 		if autoSubmit != nil && sdk.PaneLaunchPrompt(autoSubmit.Text) {
-			if host, ok := b.(interface {
-				CheckPaneCommand(context.Context) error
-			}); ok {
+			if host, ok := b.(interface{ CheckPaneCommand(context.Context) error }); ok {
 				if err := host.CheckPaneCommand(ctx); err != nil {
-					return threadCreatedMsg{selectionSeq: req.selectionSeq, err: err}
+					return fail(err)
 				}
 			}
 		}
+		var row sdk.ThreadDirectoryRow
 		if draftModel != nil {
 			th, err := b.NewCatalogThread(ctx, cwd, *draftModel, draftThinking)
 			if err != nil {
-				return threadCreatedMsg{selectionSeq: req.selectionSeq, err: err}
+				return fail(err)
 			}
-			row := sdk.ThreadDirectoryRow{
-				ID:       th.ID,
-				Status:   "idle",
-				Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: cwd},
+			row = sdk.ThreadDirectoryRow{ID: th.ID, Status: "idle", Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: cwd}}
+		} else {
+			var err error
+			row, err = b.CreateThread(ctx, sdk.ThreadCreation{CWD: cwd})
+			if err != nil && threadDirectoryMethodAbsent(err) {
+				// Only explicit capability/method absence permits an unkeyed fallback.
+				th, fallbackErr := b.NewThread(ctx, sdk.NewThread{CWD: cwd})
+				if fallbackErr != nil {
+					return fail(fallbackErr)
+				}
+				row = sdk.ThreadDirectoryRow{ID: th.ID, Status: "idle", Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: cwd}}
+			} else if err != nil {
+				return fail(err)
 			}
-			return threadCreatedMsg{selectionSeq: req.selectionSeq, row: row, workspaceID: wsID, cwd: cwd, autoSubmit: autoSubmit, model: draftModel, thinking: draftThinking}
 		}
-		row, err := b.CreateThread(ctx, sdk.ThreadCreation{CWD: cwd})
-		if err != nil {
-			// Fallback to core thread.new if threadDirectory:2 is unavailable.
-			th, err2 := b.NewThread(ctx, sdk.NewThread{CWD: cwd})
-			if err2 != nil {
-				return threadCreatedMsg{selectionSeq: req.selectionSeq, err: err}
-			}
-			row = sdk.ThreadDirectoryRow{
-				ID:       th.ID,
-				Status:   "idle",
-				Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: cwd},
-			}
+		if !row.ID.Valid() {
+			return fail(&sdk.TransportError{Err: sdk.ErrProtocol, Indeterminate: true})
+		}
+		if draftModel != nil {
+			return threadCreatedMsg{selectionSeq: req.selectionSeq, row: row, workspaceID: wsID, cwd: cwd, autoSubmit: autoSubmit, requestID: requestID, model: draftModel, thinking: draftThinking}
 		}
 		var notice, appliedThinking string
+		var cfgErr error
 		if draftThinking != "" {
-			if cfgErr := b.ConfigureCatalogThread(ctx, row.ID, nil, draftThinking); cfgErr != nil {
+			if cfgErr = b.ConfigureCatalogThread(ctx, row.ID, nil, draftThinking); cfgErr != nil {
 				notice = "Thinking was not applied: " + text.OneLine(cfgErr.Error())
 				if autoSubmit != nil {
 					notice = "Thinking was not applied; prompt not submitted: " + text.OneLine(cfgErr.Error())
@@ -1623,33 +1666,7 @@ func (m *Model) createThreadCmd(req CreateThreadMsg, autoSubmit *SubmitPromptMsg
 				appliedThinking = draftThinking
 			}
 		}
-		return threadCreatedMsg{selectionSeq: req.selectionSeq, row: row, workspaceID: wsID, cwd: cwd, autoSubmit: autoSubmit, thinking: appliedThinking, notice: notice}
-	}
-}
-
-func (m *Model) submitCmd(threadID sdk.ID, prompt string, followUp bool, images []sdk.Image) tea.Cmd {
-	b := m.backend
-	ctx := m.ctx
-	env := m.opts.ClientEnvironment
-	mode := sdk.Steer
-	if followUp {
-		mode = sdk.FollowUp
-	}
-	reqID := newRequestID()
-	return func() tea.Msg {
-		if b == nil {
-			return nil
-		}
-		rec, err := b.Submit(ctx, sdk.Input{
-			ThreadID:    threadID,
-			RequestID:   reqID,
-			Text:        prompt,
-			WhenBusy:    mode,
-			Images:      images,
-			Environment: env,
-			PaneControl: true,
-		})
-		return submitResultMsg{threadID: threadID, receipt: rec, err: err}
+		return threadCreatedMsg{selectionSeq: req.selectionSeq, row: row, workspaceID: wsID, cwd: cwd, autoSubmit: autoSubmit, requestID: requestID, thinking: appliedThinking, notice: notice, configErr: cfgErr}
 	}
 }
 
@@ -1678,11 +1695,25 @@ func (m *Model) loadPastedImageCmd(threadID sdk.ID, path string) tea.Cmd {
 func (m *Model) abortCmd(threadID sdk.ID) tea.Cmd {
 	b := m.backend
 	ctx := m.ctx
+	inputs := append([]admittedSubmission(nil), m.admitted[threadID]...)
+	ids := make([]sdk.ID, len(inputs))
+	for i, input := range inputs {
+		ids[i] = input.id
+	}
 	return func() tea.Msg {
 		if b == nil {
 			return nil
 		}
-		return abortResultMsg{threadID: threadID, err: b.Abort(ctx, threadID)}
+		if native, ok := b.(interface {
+			Stop(context.Context, sdk.ID, []sdk.ID) (sdk.StopResult, error)
+		}); ok {
+			result, err := native.Stop(ctx, threadID, ids)
+			if !nativeStopUnsupported(err) {
+				return abortResultMsg{threadID: threadID, inputs: inputs, result: result, err: err}
+			}
+		}
+		err := b.Abort(ctx, threadID)
+		return abortResultMsg{threadID: threadID, inputs: inputs, result: sdk.StopResult{Stopped: err == nil}, legacy: true, err: err}
 	}
 }
 
@@ -2183,11 +2214,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case threadCreatedMsg:
 		current := msg.selectionSeq == m.store.selectionSeq
 		if msg.err != nil {
-			if !current {
-				return m, nil
+			if p := m.submissions[msg.requestID]; p != nil {
+				m.failSubmission(p, msg.err, "New thread failed")
+			} else if current {
+				m.store.Notice = "New thread failed: " + text.OneLine(msg.err.Error())
+				m.store.NoticeRole = theme.RoleError
 			}
-			m.store.Notice = "New thread failed: " + text.OneLine(msg.err.Error())
-			m.store.NoticeRole = theme.RoleError
 			return m, nil
 		}
 		m.store.AddCreatedThread(msg.row, msg.workspaceID, msg.cwd)
@@ -2199,15 +2231,29 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.model != nil || msg.thinking != "" {
 				m.seedActiveThreadConfig(msg.row.ID, msg.model, msg.thinking, msg.cwd)
 			}
-			if msg.notice != "" {
+			if msg.notice != "" && msg.configErr == nil {
 				m.store.Notice = msg.notice
 				m.store.NoticeRole = theme.RoleWarning
 			}
 		} else {
 			m.rail.SyncPreserveScroll(m.store)
 		}
+		if p := m.submissions[msg.requestID]; p != nil {
+			p.threadID, p.originID = msg.row.ID, msg.row.ID
+			p.prompt.ThreadID, p.prompt.originID = msg.row.ID, msg.row.ID
+			p.sending = false
+		}
 		if prompt := msg.autoSubmit; prompt != nil {
-			cmds = append(cmds, m.submitCmd(msg.row.ID, prompt.Text, prompt.FollowUp, prompt.Images))
+			next := *prompt
+			next.ThreadID, next.originID = msg.row.ID, msg.row.ID
+			cmds = append(cmds, m.admitPrompt(next, msg.row.ID))
+		} else if msg.configErr != nil {
+			if p := m.submissions[msg.requestID]; p != nil {
+				m.failSubmission(p, msg.configErr, "Thinking was not applied; prompt not submitted")
+			} else if current {
+				m.store.Notice = msg.notice
+				m.store.NoticeRole = theme.RoleWarning
+			}
 		}
 		return m, tea.Batch(cmds...)
 
@@ -2218,27 +2264,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.receiveWorkspaceTrust(msg)
 
 	case submitResultMsg:
-		if msg.threadID != m.store.ActiveThreadID {
-			return m, nil
-		}
-		if msg.err != nil {
-			m.store.Notice = "Submit failed: " + text.OneLine(msg.err.Error())
-			m.store.NoticeRole = theme.RoleError
-		} else {
-			m.store.Notice = ""
-		}
+		m.finishSubmission(msg)
 		return m, nil
 
 	case abortResultMsg:
-		if msg.threadID != m.store.ActiveThreadID {
-			return m, nil
-		}
-		if msg.err != nil {
-			m.store.Notice = "Stop failed: " + text.OneLine(msg.err.Error())
-			m.store.NoticeRole = theme.RoleWarning
-		} else {
-			m.store.Notice = ""
-		}
+		m.finishAbort(msg)
 		return m, nil
 
 	case plansListMsg:
@@ -2319,15 +2349,57 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case planActionMsg:
+		p := m.planRuns[msg.requestID]
+		if p != nil {
+			p.sending = false
+			if msg.threadID.Valid() && msg.fresh {
+				p.threadID, p.row = msg.threadID, msg.row
+			}
+			if msg.err == nil || !isIndeterminate(msg.err) {
+				delete(m.planRuns, msg.requestID)
+			} else if !p.threadID.Valid() {
+				p.createUncertain = true
+			}
+		}
 		if msg.err != nil {
-			m.store.Notice = "Plan: " + text.OneLine(msg.err.Error())
+			m.store.Notice = "Plan: " + planFailureNotice(msg.err)
 			m.store.NoticeRole = theme.RoleError
-			return m, nil
+			if isIndeterminate(msg.err) {
+				m.store.NoticeRole = theme.RoleWarning
+			}
+			// A fresh thread may already exist even though RunPlan failed. Keep
+			// it inspectable and never repeat unkeyed creation on a keyed retry.
+			if !msg.fresh || !msg.threadID.Valid() {
+				return m, nil
+			}
 		}
 		if msg.kind == "run-worktree" && msg.threadID.Valid() {
 			cmds := []tea.Cmd{m.loadDirectoryCmd(), m.switchThread(msg.threadID), m.setFocus(FocusComposer)}
 			if msg.model != nil || msg.thinking != "" {
 				m.seedActiveThreadConfig(msg.threadID, msg.model, msg.thinking, "")
+			}
+			return m, tea.Batch(cmds...)
+		}
+		if msg.fresh && msg.threadID.Valid() {
+			m.store.AddCreatedThread(msg.row, msg.workspaceID, msg.cwd)
+			m.threadView.MoveDraft(msg.originID, msg.threadID, m.store.ActiveThreadID)
+			cmds := []tea.Cmd{m.loadDirectoryCmd()}
+			if m.store.ActiveThreadID == msg.originID {
+				cmds = append(cmds, m.switchThread(msg.threadID), m.setFocus(FocusComposer))
+				if msg.model != nil || msg.thinking != "" {
+					m.seedActiveThreadConfig(msg.threadID, msg.model, msg.thinking, msg.cwd)
+				}
+			} else {
+				m.rail.SyncPreserveScroll(m.store)
+			}
+			if msg.err != nil {
+				// switchThread clears the previous view's notice; retain the
+				// admission outcome on the newly selected fresh thread.
+				m.store.Notice = "Plan: " + planFailureNotice(msg.err)
+				m.store.NoticeRole = theme.RoleError
+				if isIndeterminate(msg.err) {
+					m.store.NoticeRole = theme.RoleWarning
+				}
 			}
 			return m, tea.Batch(cmds...)
 		}
@@ -2629,9 +2701,24 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.store.Notice = ""
 		}
 		if !msg.ThreadID.Valid() {
+			msg = normalizeSubmissionPrompt(msg, "")
+			p := m.rememberSubmission(msg, "")
+			if p.createUncertain {
+				m.setSubmissionNotice(p, "Thread creation unconfirmed; inspect the thread list before retrying", theme.RoleWarning)
+				return m, nil
+			}
+			if p.sending {
+				return m, nil
+			}
+			p.sending = true
+			msg.requestID = p.requestID
 			return m, m.createThreadCmd(msg.newThread, &msg)
 		}
-		return m, m.submitCmd(msg.ThreadID, msg.Text, msg.FollowUp, msg.Images)
+		originID := msg.originID
+		if !originID.Valid() {
+			originID = msg.ThreadID
+		}
+		return m, m.admitPrompt(msg, originID)
 
 	case SlashCommandMsg:
 		switch msg.Command {

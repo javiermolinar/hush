@@ -489,6 +489,25 @@ func TestCompactEntryPreservesExplicitEmptyError(t *testing.T) {
 	if !ok || snap.State.Window.Entries[0].Messages[0].Error != "detail" {
 		t.Fatalf("unexpected error value: %+v", snap.State.Window.Entries[0].Messages[0])
 	}
+
+	// A newly inserted entry is compacted by decodeWindow rather than by the
+	// initial installation. Its explicit empty error must survive that path too.
+	r = Replica{}
+	if err := r.Install(raw, "e1", "1"); err != nil {
+		t.Fatal(err)
+	}
+	patch = json.RawMessage(`{"type":"patch","epoch":"e1","subscriptionId":"s1","baseRev":0,"nextRev":1,"ops":[["p",["window","entries"],1,0,[{"id":"2","threadId":"1","kind":"model","messages":[{"role":"assistant","timestampMs":2,"stopReason":"error","error":"","blocks":[{"type":"text","text":"next"}]}]}]],["s",["window","lastEntryId"],"2"]]}`)
+	if changed, err := r.Apply(patch); !changed || err != nil {
+		t.Fatalf("entry insertion failed: changed=%v err=%v", changed, err)
+	}
+	patch = json.RawMessage(`{"type":"patch","epoch":"e1","subscriptionId":"s1","baseRev":1,"nextRev":2,"ops":[["a",["window","entries",1,"messages",0,"error"],"detail"]]}`)
+	if changed, err := r.Apply(patch); !changed || err != nil {
+		t.Fatalf("append on inserted entry's explicit empty error failed: changed=%v err=%v", changed, err)
+	}
+	snap, ok = r.Current()
+	if !ok || snap.State.Window.Entries[1].Messages[0].Error != "detail" {
+		t.Fatalf("unexpected inserted entry error value: %+v", snap.State.Window.Entries[1].Messages[0])
+	}
 }
 
 func TestDecodeIntoEdgeCases(t *testing.T) {

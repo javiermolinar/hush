@@ -696,25 +696,40 @@ func (m *Model) runPlan(d *dialog, mode planRunMode) tea.Cmd {
 				}
 			}
 			m.planRunFailed(t, req, p, err, "Could not run the selected steps")
+			if !r.owner.Valid() && out.thread.Valid() && !isIndeterminate(err) {
+				// The rejected selection is over, but its empty thread is durable.
+				// Open it with the draft rather than losing or later reusing it.
+				note := p.note
+				if attach := m.switchPlanDraftThread(r, d, t, out.thread, model, thinking); attach != nil {
+					return tea.Batch(attach, m.notify(out.thread, note, x.Warning))
+				}
+			}
 			return nil
 		}
 		m.clearPlanRequest(t, req)
 		p.selected = nil
+		if !r.owner.Valid() {
+			return m.switchPlanDraftThread(r, d, t, out.thread, model, thinking)
+		}
 		if !m.foreground(r) || m.focusedDialog() != d {
 			return nil
 		}
-		if !r.owner.Valid() {
-			// Only Run creates a startup thread. Keep the unsent draft in the
-			// composer without submitting any of it as part of the run.
-			m.freezeIntro(t)
-			dst := m.prepareDraftThread(out.thread, model, thinking)
-			dst.draft, dst.attachments, dst.stagedSkill = m.editor.promptDraft, t.attachments, t.stagedSkill
-			m.editor.set("")
-			t.attachments, t.stagedSkill = nil, stagedSkill{}
-			return m.switchThread(out.thread)
-		}
 		return m.closePlanDialogs(d)
 	}, nil)
+}
+
+// switchPlanDraftThread activates a startup Run Here's thread without
+// submitting or leaving behind the composer's unsent draft.
+func (m *Model) switchPlanDraftThread(r ownerRoute, d *dialog, t *threadState, id sdk.ID, model sdk.Model, thinking string) tea.Cmd {
+	if !m.foreground(r) || m.focusedDialog() != d {
+		return nil
+	}
+	m.freezeIntro(t)
+	dst := m.prepareDraftThread(id, model, thinking)
+	dst.draft, dst.attachments, dst.stagedSkill = m.editor.promptDraft, t.attachments, t.stagedSkill
+	m.editor.set("")
+	t.attachments, t.stagedSkill = nil, stagedSkill{}
+	return m.switchThread(id)
 }
 
 // An indeterminate reply keeps the request so the same key is retried.

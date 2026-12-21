@@ -465,6 +465,37 @@ test("Web API enforces 429 Retry-After, name_taken suffixing, already_in_channel
   assert.ok(mock.apiCalls.some(c => c.method === "reactions.remove" && c.body.name === "eyes"));
 });
 
+test("multi-chunk final delivery resumes at the failed chunk on the same handle", { timeout: 10_000 }, async t => {
+  let failSecond = true;
+  const mock = await createMockSlack(t, {
+    "chat.postMessage": ({ body, callIndex }) => {
+      if (body.text.startsWith("SECOND_") && failSecond) {
+        failSecond = false;
+        return { ok: false, error: "internal_error" };
+      }
+      return { ok: true, ts: `1700000010.${callIndex}` };
+    },
+  });
+  const adapter = new SlackAdapter({
+    config: {
+      enabled: true, botToken: "xoxb-secret", appToken: "xapp-secret", ownerUserId: "UOWNER",
+      allowedUserIds: ["UOWNER"], private: true, channels: {},
+    },
+    apiBaseUrl: mock.baseUrl,
+    maxTextChars: 64,
+  });
+  const handle = await adapter.openResponse({
+    platform: "slack", containerId: "C_CHUNKS", threadId: "10.1", messageId: "10.1",
+  }, t.signal);
+  const text = `FIRST_${"a".repeat(40)}\nSECOND_${"b".repeat(40)}`;
+  await assert.rejects(() => handle.complete({ text }, t.signal), /slack_api_internal_error/);
+  await handle.complete({ text }, t.signal);
+
+  const posts = mock.apiCalls.filter(c => c.method === "chat.postMessage");
+  assert.equal(posts.filter(c => c.body.text.startsWith("FIRST_")).length, 1, "first chunk is never reposted");
+  assert.equal(posts.filter(c => c.body.text.startsWith("SECOND_")).length, 2, "only the failed chunk is retried");
+});
+
 test("non-blocking offline boot recovers automatically and container verification TTL catches later Slack Connect conversion", { timeout: 15_000 }, async t => {
   let online = false;
   let sharedNow = false;
@@ -511,6 +542,7 @@ test("non-blocking offline boot recovers automatically and container verificatio
   sharedNow = true;
   await delay(50);
   await assert.rejects(() => adapter.postRoot("C_TTL", "should be refused", t.signal), /slack_shared_channel_refused/);
+  await assert.rejects(() => adapter.authorizeContainer("C_TTL", t.signal), /slack_shared_channel_refused/);
 });
 
 test("chat:write.customize sets owner username/icon on root and mirrored user prompts, leaves assistant default, and falls back on missing_scope", { timeout: 10_000 }, async t => {

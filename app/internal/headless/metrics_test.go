@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -251,6 +252,23 @@ func TestFormatMetricsOutput(t *testing.T) {
 	}
 }
 
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func TestMetricsEndToEndAgainstBundledBackend(t *testing.T) {
 	bundle, err := filepath.Abs(filepath.Join("..", "..", "..", "dist", "hush-backend.mjs"))
 	if err != nil {
@@ -264,7 +282,11 @@ func TestMetricsEndToEndAgainstBundledBackend(t *testing.T) {
 		t.Skip("node not in PATH")
 	}
 
-	root := t.TempDir()
+	root, err := os.MkdirTemp("/tmp", "hush-metrics-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	dataDir := filepath.Join(root, "data")
 	workDir := filepath.Join(root, "workspace")
 	for _, d := range []string{dataDir, workDir} {
@@ -297,7 +319,7 @@ func TestMetricsEndToEndAgainstBundledBackend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var stderrBuf bytes.Buffer
+	var stderrBuf lockedBuffer
 	cmd.Stderr = &stderrBuf
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)

@@ -10,6 +10,7 @@ import type {
   ChannelAttachmentRef,
   ChannelCapabilities,
   ChannelCommand,
+  ChannelEventHandler,
   ContainerInspection,
   EnsureContainerInput,
   EnsureContainerResult,
@@ -18,6 +19,7 @@ import type {
   ReplyTarget,
   ResponseHandle,
 } from "./types.js";
+import { PermanentChannelError } from "./types.js";
 
 const DEFAULT_API_BASE = "https://slack.com/api";
 const SLACK_MAX_CHARS = 3900;
@@ -277,7 +279,7 @@ export class SlackAdapter implements ChannelAdapter {
   readonly #rateGate = new ContainerRateGate();
 
   #life?: AbortController;
-  #onEvent?: (event: InboundEvent) => Promise<void>;
+  #onEvent?: ChannelEventHandler;
   #teamId?: string;
   #botUserId?: string;
   #ws?: WebSocket;
@@ -319,7 +321,7 @@ export class SlackAdapter implements ChannelAdapter {
     return this.#botUserId;
   }
 
-  async start(onEvent: (event: InboundEvent) => Promise<void>, signal: AbortSignal): Promise<void> {
+  async start(onEvent: ChannelEventHandler, signal: AbortSignal): Promise<void> {
     if (this.#life) return;
     this.#stopped = false;
     this.#onEvent = onEvent;
@@ -353,6 +355,10 @@ export class SlackAdapter implements ChannelAdapter {
     await this.#loopPromise?.catch(() => {});
     this.#loopPromise = undefined;
     this.#life = undefined;
+  }
+
+  async authorizeContainer(containerId: string, signal?: AbortSignal): Promise<void> {
+    await this.#ensureSafeContainer(containerId, signal);
   }
 
   async inspectContainer(containerId: string, signal?: AbortSignal): Promise<ContainerInspection> {
@@ -425,12 +431,12 @@ export class SlackAdapter implements ChannelAdapter {
     const verifiedAt = this.#verifiedContainers.get(containerId);
     if (verifiedAt !== undefined && Date.now() - verifiedAt < this.#verifyTtlMs) return;
     const info = await this.inspectContainer(containerId, signal);
-    if (!info.exists) throw new Error("slack_container_missing");
+    if (!info.exists) throw new PermanentChannelError("slack_container_missing");
     if (info.shared) {
       this.#onWarn?.("slack_shared_channel_refused");
-      throw new Error("slack_shared_channel_refused");
+      throw new PermanentChannelError("slack_shared_channel_refused");
     }
-    if (info.archived) throw new Error("slack_channel_archived");
+    if (info.archived) throw new PermanentChannelError("slack_channel_archived");
   }
 
   async #resolveOwnerPersona(
@@ -648,6 +654,14 @@ export class SlackAdapter implements ChannelAdapter {
     await this.#ensureSafeContainer(target.containerId, signal);
     let reacted = false;
     let placeholderTs: string | undefined;
+    let finalState: {
+      chunks: string[];
+      cursor: number;
+      persona: Record<string, unknown>;
+      hasPersona: boolean;
+      rawText: string;
+      fallbackText: (plain: string) => string;
+    } | undefined;
 
     const clearReaction = async (sig?: AbortSignal) => {
       if (!reacted) return;
@@ -661,54 +675,59 @@ export class SlackAdapter implements ChannelAdapter {
     };
 
     const postFinal = async (rawText: string, sender: FinalResponse["sender"], sig?: AbortSignal) => {
-      const persona = await this.#personaFields(sender, sig);
-      const hasPersona = Object.keys(persona).length > 0;
-      const fallbackText = (plain: string) =>
-        sender === "user" || sender === "scheduled"
-          ? formatMirroredPrompt(plain, sender === "scheduled" ? "hush-schedule-" : undefined)
-          : plain;
-      const effectiveText = hasPersona ? rawText : fallbackText(rawText);
-      const chunks = chunkSlackText(markdownToMrkdwn(effectiveText), this.capabilities.maxTextChars);
-      let startIdx = 0;
-      if (placeholderTs && chunks.length > 0 && (!sender || sender === "assistant")) {
-        const updated = await this.#apiRaw(
-          "chat.update",
-          { channel: target.containerId, ts: placeholderTs, text: chunks[0]! },
-          this.#config.botToken,
-          sig,
-        ).catch((): SlackApiResponse => ({ ok: false }));
-        if (updated.ok) startIdx = 1;
-        placeholderTs = undefined;
+      if (!finalState) {
+        const persona = await this.#personaFields(sender, sig);
+        const hasPersona = Object.keys(persona).length > 0;
+        const fallbackText = (plain: string) =>
+          sender === "user" || sender === "scheduled"
+            ? formatMirroredPrompt(plain, sender === "scheduled" ? "hush-schedule-" : undefined)
+            : plain;
+        const effectiveText = hasPersona ? rawText : fallbackText(rawText);
+        finalState = {
+          chunks: chunkSlackText(markdownToMrkdwn(effectiveText), this.capabilities.maxTextChars),
+          cursor: 0,
+          persona,
+          hasPersona,
+          rawText,
+          fallbackText,
+        };
+        if (placeholderTs && finalState.chunks.length > 0 && (!sender || sender === "assistant")) {
+          const updated = await this.#apiRaw(
+            "chat.update",
+            { channel: target.containerId, ts: placeholderTs, text: finalState.chunks[0]! },
+            this.#config.botToken,
+            sig,
+          ).catch((): SlackApiResponse => ({ ok: false }));
+          if (updated.ok) finalState.cursor = 1;
+          placeholderTs = undefined;
+        }
       }
-      for (let i = startIdx; i < chunks.length; i++) {
-        const base = { channel: target.containerId, thread_ts: target.threadId, text: chunks[i]! };
-        if (hasPersona && this.#canCustomize) {
+
+      const state = finalState;
+      while (state.cursor < state.chunks.length) {
+        const i = state.cursor;
+        const base = { channel: target.containerId, thread_ts: target.threadId, text: state.chunks[i]! };
+        if (state.hasPersona && this.#canCustomize) {
           const res = await this.#apiRaw(
             "chat.postMessage",
-            { ...base, ...persona },
+            { ...base, ...state.persona },
             this.#config.botToken,
             sig,
           );
           if (!res.ok && res.error === "missing_scope") {
             this.#canCustomize = false;
-            const retryChunks = chunkSlackText(
-              markdownToMrkdwn(fallbackText(rawText)),
+            state.hasPersona = false;
+            state.chunks = chunkSlackText(
+              markdownToMrkdwn(state.fallbackText(state.rawText)),
               this.capabilities.maxTextChars,
             );
-            for (let j = i; j < retryChunks.length; j++) {
-              await this.#api(
-                "chat.postMessage",
-                { channel: target.containerId, thread_ts: target.threadId, text: retryChunks[j]! },
-                this.#config.botToken,
-                sig,
-              );
-            }
-            return;
+            continue;
           }
           if (!res.ok) throw new Error(`slack_api_${res.error ?? "error"}`);
         } else {
           await this.#api("chat.postMessage", base, this.#config.botToken, sig);
         }
+        state.cursor = i + 1;
       }
     };
 

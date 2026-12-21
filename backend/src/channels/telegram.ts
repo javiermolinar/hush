@@ -10,6 +10,8 @@ import type {
   ChannelAttachmentRef,
   ChannelCapabilities,
   ChannelCommand,
+  ChannelEventHandler,
+  ChannelEventOutcome,
   FinalResponse,
   InboundEvent,
   ReplyTarget,
@@ -327,7 +329,7 @@ export class TelegramAdapter implements ChannelAdapter {
   readonly #typingTimers = new Set<ReturnType<typeof setInterval>>();
 
   #life?: AbortController;
-  #onEvent?: (event: InboundEvent) => Promise<void>;
+  #onEvent?: ChannelEventHandler;
   #botUserId?: string;
   #botUsername?: string;
   #offset = 0;
@@ -369,7 +371,7 @@ export class TelegramAdapter implements ChannelAdapter {
     return this.#botUsername;
   }
 
-  async start(onEvent: (event: InboundEvent) => Promise<void>, signal: AbortSignal): Promise<void> {
+  async start(onEvent: ChannelEventHandler, signal: AbortSignal): Promise<void> {
     if (this.#life) return;
     this.#stopped = false;
     this.#onEvent = onEvent;
@@ -539,6 +541,7 @@ export class TelegramAdapter implements ChannelAdapter {
   async openResponse(target: ReplyTarget, signal?: AbortSignal): Promise<ResponseHandle> {
     const topicId = this.#config.mode === "forum" ? parseTopicId(target.threadId) : undefined;
     let placeholderId: number | undefined;
+    let finalState: { chunks: string[]; cursor: number; plainFallback: string } | undefined;
     let typingTimer: ReturnType<typeof setInterval> | undefined;
 
     const stopTyping = () => {
@@ -577,22 +580,33 @@ export class TelegramAdapter implements ChannelAdapter {
 
     const postFinal = async (rawText: string, sender: FinalResponse["sender"], sig?: AbortSignal) => {
       stopTyping();
-      const effective = sender === "user" || sender === "scheduled"
-        ? formatMirroredPrompt(rawText, sender === "scheduled" ? "hush-schedule-" : undefined)
-        : rawText;
-      const htmlChunks = chunkTelegramHtml(effective, this.capabilities.maxTextChars);
-      let startIdx = 0;
-
-      if (placeholderId !== undefined && htmlChunks.length > 0 && (!sender || sender === "assistant")) {
-        const edited = await this.#editHtml(target.containerId, placeholderId, htmlChunks[0]!, effective, sig)
-          .then(() => true)
-          .catch(() => false);
-        if (edited) startIdx = 1;
-        placeholderId = undefined;
+      if (!finalState) {
+        const effective = sender === "user" || sender === "scheduled"
+          ? formatMirroredPrompt(rawText, sender === "scheduled" ? "hush-schedule-" : undefined)
+          : rawText;
+        finalState = {
+          chunks: chunkTelegramHtml(effective, this.capabilities.maxTextChars),
+          cursor: 0,
+          plainFallback: effective,
+        };
+        if (placeholderId !== undefined && finalState.chunks.length > 0 && (!sender || sender === "assistant")) {
+          const edited = await this.#editHtml(
+            target.containerId,
+            placeholderId,
+            finalState.chunks[0]!,
+            finalState.plainFallback,
+            sig,
+          ).then(() => true).catch(() => false);
+          if (edited) finalState.cursor = 1;
+          placeholderId = undefined;
+        }
       }
 
-      for (let i = startIdx; i < htmlChunks.length; i++) {
-        await this.#sendHtml(target.containerId, htmlChunks[i]!, effective, topicId, sig);
+      const state = finalState;
+      while (state.cursor < state.chunks.length) {
+        const i = state.cursor;
+        await this.#sendHtml(target.containerId, state.chunks[i]!, state.plainFallback, topicId, sig);
+        state.cursor = i + 1;
       }
     };
 
@@ -748,6 +762,7 @@ export class TelegramAdapter implements ChannelAdapter {
 
         if (!Array.isArray(updates) || updates.length === 0) continue;
         const sorted = [...updates].sort((a, b) => (a.update_id ?? 0) - (b.update_id ?? 0));
+        let retryEvent = false;
         for (const update of sorted) {
           if (signal.aborted || this.#stopped) return;
           const uid = update.update_id;
@@ -756,19 +771,29 @@ export class TelegramAdapter implements ChannelAdapter {
 
           const parsed = this.#parseUpdate(update);
           if (parsed && this.#onEvent) {
+            let outcome: ChannelEventOutcome | void = undefined;
             try {
-              await this.#onEvent(parsed);
+              outcome = await this.#onEvent(parsed);
             } catch {
               this.#onWarn?.("telegram_event_handler_error");
+              retryEvent = true;
             }
+            if (outcome === "retryable") retryEvent = true;
           }
 
+          // A retryable event keeps both cursors unchanged. The next poll therefore
+          // reconstructs the exact same request ID from the same Telegram update.
+          if (retryEvent) break;
           this.#offset = uid + 1;
           if (this.#offsetStore && this.#botUserId) {
             await this.#offsetStore.save(this.#botUserId, this.#offset, signal).catch(() => {
               this.#onWarn?.("telegram_offset_save_failed");
             });
           }
+        }
+        if (retryEvent) {
+          await delay(backoff, undefined, { signal }).catch(() => {});
+          backoff = Math.min(backoff * 2, this.#reconnectMaxMs);
         }
       } catch (error) {
         if (signal.aborted || this.#stopped) {

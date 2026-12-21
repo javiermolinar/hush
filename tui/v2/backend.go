@@ -138,11 +138,17 @@ type planActivityMsg struct {
 type planActivityClosedMsg struct{ token uint64 }
 
 type planActionMsg struct {
-	kind     string
-	threadID sdk.ID
-	model    *sdk.Model
-	thinking string
-	err      error
+	kind        string
+	requestID   string
+	threadID    sdk.ID
+	originID    sdk.ID
+	fresh       bool
+	row         sdk.ThreadDirectoryRow
+	workspaceID string
+	cwd         string
+	model       *sdk.Model
+	thinking    string
+	err         error
 }
 
 type subagentsMsg struct {
@@ -203,20 +209,26 @@ type threadCreatedMsg struct {
 	workspaceID  string
 	cwd          string
 	autoSubmit   *SubmitPromptMsg
+	requestID    string
 	model        *sdk.Model
 	thinking     string
 	notice       string
+	configErr    error
 	err          error
 }
 
 type submitResultMsg struct {
-	threadID sdk.ID
-	receipt  sdk.Receipt
-	err      error
+	requestID string
+	threadID  sdk.ID
+	receipt   sdk.Receipt
+	err       error
 }
 
 type abortResultMsg struct {
 	threadID sdk.ID
+	inputs   []admittedSubmission
+	result   sdk.StopResult
+	legacy   bool
 	err      error
 }
 
@@ -274,10 +286,11 @@ type PlanHistoryRequestMsg struct {
 	Before sdk.ID
 }
 type PlanRunMsg struct {
-	PlanID   string
-	Revision uint64
-	StepIDs  []string
-	Worktree bool
+	PlanID    string
+	Revision  uint64
+	StepIDs   []string
+	Worktree  bool
+	RequestID string
 }
 type PlanToggleCloseMsg struct {
 	PlanID string
@@ -314,11 +327,15 @@ type CreateThreadMsg struct {
 	CWD          string
 }
 type SubmitPromptMsg struct {
-	ThreadID  sdk.ID
-	newThread CreateThreadMsg // target when Enter was pressed before selecting a thread
-	Text      string
-	FollowUp  bool
-	Images    []sdk.Image
+	ThreadID     sdk.ID
+	newThread    CreateThreadMsg // target when Enter was pressed before selecting a thread
+	Text         string
+	FollowUp     bool
+	Images       []sdk.Image
+	requestID    string
+	originID     sdk.ID
+	draft        composerDraft
+	stagedImages []stagedImage
 }
 type PasteImagePathMsg struct {
 	ThreadID sdk.ID

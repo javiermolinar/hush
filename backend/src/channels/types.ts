@@ -1,5 +1,11 @@
 export type ChannelPlatform = "slack" | "telegram";
 
+export type ChannelEventOutcome = "admitted" | "permanent" | "retryable";
+export type ChannelEventHandler = (event: InboundEvent) => Promise<ChannelEventOutcome | void>;
+
+/** A rejection that will not be fixed by redelivering the same channel event. */
+export class PermanentChannelError extends Error {}
+
 export type ChannelCommand =
   | "stop"
   | "status"
@@ -123,8 +129,10 @@ export interface ChannelCapabilities {
 export interface ChannelAdapter {
   readonly platform: ChannelPlatform;
   readonly capabilities: ChannelCapabilities;
-  start(onEvent: (event: InboundEvent) => Promise<void>, signal: AbortSignal): Promise<void>;
+  start(onEvent: ChannelEventHandler, signal: AbortSignal): Promise<void>;
   stop(): Promise<void>;
+  /** Authorize the current container before any ingress-side mutation. */
+  authorizeContainer?(containerId: string, signal?: AbortSignal): Promise<void>;
   openResponse(target: ReplyTarget, signal?: AbortSignal): Promise<ResponseHandle>;
   postRoot(containerId: string, text: string, signal?: AbortSignal): Promise<{ threadId: string; messageId: string }>;
   downloadAttachment?(ref: ChannelAttachmentRef, signal?: AbortSignal): Promise<{ bytes: Uint8Array; mimeType: string; name: string }>;

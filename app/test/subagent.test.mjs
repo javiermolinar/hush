@@ -459,7 +459,7 @@ test("one model response runs read-only subagents together but serializes writab
     if (turn.text === prompt) {
       parentRounds.push(turn.results.length);
       if (turn.results.length === 0) {
-        assert.match(turn.prompt, /issue the calls together/);
+        assert.match(turn.prompt, /Batch independent calls in one turn/);
         return [1, 2].map(n => call("subagent", { prompt: `Read ${n}`, read_only: true }));
       }
       return "Waiting for the readers.";

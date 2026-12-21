@@ -11,6 +11,7 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode"
 
 	"github.com/javiermolinar/hush/sdk"
 	"github.com/spf13/pflag"
@@ -442,6 +443,16 @@ func formatMetricsSummary(out io.Writer, s sdk.MetricsSummary) error {
 	return err
 }
 
+// metricCell keeps external text inside one terminal-table cell. Leave
+// ordinary labels unchanged, but quote cells containing controls so tabs and
+// newlines cannot change the table and ESC cannot reach the terminal.
+func metricCell(s string) string {
+	if strings.IndexFunc(s, unicode.IsControl) >= 0 {
+		return strconv.QuoteToGraphic(s)
+	}
+	return s
+}
+
 func formatMetricsBreakdown(out io.Writer, b sdk.MetricsBreakdown) error {
 	if len(b.Rows) == 0 {
 		_, err := fmt.Fprintln(out, "No metrics rows.")
@@ -456,7 +467,7 @@ func formatMetricsBreakdown(out io.Writer, b sdk.MetricsBreakdown) error {
 			label = r.Key
 		}
 		fmt.Fprintf(w, "%s\t%d\t%d\t%.1f%%\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
-			label,
+			metricCell(label),
 			r.Runs,
 			r.Calls,
 			r.Share*100,
@@ -497,7 +508,7 @@ func formatMetricsSeries(out io.Writer, s sdk.MetricsSeries) error {
 				label = p.GroupKey
 			}
 			fmt.Fprintf(w, "%s\t%s\t%d\t%d\t%s\t%s\t%d\t%d\t%d\t%s\t%s\n",
-				bucketStr, label, p.Runs, p.Calls, fmtTokens(p.Tokens.Total), fmtPct(p.CacheHitRate),
+				bucketStr, metricCell(label), p.Runs, p.Calls, fmtTokens(p.Tokens.Total), fmtPct(p.CacheHitRate),
 				p.RateLimitRetries, p.SwitchedRuns, p.AbortedRuns, fmtUSD(p.CostUSD), billing)
 		} else {
 			fmt.Fprintf(w, "%s\t%d\t%d\t%s\t%s\t%d\t%d\t%d\t%s\t%s\n",
@@ -547,7 +558,7 @@ func formatMetricsOutliers(out io.Writer, o sdk.MetricsOutliers) error {
 		}
 		costStr := fmt.Sprintf("%s (%s)", fmtUSD(item.CostUSD), cue)
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
-			when, thread, item.WorkspaceName, model, turn, reason, fmtPct(item.CacheHitRate), item.RateLimitRetries, costStr)
+			when, metricCell(thread), metricCell(item.WorkspaceName), metricCell(model), metricCell(turn), metricCell(reason), fmtPct(item.CacheHitRate), item.RateLimitRetries, costStr)
 	}
 	return w.Flush()
 }

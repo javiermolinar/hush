@@ -325,8 +325,8 @@ test("chat starts an independent durable thread, then opens just its view", { ti
       assert.ok(turn.tools.includes("thread_open"));
       assert.match(turn.prompt, /first call thread_start, then pass the returned threadId/);
       // Each agent and view tool names the neighbour it could be mistaken for.
-      assert.match(turn.descriptions.thread_start, /does not return to this turn; for a delegated subtask whose result you need, use subagent/);
-      assert.match(turn.descriptions.subagent, /separate conversation, use thread_start instead/);
+      assert.match(turn.descriptions.thread_start, /does not return results here; use subagent for subtasks/);
+      assert.match(turn.descriptions.subagent, /use thread_start for separate conversations/);
       assert.match(turn.descriptions.pane_open, /Use thread_start to start work with a prompt and thread_open to show an existing thread\.$/);
       return [call("thread_start", { prompt: first }), call("thread_start", { prompt: "duplicate must not start" })];
     }
@@ -406,7 +406,7 @@ test("chat moves this conversation into a new worktree and switches the TUI to i
     }
     assert.equal(turn.text, move);
     if (!turn.results.length) {
-      assert.match(turn.prompt, /do not cd in shell commands/);
+      assert.match(turn.prompt, /call thread_start with worktree and history: true instead of cd in bash/);
       return [call("thread_start", { prompt: first, worktree: "new", history: true })];
     }
     receipt = JSON.parse(turn.results[0].content);

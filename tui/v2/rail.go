@@ -17,16 +17,16 @@ import (
 )
 
 const (
-	RailWidth               = 26
-	RailMaxWidth            = 32
-	railGrowStartCols       = 150
-	railGrowEndCols         = 180
+	RailWidth                = 26
+	RailMaxWidth             = 32
+	railGrowStartCols        = 150
+	railGrowEndCols          = 180
 	defaultVisibleThreads    = 5
 	defaultVisibleWorkspaces = 6
 	defaultVisibleOpen       = 8
-	minWorkspacesScrollRows = 6
-	brandWaveMaxCols        = 6
-	brandWavePeriod         = 80 * time.Millisecond
+	minWorkspacesScrollRows  = 6
+	brandWaveMaxCols         = 6
+	brandWavePeriod          = 80 * time.Millisecond
 )
 
 var brandWaveGlyphs = [...]string{"▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"}

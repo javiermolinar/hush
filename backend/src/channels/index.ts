@@ -16,7 +16,7 @@ export { readChannelsConfig, parseChannelsConfig, type ChannelsConfig } from "./
 export { ChannelRouter } from "./router.js";
 export { SlackAdapter } from "./slack.js";
 export { TelegramAdapter } from "./telegram.js";
-export type { ChannelAdapter } from "./types.js";
+export type { ChannelAdapter, ChannelEventOutcome } from "./types.js";
 
 export interface ChannelRuntime {
   readonly active: boolean;

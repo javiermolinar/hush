@@ -10,6 +10,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { isPathExcluded, readChannelsConfig } from "../../dist/backend/src/channels/config.js";
 import { ChannelRouter } from "../../dist/backend/src/channels/router.js";
 import { ChannelLinkDoc, ThreadBindingDoc } from "../../dist/backend/src/channels/state.js";
+import { PermanentChannelError } from "../../dist/backend/src/channels/types.js";
 import { WireError } from "../../dist/server/src/wire.js";
 import { modelToolOffer } from "../../dist/backend/src/model-tools.js";
 import { LocalEnvironment } from "../../dist/backend/src/resources.js";
@@ -48,6 +49,8 @@ class FakeAdapter {
   roots = [];
   handles = [];
   failCompleteCount = 0;
+  completeError;
+  shared = false;
   #seq = 0;
 
   async start(onEvent) {
@@ -57,6 +60,10 @@ class FakeAdapter {
 
   async stop() {
     this.stopped = true;
+  }
+
+  async authorizeContainer() {
+    if (this.shared) throw new PermanentChannelError("slack_shared_channel_refused");
   }
 
   async ensureContainer(input) {
@@ -77,16 +84,17 @@ class FakeAdapter {
   }
 
   async openResponse(target) {
-    const log = { target, acks: [], activities: [], previews: [], completed: [], failed: [] };
+    const log = { target, acks: [], activities: [], previews: [], completeAttempts: 0, completed: [], failed: [] };
     this.handles.push(log);
     return {
       ack: async state => { log.acks.push(state); },
       setActivity: async status => { log.activities.push(status); },
       updatePreview: async text => { log.previews.push(text); },
       complete: async final => {
+        log.completeAttempts++;
         if (this.failCompleteCount > 0) {
           this.failCompleteCount--;
-          throw new Error("transient_slack_500");
+          throw this.completeError ?? new Error("transient_slack_500");
         }
         log.completed.push(final);
       },
@@ -108,6 +116,9 @@ async function setupFixture(t, answer, {
   extraTools = [],
   checkAdmission,
   requireModel,
+  worktrees,
+  deliveryRetryBaseMs,
+  deliveryRetryMaxMs,
 } = {}) {
   const dir = await realpath(await mkdtemp("/tmp/hush-channels-router-"));
   const repo = join(dir, "repo");
@@ -201,6 +212,9 @@ async function setupFixture(t, answer, {
     resolveDirectory: cwd => cwd ?? repo,
     config,
     adapters: [adapter],
+    ...(worktrees ? { worktrees } : {}),
+    ...(deliveryRetryBaseMs !== undefined ? { deliveryRetryBaseMs } : {}),
+    ...(deliveryRetryMaxMs !== undefined ? { deliveryRetryMaxMs } : {}),
     faux: fauxFlag,
   });
 
@@ -211,7 +225,7 @@ async function setupFixture(t, answer, {
     await rm(dir, { recursive: true, force: true });
   });
 
-  return { dir, repo, agentDir, trust, ctx, h, host, config, adapter, router, faux, models, registry, baseExts };
+  return { dir, repo, agentDir, trust, ctx, h, storage, host, config, adapter, router, faux, models, registry, baseExts };
 }
 
 test("readChannelsConfig enforces mode 0600 and parses Slack defaults", async t => {
@@ -531,6 +545,78 @@ test("!stop runs immediately outside lane and !status reports thread state", { t
   assert.equal(f.adapter.handles[0].failed[0].reason, "Stopped.");
 });
 
+test("shared Slack container is refused at ingress before conversations, submissions, tasks, or Git", { timeout: 20_000 }, async t => {
+  let worktreeCalls = 0;
+  const f = await setupFixture(t, () => fauxAssistantMessage("bound"), {
+    worktrees: { create: async () => { worktreeCalls++; throw new Error("must not run"); } },
+  });
+  await f.router.start();
+  await f.adapter.emit({
+    kind: "message", eventId: "safe1", requestId: "slack:T1:CBOUND:650.1", platform: "slack",
+    containerId: "CBOUND", messageId: "650.1", author: { id: "UOWNER" },
+    text: "bind first", attachments: [], timestampMs: Date.now(),
+  });
+  await waitFor(() => f.adapter.handles[0]?.completed.length === 1, "initial bound reply");
+  const tid = (await f.h.snapshot(ThreadBindingDoc, "slack:CBOUND:650.1", f.ctx)).binding.hushThreadId;
+  const counts = async () => ({
+    conversations: (await f.h.commit(tx => tx.scanConversations({ order: "ascending" }, 100), f.ctx)).items.length,
+    submissions: (await f.storage.scanSubmissions({ conversationId: tid }, 100, undefined, f.ctx)).items.length,
+    tasks: (await f.h.commit(tx => tx.scanTasks({ conversationId: tid }, 100), f.ctx)).items.length,
+    handles: f.adapter.handles.length,
+  });
+  const before = await counts();
+  f.adapter.shared = true;
+
+  assert.equal(await f.router.handleEvent({
+    kind: "command", eventId: "shared-command", platform: "slack", containerId: "CBOUND",
+    threadId: "650.1", messageId: "650.2", author: { id: "UOWNER" },
+    command: "wt", args: "must not allocate", timestampMs: Date.now(),
+  }), "permanent");
+  assert.equal(await f.router.handleEvent({
+    kind: "message", eventId: "shared-message", requestId: "slack:T1:CBOUND:650.3", platform: "slack",
+    containerId: "CBOUND", messageId: "650.3", author: { id: "UOWNER" },
+    text: "must not admit", attachments: [], timestampMs: Date.now(),
+  }), "permanent");
+
+  assert.deepEqual(await counts(), before);
+  assert.equal(worktreeCalls, 0, "shared ingress must not reach Git/worktree creation");
+});
+
+test("outbound delivery recovers after the initial burst and stops permanent errors without restart", { timeout: 20_000 }, async t => {
+  const f = await setupFixture(t, () => fauxAssistantMessage("Eventually delivered"), {
+    deliveryRetryBaseMs: 1,
+    deliveryRetryMaxMs: 4,
+  });
+  f.adapter.failCompleteCount = 5;
+  await f.router.start();
+  await f.adapter.emit({
+    kind: "message", eventId: "retry1", requestId: "slack:T1:CBOUND:675.1", platform: "slack",
+    containerId: "CBOUND", messageId: "675.1", author: { id: "UOWNER" },
+    text: "retry me", attachments: [], timestampMs: Date.now(),
+  });
+  await waitFor(() => f.adapter.handles.some(h => h.completed.length === 1), "delivery beyond four attempts");
+  assert.equal(f.adapter.handles.length, 1, "retries reuse one response handle");
+  assert.equal(f.adapter.handles[0].completeAttempts, 6, "five transient failures precede in-process success");
+  assert.equal(f.adapter.handles.reduce((n, h) => n + h.completed.length, 0), 1);
+
+  const permanent = await setupFixture(t, () => fauxAssistantMessage("must not loop"), {
+    deliveryRetryBaseMs: 1,
+    deliveryRetryMaxMs: 4,
+  });
+  permanent.adapter.failCompleteCount = 20;
+  permanent.adapter.completeError = new PermanentChannelError("slack_api_channel_not_found");
+  await permanent.router.start();
+  await permanent.adapter.emit({
+    kind: "message", eventId: "permanent1", requestId: "slack:T1:CBOUND:676.1", platform: "slack",
+    containerId: "CBOUND", messageId: "676.1", author: { id: "UOWNER" },
+    text: "stop retrying", attachments: [], timestampMs: Date.now(),
+  });
+  await waitFor(() => permanent.adapter.handles.length === 1, "permanent delivery attempt");
+  await delay(30);
+  assert.equal(permanent.adapter.handles.length, 1, "permanent send errors are not retried forever");
+  assert.equal(permanent.adapter.handles[0].completeAttempts, 1);
+});
+
 test("restart reconciliation delivers settled reply once across SQLite reopen", { timeout: 25_000 }, async t => {
   const dir = await realpath(await mkdtemp("/tmp/hush-channels-restart-"));
   const repo = join(dir, "repo");
@@ -558,7 +644,7 @@ test("restart reconciliation delivers settled reply once across SQLite reopen", 
     },
   };
 
-  const openRun = async (answerFn) => {
+  const openRun = async (answerFn, deliveryRetryBaseMs) => {
     const faux = fauxProvider();
     const models = createModels();
     models.setProvider(faux.provider);
@@ -577,7 +663,10 @@ test("restart reconciliation delivers settled reply once across SQLite reopen", 
       requireModel: async () => {},
     };
     const adapter = new FakeAdapter();
-    const router = new ChannelRouter({ harness: h, storage, host, trust, resolveDirectory: c => c ?? repo, config, adapters: [adapter] });
+    const router = new ChannelRouter({
+      harness: h, storage, host, trust, resolveDirectory: c => c ?? repo, config, adapters: [adapter],
+      ...(deliveryRetryBaseMs !== undefined ? { deliveryRetryBaseMs } : {}),
+    });
     return { h, adapter, router };
   };
 
@@ -607,7 +696,7 @@ test("restart reconciliation delivers settled reply once across SQLite reopen", 
   await run1.h.close(ctx);
 
   // Boot 2: transient delivery failure on complete() must NOT lose the reply!
-  const run2 = await openRun(async () => fauxAssistantMessage("Recovered answer after restart"));
+  const run2 = await openRun(async () => fauxAssistantMessage("Recovered answer after restart"), 60_000);
   run2.adapter.failCompleteCount = 1;
   run2.h.resume();
   await run2.router.start();

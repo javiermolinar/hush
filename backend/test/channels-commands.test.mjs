@@ -323,3 +323,37 @@ test("!threads, !attach workspace/trust enforcement, and !wt managed Git worktre
   assert.equal(wtPres?.checkout?.ready, true, "managed checkout must be marked ready");
   assert.match(wtPres?.checkout?.branch ?? "", /^hush\//);
 });
+
+test("!wt post-create admission failure is permanent and never allocates twice on redelivery", { timeout: 20_000 }, async t => {
+  const f = await setupCmdFixture(t, () => fauxAssistantMessage("must not replay"));
+  const createWorktree = f.worktrees.create.bind(f.worktrees);
+  const createConversation = f.h.createConversation.bind(f.h);
+  let worktreeAllocations = 0;
+  let conversationAllocations = 0;
+  f.worktrees.create = async (...args) => {
+    worktreeAllocations++;
+    return createWorktree(...args);
+  };
+  f.h.createConversation = async (...args) => {
+    conversationAllocations++;
+    return createConversation(...args);
+  };
+  let failAdmission = true;
+  f.host.checkAdmission = async () => {
+    if (failAdmission) {
+      failAdmission = false;
+      throw new Error("transient_admission_after_worktree");
+    }
+  };
+  await f.router.start();
+  const event = {
+    kind: "command", eventId: "wt-no-replay", platform: "slack", containerId: "CBOUND",
+    messageId: "3.1", author: { id: "UOWNER" }, command: "wt", args: "allocate once", timestampMs: Date.now(),
+  };
+
+  const first = await f.adapter.emit(event);
+  const outcome = first === "retryable" ? await f.adapter.emit(event) : first;
+  assert.equal(outcome, "permanent");
+  assert.equal(worktreeAllocations, 1, "Telegram-style retryable redelivery must not create another worktree");
+  assert.equal(conversationAllocations, 1, "Telegram-style retryable redelivery must not create another conversation");
+});

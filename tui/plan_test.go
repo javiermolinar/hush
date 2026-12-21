@@ -267,10 +267,17 @@ func TestPlanRunHereRetriesTheSameRequestAndDiscardsStaleClicks(t *testing.T) {
 type startupPlanBackend struct {
 	planFixtureBackend
 	create func() (sdk.Thread, error)
+	submit func(sdk.Input)
 }
 
 func (b startupPlanBackend) NewThread(context.Context, sdk.NewThread) (sdk.Thread, error) {
 	return b.create()
+}
+func (b startupPlanBackend) Submit(_ context.Context, input sdk.Input) (sdk.Receipt, error) {
+	if b.submit != nil {
+		b.submit(input)
+	}
+	return sdk.Receipt{}, fmt.Errorf("unexpected composer submission")
 }
 
 func TestStartupRunHereRetryReusesTheThreadItCreated(t *testing.T) {
@@ -308,6 +315,64 @@ func TestStartupRunHereRetryReusesTheThreadItCreated(t *testing.T) {
 	}
 	if m.active != "41" || m.editor.value() != "keep this draft" || m.focusedDialog() != nil {
 		t.Fatal("the run did not open its thread with the draft intact")
+	}
+}
+
+func TestStartupRunHereDefiniteFailureReusesDraftThread(t *testing.T) {
+	m := modelFor(t, Options{WorkspaceLocal: true, ReducedMotion: true, Fills: FillOff})
+	m.Update(tea.WindowSizeMsg{Width: 110, Height: 25})
+	m.editor.set("keep this draft")
+	s := m.threads[""]
+	d := planPickerFixture(m, s)
+	created, submitted := 0, 0
+	var targets []sdk.ID
+	var selections []sdk.PlanSelection
+	m.backend = startupPlanBackend{create: func() (sdk.Thread, error) {
+		created++
+		return sdk.Thread{ID: sdk.ID(fmt.Sprint(40 + created))}, nil
+	}, submit: func(sdk.Input) {
+		submitted++
+	}, planFixtureBackend: planFixtureBackend{run: func(thread sdk.ID, selection sdk.PlanSelection) (sdk.ID, error) {
+		targets = append(targets, thread)
+		selections = append(selections, selection)
+		if len(targets) == 1 {
+			return "", &sdk.ServerError{Code: "invalid_request", Message: "Plan changed; review and select the current revision."}
+		}
+		return "77", nil
+	}}}
+	assertFrame(t, m)
+	msg, ok := press(m, tea.KeyEnter, 0)().(workMsg)
+	if !ok || !sdk.IsCode(msg.err, "invalid_request") {
+		t.Fatalf("expected a stale revision rejection, got %+v", msg)
+	}
+	m.Update(msg)
+	body := ansi.Strip(assertFrame(t, m))
+	if s.planRequest != nil || m.active != "41" || !strings.Contains(body, "Plan changed") {
+		t.Fatalf("a rejected selection kept its request or hid its thread: active %q, request %+v\n%s", m.active, s.planRequest, body)
+	}
+	if m.editor.value() != "keep this draft" || m.focusedDialog() != nil || submitted != 0 {
+		t.Fatalf("the rejection lost or submitted the startup draft: draft %q, submissions %d", m.editor.value(), submitted)
+	}
+
+	// A current revision starts a fresh selection and key on the open thread.
+	opened := m.threads[m.active]
+	opened.info.Workspace = "/workspace"
+	d = planPickerFixture(m, opened)
+	d.plan.snapshot.Plan.Revision = 8
+	d.plan.snapshot.Revision = strings.Repeat("e", 64)
+	if body := ansi.Strip(assertFrame(t, m)); !strings.Contains(body, "Run 1 here @ r8") || strings.Contains(body, "retry the same run") {
+		t.Fatalf("a definite rejection was retained as an indeterminate retry:\n%s", body)
+	}
+	workflowWork(t, m, press(m, tea.KeyEnter, 0))
+	if created != 1 || !reflect.DeepEqual(targets, []sdk.ID{"41", "41"}) || submitted != 0 {
+		t.Fatalf("the fresh run did not reuse its draft thread: created %d, runs in %v, submissions %d", created, targets, submitted)
+	}
+	if len(selections) != 2 || selections[0].Revision != 7 || selections[1].Revision != 8 ||
+		selections[0].RequestID == "" || selections[0].RequestID == selections[1].RequestID {
+		t.Fatalf("the fresh run retained the rejected selection or key: %+v", selections)
+	}
+	if m.active != "41" || m.editor.value() != "keep this draft" || m.focusedDialog() != nil {
+		t.Fatal("the successful retry did not keep its thread and draft open")
 	}
 }
 

@@ -128,6 +128,10 @@ func versionedMetadataRead[T any](ctx context.Context, c *Client, method string,
 	if c.life.Err() != nil {
 		return zero, version, ErrClosed
 	}
-	reuse = err == nil
+	// A server error is a complete, correlated settlement, so it leaves no
+	// abandoned request on this negotiated peer. The checks above still close
+	// the peer when cancellation or store/lifetime changes raced the response.
+	_, serverError := err.(*ServerError)
+	reuse = err == nil || serverError
 	return out, version, err
 }

@@ -246,7 +246,7 @@ test("long-poll offset persistence across restarts, getMe pinning, and unauthori
 
   const received1 = [];
   const a1 = makeAdapter();
-  await a1.start(async ev => { received1.push(ev); }, t.signal);
+  await a1.start(async ev => { received1.push(ev); return "permanent"; }, t.signal);
   assert.equal(a1.botUserId, "999001");
   assert.equal(a1.botUsername, "hush_test_bot");
 
@@ -259,7 +259,7 @@ test("long-poll offset persistence across restarts, getMe pinning, and unauthori
   const received2 = [];
   const a2 = makeAdapter();
   t.after(() => a2.stop());
-  await a2.start(async ev => { received2.push(ev); }, t.signal);
+  await a2.start(async ev => { received2.push(ev); return "permanent"; }, t.signal);
   await delay(120);
   assert.equal(received2.length, 0, "must not reprocess updates below persisted offset");
 
@@ -412,7 +412,41 @@ test("Forum supergroup: topic binding, lazy createForumTopic, supergroup-wide pa
   assert.ok(gap >= 30, `expected supergroup-wide pacing >= 30ms across topics, got ${gap}ms`);
 });
 
-test("DM mode: active thread mapping with !new, !threads, and !attach switching", { timeout: 20_000 }, async t => {
+test("Telegram multi-chunk final delivery resumes at the failed chunk on the same handle", { timeout: 10_000 }, async t => {
+  let failSecond = true;
+  let nextId = 900;
+  const mock = await createMockTelegram(t, {
+    sendMessage: ({ body }) => {
+      if (body.text.startsWith("SECOND_") && failSecond) {
+        failSecond = false;
+        return { ok: false, error_code: 500, description: "transient send failure" };
+      }
+      return { ok: true, result: { message_id: ++nextId } };
+    },
+  });
+  const adapter = new TelegramAdapter({
+    config: {
+      enabled: true, botToken: "12345:CHUNK_TOKEN", allowedUserIds: ["777"],
+      chats: { "-100777": "/tmp/ws" }, mode: "forum",
+    },
+    apiBaseUrl: mock.baseUrl,
+    groupPaceMs: 0,
+    typingIntervalMs: 0,
+    maxTextChars: 64,
+  });
+  const handle = await adapter.openResponse({
+    platform: "telegram", containerId: "-100777", threadId: "77", messageId: "10",
+  }, t.signal);
+  const text = `FIRST_${"a".repeat(40)}\nSECOND_${"b".repeat(40)}`;
+  await assert.rejects(() => handle.complete({ text }, t.signal), /telegram_api_500/);
+  await handle.complete({ text }, t.signal);
+
+  const posts = mock.apiCalls.filter(c => c.method === "sendMessage");
+  assert.equal(posts.filter(c => c.body.text.startsWith("FIRST_")).length, 1, "first chunk is never reposted");
+  assert.equal(posts.filter(c => c.body.text.startsWith("SECOND_")).length, 2, "only the failed chunk is retried");
+});
+
+test("DM !new never replays after mutation and response gates release after openResponse failure", { timeout: 20_000 }, async t => {
   const dir = await realpath(await mkdtemp("/tmp/hush-tg-dm-"));
   const repo = join(dir, "repo");
   const agentDir = join(dir, ".hush");
@@ -437,8 +471,38 @@ test("DM mode: active thread mapping with !new, !threads, and !attach switching"
     settings: { compaction: { enabled: false }, retry: { enabled: false } },
   }, ctx);
   t.after(() => h.close(ctx));
+  const createConversation = h.createConversation.bind(h);
+  let conversationAllocations = 0;
+  h.createConversation = async (...args) => {
+    conversationAllocations++;
+    return createConversation(...args);
+  };
+  let compactionCalls = 0;
+  const conversation = h.conversation.bind(h);
+  h.conversation = async (...args) => {
+    const conv = await conversation(...args);
+    if (conv) {
+      const compact = conv.compact.bind(conv);
+      conv.compact = async (...compactArgs) => {
+        compactionCalls++;
+        return compact(...compactArgs);
+      };
+    }
+    return conv;
+  };
 
-  const mock = await createMockTelegram(t);
+  const offsets = new Map();
+  let failCompactResponse = true;
+  let responseMessageId = 1000;
+  const mock = await createMockTelegram(t, {
+    sendMessage: ({ body }) => {
+      if (failCompactResponse && body.text.includes("Compaction started")) {
+        failCompactResponse = false;
+        return { ok: false, error_code: 500, description: "transient compaction response failure" };
+      }
+      return { ok: true, result: { message_id: ++responseMessageId } };
+    },
+  });
   const config = {
     enabled: true,
     excludePaths: [],
@@ -458,9 +522,25 @@ test("DM mode: active thread mapping with !new, !threads, and !attach switching"
     pollTimeoutSec: 1,
     groupPaceMs: 0,
     typingIntervalMs: 0,
+    reconnectBaseMs: 10,
+    reconnectMaxMs: 20,
     awaitInitialConnect: true,
+    offsetStore: {
+      load: async botId => offsets.get(botId) ?? 0,
+      save: async (botId, offset) => { offsets.set(botId, offset); },
+    },
   });
+  const originalOpenResponse = adapter.openResponse.bind(adapter);
+  let failCommandOpen = true;
+  adapter.openResponse = async (target, signal) => {
+    if (target.messageId === "3" && failCommandOpen) {
+      failCommandOpen = false;
+      throw new Error("transient_command_response_open");
+    }
+    return originalOpenResponse(target, signal);
+  };
 
+  let failAdmission = false;
   const host = {
     defaults: async cwd => ({
       extensions: [], tools: null, cwd: cwd ?? repo,
@@ -468,6 +548,12 @@ test("DM mode: active thread mapping with !new, !threads, and !attach switching"
     }),
     prepare: async ({ cwd, text }, c) => { await trust.require(cwd ?? repo, c.abortSignal); return { text }; },
     requireModel: async () => {},
+    checkAdmission: async () => {
+      if (failAdmission) {
+        failAdmission = false;
+        throw new Error("transient_admission_after_create");
+      }
+    },
   };
 
   const router = new ChannelRouter({
@@ -488,31 +574,47 @@ test("DM mode: active thread mapping with !new, !threads, and !attach switching"
   await waitFor(() => mock.apiCalls.some(c => c.method === "sendMessage" && c.body.text.includes("DM answer: First DM thread")), "first DM reply");
   const threadA = (await h.snapshot(ThreadBindingDoc, `telegram:777:${TELEGRAM_DM_THREAD_ID}`, ctx)).binding.hushThreadId;
 
-  // 2. !new switches the DM slot to a fresh Thread B (detaching Thread A from DM) and runs prompt.
+  // 2. A post-create admission failure advances permanently instead of replaying !new.
+  failAdmission = true;
   mock.pushUpdate({
     update_id: 2,
-    message: { message_id: 2, date: 1700000201, text: "!new Second DM thread", from: { id: 777, is_bot: false }, chat: { id: 777, type: "private" } },
+    message: { message_id: 2, date: 1700000201, text: "!new Failed DM thread", from: { id: 777, is_bot: false }, chat: { id: 777, type: "private" } },
   });
-  await waitFor(() => mock.apiCalls.some(c => c.method === "sendMessage" && c.body.text.includes("DM answer: Second DM thread")), "second DM reply");
+  await waitFor(
+    () => offsets.get("999001") === 3 && conversationAllocations === 2,
+    "mutated !new settles without redelivery",
+  );
+  await delay(40);
+  assert.equal(conversationAllocations, 2, "failed admission must not allocate a second conversation");
+  assert.ok(!mock.apiCalls.some(c => c.method === "sendMessage" && c.body.text.includes("DM answer: Failed DM thread")));
+
+  // 3. A later !new succeeds; one post-admission openResponse failure releases the settlement gate.
+  mock.pushUpdate({
+    update_id: 3,
+    message: { message_id: 3, date: 1700000202, text: "!new Second DM thread", from: { id: 777, is_bot: false }, chat: { id: 777, type: "private" } },
+  });
+  await waitFor(() => mock.apiCalls.some(c => c.method === "sendMessage" && c.body.text.includes("DM answer: Second DM thread")), "second DM reply after response-open recovery");
   const threadB = (await h.snapshot(ThreadBindingDoc, `telegram:777:${TELEGRAM_DM_THREAD_ID}`, ctx)).binding.hushThreadId;
   assert.notEqual(threadB, threadA, "!new must switch DM to a new Hush thread");
   assert.equal((await h.snapshot(ChannelLinkDoc, threadA, ctx))?.binding, undefined, "previous DM thread detached cleanly");
+  assert.equal(conversationAllocations, 3);
+  assert.equal(failCommandOpen, false);
   assert.equal(mock.apiCalls.filter(c => c.method === "createForumTopic").length, 0, "DM mode never calls createForumTopic");
 
-  // 3. !threads lists both Thread A and Thread B.
+  // 4. !threads lists both Thread A and Thread B.
   mock.pushUpdate({
-    update_id: 3,
-    message: { message_id: 3, date: 1700000202, text: "!threads", from: { id: 777, is_bot: false }, chat: { id: 777, type: "private" } },
+    update_id: 4,
+    message: { message_id: 4, date: 1700000203, text: "!threads", from: { id: 777, is_bot: false }, chat: { id: 777, type: "private" } },
   });
   await waitFor(
     () => mock.apiCalls.some(c => c.method === "sendMessage" && c.body.text.includes(String(threadA)) && c.body.text.includes(String(threadB))),
     "!threads listed both DM threads",
   );
 
-  // 4. !attach <threadA> switches the DM slot back to Thread A and replays its conversation.
+  // 5. !attach <threadA> switches the DM slot back to Thread A and replays its conversation.
   mock.pushUpdate({
-    update_id: 4,
-    message: { message_id: 4, date: 1700000203, text: `!attach ${threadA}`, from: { id: 777, is_bot: false }, chat: { id: 777, type: "private" } },
+    update_id: 5,
+    message: { message_id: 5, date: 1700000204, text: `!attach ${threadA}`, from: { id: 777, is_bot: false }, chat: { id: 777, type: "private" } },
   });
   await waitFor(
     () => mock.apiCalls.some(c => c.method === "sendMessage" && c.body.text.includes(`Attached thread ${threadA}`)),
@@ -520,9 +622,18 @@ test("DM mode: active thread mapping with !new, !threads, and !attach switching"
   );
   assert.equal((await h.snapshot(ThreadBindingDoc, `telegram:777:${TELEGRAM_DM_THREAD_ID}`, ctx)).binding.hushThreadId, threadA);
   assert.equal((await h.snapshot(ChannelLinkDoc, threadB, ctx))?.binding, undefined, "threadB detached after switching back");
+
+  // 6. A transient response failure after compaction starts must not replay !compact.
+  mock.pushUpdate({
+    update_id: 6,
+    message: { message_id: 6, date: 1700000205, text: "!compact", from: { id: 777, is_bot: false }, chat: { id: 777, type: "private" } },
+  });
+  await waitFor(() => offsets.get("999001") === 7, "compaction response failure settles the update");
+  assert.equal(compactionCalls, 1, "Telegram redelivery must not start a second compaction");
+  assert.equal(failCompactResponse, false, "the first compaction response failed transiently");
 });
 
-test("inbound Telegram photos/documents download via getFile with 5 MiB cap and admit through QueuedImageFitter", { timeout: 20_000 }, async t => {
+test("Telegram retries transient downloads with stable request ID and survives post-admission openResponse failure", { timeout: 20_000 }, async t => {
   const dir = await realpath(await mkdtemp("/tmp/hush-tg-img-"));
   const repo = join(dir, "repo");
   const agentDir = join(dir, ".hush");
@@ -552,6 +663,11 @@ test("inbound Telegram photos/documents download via getFile with 5 MiB cap and 
   }, ctx);
   t.after(() => h.close(ctx));
 
+  const secondDownload = Promise.withResolvers();
+  const offsets = new Map();
+  let goodDownloads = 0;
+  let downloadRecovered = false;
+  t.after(() => secondDownload.resolve());
   const mock = await createMockTelegram(t, {
     getFile: ({ body }) => {
       if (body.file_id === "EVIL_PATH") return { ok: true, result: { file_id: "EVIL_PATH", file_path: "../etc/passwd" } };
@@ -559,7 +675,17 @@ test("inbound Telegram photos/documents download via getFile with 5 MiB cap and 
       if (body.file_id === "REDIR_FILE") return { ok: true, result: { file_id: "REDIR_FILE", file_path: "photos/redir.png" } };
       return { ok: true, result: { file_id: body.file_id, file_path: `photos/${body.file_id}.png`, file_size: TINY_PNG.length } };
     },
-    file: ({ filePath, res }) => {
+    file: async ({ filePath, res }) => {
+      if (filePath.includes("GOOD_PHOTO")) {
+        goodDownloads++;
+        if (goodDownloads === 1) {
+          res.writeHead(503, { "Content-Type": "text/plain" });
+          res.end("transient");
+          return;
+        }
+        await secondDownload.promise;
+        downloadRecovered = true;
+      }
       if (filePath.includes("redir")) {
         res.writeHead(302, { Location: "https://evil.example/steal" });
         res.end();
@@ -590,8 +716,24 @@ test("inbound Telegram photos/documents download via getFile with 5 MiB cap and 
     pollTimeoutSec: 1,
     groupPaceMs: 0,
     typingIntervalMs: 0,
+    reconnectBaseMs: 10,
+    reconnectMaxMs: 20,
     awaitInitialConnect: true,
+    offsetStore: {
+      load: async botId => offsets.get(botId) ?? 0,
+      save: async (botId, offset) => { offsets.set(botId, offset); },
+    },
   });
+
+  const originalOpenResponse = adapter.openResponse.bind(adapter);
+  let failPostAdmissionOpen = true;
+  adapter.openResponse = async (target, signal) => {
+    if (downloadRecovered && failPostAdmissionOpen) {
+      failPostAdmissionOpen = false;
+      throw new Error("transient_response_open_failure");
+    }
+    return originalOpenResponse(target, signal);
+  };
 
   // Security guards on downloadAttachment.
   await assert.rejects(() => adapter.downloadAttachment({ id: "EVIL_PATH", name: "a.png", mimeType: "image/png" }, t.signal), /invalid/i);
@@ -647,11 +789,24 @@ test("inbound Telegram photos/documents download via getFile with 5 MiB cap and 
     },
   });
 
+  await waitFor(() => goodDownloads === 2, "same update retried after transient download");
+  assert.notEqual(offsets.get("999001"), 2, "retryable handling must not persist the next offset");
+  const binding = (await h.snapshot(ThreadBindingDoc, "telegram:-100555:88", ctx))?.binding;
+  assert.ok(binding, "conversation/binding may be reused, but input is not yet admitted");
+  const submissionsBeforeRecovery = await storage.scanSubmissions({ conversationId: binding.hushThreadId }, 10, undefined, ctx);
+  assert.equal(submissionsBeforeRecovery.items.length, 0);
+  secondDownload.resolve();
+
   await waitFor(
     () => mock.apiCalls.some(c => c.method === "sendMessage" && c.body.message_thread_id === 88 && c.body.text.includes("Saw photo: Inspect screenshot")),
-    "photo caption turn replied",
+    "reply delivered without restart after post-admission openResponse failure",
   );
+  await waitFor(() => offsets.get("999001") === 2, "durable admission advances the offset");
+  const submissions = await storage.scanSubmissions({ conversationId: binding.hushThreadId }, 10, undefined, ctx);
+  assert.equal(submissions.items.length, 1, "redelivery deduplicates to one submission");
+  assert.equal(submissions.items[0].requestId, "telegram:999001:-100555:20", "request ID is stable across polls");
+  assert.equal(failPostAdmissionOpen, false, "post-admission response setup failed once");
   assert.equal(sawImageBlock, true);
   assert.deepEqual(fittedCalls, [1]);
-  assert.ok(mock.fileCalls.some(f => f.filePath === "photos/GOOD_PHOTO.png"));
+  assert.equal(goodDownloads, 2);
 });

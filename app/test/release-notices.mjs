@@ -105,7 +105,7 @@ assert.equal(packEnd, pack.length);
 assert.deepEqual([...embeddedWasm].sort(), table(read(join(root, 'wasm.tsv'))).map(row => row[1]).sort(), 'WASM bytes changed');
 
 const go = execFileSync('go', ['version', '-m', join(install, 'hush')], { encoding: 'utf8' });
-assert.match(go.split('\n')[0], /: go1\.27\.4$/);
+assert.match(go.split('\n')[0], /: go1\.27\.5$/);
 const linked = [...go.matchAll(/^\s*dep\s+(\S+)\s+(v\S+)\s+(h1:\S+)$/gm)].map(([, ...fields]) => fields.join('\t'));
 const expected = table(read(join(root, 'go-linked.tsv'))).filter(([name]) =>
   !(name === 'github.com/ebitengine/purego' && os === 'linux') &&

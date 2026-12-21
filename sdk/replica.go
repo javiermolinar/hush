@@ -918,7 +918,7 @@ func decodeWindow(before, after any, prev TranscriptWindow) (TranscriptWindow, m
 			return w, nil, err
 		}
 		w.Entries[i] = entry
-		compacted[i] = &compactEntry{id: entry.ID, hash: h}
+		compacted[i] = &compactEntry{id: entry.ID, hash: h, emptyErrors: explicitEmptyErrorIndices(raw)}
 	}
 	if !validWindow(w) {
 		return w, nil, ErrProtocol
