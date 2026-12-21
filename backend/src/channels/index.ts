@@ -12,7 +12,6 @@ import { ChannelCursorDoc, recordChannelCursor } from "./state.js";
 import { TelegramAdapter } from "./telegram.js";
 import type { ChannelAdapter } from "./types.js";
 
-export { channelPrompt } from "./prompt.js";
 export { readChannelsConfig, parseChannelsConfig, type ChannelsConfig } from "./config.js";
 export { ChannelRouter } from "./router.js";
 export { SlackAdapter } from "./slack.js";

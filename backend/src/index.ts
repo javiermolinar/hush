@@ -68,7 +68,7 @@ import { threadRead } from "./thread-read.js";
 import { openMetricsStore, type MetricsStore } from "./metrics-store.js";
 import { MetricsCollector } from "./metrics-telemetry.js";
 import { MetricsQueryService } from "./metrics-query.js";
-import { channelPrompt, startChannelRuntime, type ChannelAdapter, type ChannelRuntime } from "./channels/index.js";
+import { startChannelRuntime, type ChannelAdapter, type ChannelRuntime } from "./channels/index.js";
 import { customizeCodingTools } from "./coding-tools.js";
 import { permanentErrorGuard } from "./retry-guard.js";
 
@@ -244,7 +244,6 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
         // Offer tools before deriving client shell hints.
         ...(policy ? [modelToolOffer(() => h!, policy, paneRouting)] : []),
         ...prompt.hooks ?? [],
-        ...(modernStore ? [channelPrompt(() => h)] : []),
         hook(ToolTask, {
           // Observe even failed writes; they may have already changed files.
           afterTool: call => {

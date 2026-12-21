@@ -94,6 +94,10 @@ type Options struct {
 	ReducedMotion             bool   // disable the brand wave animation and running spinners
 	NoSaveTheme               bool   // skip writing ~/.hush/theme and ~/.hush/fills (used in tests)
 	WorkspaceTrust            *WorkspaceTrustOptions
+	ClientEnvironment         sdk.ClientEnvironment
+	PaneCommands              bool
+	PaneCommandsAvailable     func() bool
+	ThreadTabs                *ThreadTabs
 	CopyText                  func(string) error
 	OpenURL                   func(context.Context, string) error
 	OpenFile                  func(context.Context, string, int) error
@@ -401,6 +405,9 @@ func (m *Model) Init() tea.Cmd {
 	}
 	if trustCmd := m.syncWorkspaceTrust(); trustCmd != nil {
 		cmds = append(cmds, trustCmd)
+	}
+	if m.opts.ThreadTabs != nil {
+		cmds = append(cmds, m.opts.ThreadTabs.wait(m.ctx))
 	}
 	if wCmd := m.ensureWaveTick(); wCmd != nil {
 		cmds = append(cmds, wCmd)
@@ -1260,6 +1267,15 @@ func (m *Model) createThreadCmd(req CreateThreadMsg, autoSubmit *SubmitPromptMsg
 		if b == nil {
 			return nil
 		}
+		if autoSubmit != nil && sdk.PaneLaunchPrompt(autoSubmit.Text) {
+			if host, ok := b.(interface {
+				CheckPaneCommand(context.Context) error
+			}); ok {
+				if err := host.CheckPaneCommand(ctx); err != nil {
+					return threadCreatedMsg{selectionSeq: req.selectionSeq, err: err}
+				}
+			}
+		}
 		row, err := b.CreateThread(ctx, sdk.ThreadCreation{CWD: cwd})
 		if err != nil {
 			// Fallback to core thread.new if threadDirectory:2 is unavailable.
@@ -1280,6 +1296,7 @@ func (m *Model) createThreadCmd(req CreateThreadMsg, autoSubmit *SubmitPromptMsg
 func (m *Model) submitCmd(threadID sdk.ID, prompt string, followUp bool, images []sdk.Image) tea.Cmd {
 	b := m.backend
 	ctx := m.ctx
+	env := m.opts.ClientEnvironment
 	mode := sdk.Steer
 	if followUp {
 		mode = sdk.FollowUp
@@ -1290,11 +1307,13 @@ func (m *Model) submitCmd(threadID sdk.ID, prompt string, followUp bool, images 
 			return nil
 		}
 		rec, err := b.Submit(ctx, sdk.Input{
-			ThreadID:  threadID,
-			RequestID: reqID,
-			Text:      prompt,
-			WhenBusy:  mode,
-			Images:    images,
+			ThreadID:    threadID,
+			RequestID:   reqID,
+			Text:        prompt,
+			WhenBusy:    mode,
+			Images:      images,
+			Environment: env,
+			PaneControl: true,
 		})
 		return submitResultMsg{threadID: threadID, receipt: rec, err: err}
 	}
@@ -2188,7 +2207,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.createThreadCmd(msg, nil)
 
+	case tabOpenMsg:
+		return m, m.openThreadTab(msg)
+
 	case SubmitPromptMsg:
+		if sdk.PaneLaunchPrompt(msg.Text) && !m.paneCommandsAvailable() {
+			m.store.Notice = "Command panes are unavailable in this terminal"
+			m.store.NoticeRole = theme.RoleWarning
+			return m, nil
+		}
 		if msg.ThreadID == m.store.ActiveThreadID {
 			m.store.Notice = ""
 		}
@@ -2199,6 +2226,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case SlashCommandMsg:
 		switch msg.Command {
+		case "/pane":
+			if !m.paneCommandsAvailable() {
+				m.store.Notice = "Command panes are unavailable in this terminal"
+			} else {
+				m.store.Notice = "Describe what to run in the pane"
+			}
+			m.store.NoticeRole = theme.RoleWarning
+			return m, nil
 		case "/", "/commands", "/hotkeys":
 			return m, m.executeAction("palette")
 		case "/help":

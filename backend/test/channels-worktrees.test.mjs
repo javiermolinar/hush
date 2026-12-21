@@ -8,7 +8,6 @@ import { promisify } from "node:util";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
-import { channelPrompt } from "../../dist/backend/src/channels/prompt.js";
 import { ChannelRouter } from "../../dist/backend/src/channels/router.js";
 import { ChannelLinkDoc, ThreadBindingDoc } from "../../dist/backend/src/channels/state.js";
 import { modelToolOffer } from "../../dist/backend/src/model-tools.js";
@@ -44,7 +43,7 @@ async function initGitRepo(dir) {
   await exec("git", ["commit", "-m", "init"], { cwd: dir });
 }
 
-test("worktree prompt guidance distinguishes shared vs managed checkout and thread_start links child Slack thread to parent", { timeout: 25_000 }, async t => {
+test("thread_start links child Slack thread to parent without injecting channel prompt", { timeout: 25_000 }, async t => {
   const dir = await realpath(await mkdtemp("/tmp/hush-channels-wt-"));
   const repo = join(dir, "repo");
   const agentDir = join(dir, ".hush");
@@ -64,7 +63,7 @@ test("worktree prompt guidance distinguishes shared vs managed checkout and thre
   const policy = new ToolPolicy(() => h, trust, v => v ?? repo, [agentDir, dataDir]);
   const promptExt = {
     name: "hush-standalone-prompt",
-    hooks: [modelToolOffer(() => h, policy), channelPrompt(() => h)],
+    hooks: [modelToolOffer(() => h, policy)],
   };
 
   const faux = fauxProvider();
@@ -200,18 +199,15 @@ test("worktree prompt guidance distinguishes shared vs managed checkout and thre
     "child worktree thread linked to Slack and parent cross-linked",
   );
 
-  // Verify parent prompt section advertised shared checkout guidance.
-  const parentSections = seenSectionsByThread.get("parent") ?? [];
-  assert.ok(parentSections.length >= 1);
-  assert.match(parentSections[0], /shared workspace directory/);
-  assert.match(parentSections[0], /thread_start\(\{ worktree: "new"/);
+  // Verify no channel prompt section was injected.
+  assert.equal(seenSectionsByThread.size, 0);
 
   // Verify child root message carries worktree branch & parent thread reference.
   const parentId = (await h.snapshot(ThreadBindingDoc, "slack:CPARENT:10.1", ctx)).binding.hushThreadId;
   assert.match(roots[0].text, /worktree: hush\//);
   assert.match(roots[0].text, new RegExp(`from thread ${parentId}`));
 
-  // Follow up inside the newly linked child Slack thread -> prompt section advertises isolated managed worktree!
+  // Follow up inside the newly linked child Slack thread -> stays transparent in the system prompt.
   await onEvent({
     kind: "message",
     eventId: "c1",
@@ -227,7 +223,5 @@ test("worktree prompt guidance distinguishes shared vs managed checkout and thre
   });
   await waitFor(() => posts.some(p => p.text === "Done: Work in isolated branch followup"), "child followup settled");
 
-  const childSections = seenSectionsByThread.get("child") ?? [];
-  assert.ok(childSections.length >= 1);
-  assert.match(childSections.at(-1), /isolated managed worktree \(hush\//);
+  assert.equal(seenSectionsByThread.size, 0);
 });

@@ -653,7 +653,7 @@ func (tv *ThreadViewModel) submitComposer(store *Store, followUp bool) tea.Cmd {
 	}
 	tv.ClearComposer()
 	tv.stopArmedAt = time.Time{}
-	if len(images) == 0 && len(draft.pastes) == 0 {
+	if len(images) == 0 && len(draft.pastes) == 0 && !sdk.PaneLaunchPrompt(body) {
 		trimmed := strings.TrimSpace(body)
 		if strings.HasPrefix(trimmed, "/") && !strings.ContainsAny(trimmed, "\r\n") {
 			fields := strings.Fields(trimmed)

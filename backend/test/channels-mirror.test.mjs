@@ -7,7 +7,6 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { createRegistry, defineExtension, defineTool, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { channelPrompt } from "../../dist/backend/src/channels/prompt.js";
 import { ChannelRouter } from "../../dist/backend/src/channels/router.js";
 import { ChannelLinkDoc, ThreadBindingDoc } from "../../dist/backend/src/channels/state.js";
 import { modelToolOffer } from "../../dist/backend/src/model-tools.js";
@@ -88,7 +87,7 @@ async function setupMirrorFixture(t, answer, { withSubagents = false, extraTools
   const policy = new ToolPolicy(() => h, trust, v => v ?? repo, [agentDir]);
   const promptExt = {
     name: "hush-standalone-prompt",
-    hooks: [modelToolOffer(() => h, policy), channelPrompt(() => h)],
+    hooks: [modelToolOffer(() => h, policy)],
   };
   const coding = extraTools.length ? defineExtension({ name: "fixture-coding", tools: extraTools }) : { name: "fixture-coding" };
   const registry = createRegistry();

@@ -55,19 +55,37 @@ func runInteractive(ctx context.Context, o headless.InteractiveOptions) error {
 	caps["subagents"] = []uint64{sdk.SubagentOverviewVersion}
 	target := backendstart.Options{Socket: o.Socket, Bundle: o.Bundle, AttachOnly: o.PaneEpoch != "", RequireWorkTrust: true}
 	clientOptions := sdk.ClientOptions{Capabilities: caps, ExpectedEpoch: o.PaneEpoch}
-	var environment sdk.ClientEnvironment
 	var adapter pane.Adapter
 	var executable string
 	var tabs *tui.ThreadTabs
-	if !o.V2 {
-		environment = detectClientEnvironment(ctx)
-		if term.IsTerminal(int(os.Stdin.Fd())) {
-			adapter = pane.Detect(ctx)
-			if adapter != nil {
-				executable, _ = os.Executable()
+	var v2Tabs *tuiv2.ThreadTabs
+	environment := detectClientEnvironment(ctx)
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		adapter = pane.Detect(ctx)
+		if adapter != nil {
+			executable, _ = os.Executable()
+		}
+		var openTab func(context.Context, sdk.ID, bool) pane.Outcome
+		if o.V2 {
+			v2Tabs = tuiv2.NewThreadTabs()
+			openTab = func(ctx context.Context, id sdk.ID, focus bool) pane.Outcome {
+				open := v2Tabs.Open
+				if focus {
+					open = v2Tabs.Focus
+				}
+				err := open(ctx, id)
+				switch {
+				case err == nil:
+					return pane.Confirmed
+				case errors.Is(err, tuiv2.ErrPaneOpenUnknown):
+					return pane.Unknown
+				default:
+					return pane.Rejected
+				}
 			}
+		} else {
 			tabs = tui.NewThreadTabs()
-			openTab := func(ctx context.Context, id sdk.ID, focus bool) pane.Outcome {
+			openTab = func(ctx context.Context, id sdk.ID, focus bool) pane.Outcome {
 				open := tabs.Open
 				if focus {
 					open = tabs.Focus
@@ -82,8 +100,8 @@ func runInteractive(ctx context.Context, o headless.InteractiveOptions) error {
 					return pane.Rejected
 				}
 			}
-			clientOptions.NewPaneHandler = func() sdk.PaneHandler { return pane.NewThreadHandler(adapter, executable, openTab) }
 		}
+		clientOptions.NewPaneHandler = func() sdk.PaneHandler { return pane.NewThreadHandler(adapter, executable, openTab) }
 	}
 	client, err := backendstart.NewClient(ctx, target, clientOptions)
 	if err != nil {
@@ -106,13 +124,17 @@ func runInteractive(ctx context.Context, o headless.InteractiveOptions) error {
 	}
 	if o.V2 {
 		m := tuiv2.New(ctx, client, tuiv2.Options{
-			ThreadID:       o.Thread,
-			CWD:            cwd,
-			ThemeName:      o.Theme,
-			Fills:          tuiv2.FillMode(o.Fills),
-			ImageMode:      o.Images,
-			ReducedMotion:  !o.Motion,
-			WorkspaceTrust: workspaceTrustOptionsV2(o),
+			ThreadID:              o.Thread,
+			CWD:                   cwd,
+			ThemeName:             o.Theme,
+			Fills:                 tuiv2.FillMode(o.Fills),
+			ImageMode:             o.Images,
+			ReducedMotion:         !o.Motion,
+			WorkspaceTrust:        workspaceTrustOptionsV2(o),
+			ClientEnvironment:     environment,
+			PaneCommands:          adapter != nil,
+			PaneCommandsAvailable: client.PaneCommandsAvailable,
+			ThreadTabs:            v2Tabs,
 		})
 		err = m.Run()
 		if err == nil && o.Socket == "" && os.Getenv("HUSH_SOCKET") == "" {

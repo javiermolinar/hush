@@ -8,7 +8,6 @@ import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "
 import { createRegistry, defineExtension, defineTool, Harness, LiveDoc, MemoryStorage } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { isPathExcluded, readChannelsConfig } from "../../dist/backend/src/channels/config.js";
-import { channelPrompt } from "../../dist/backend/src/channels/prompt.js";
 import { ChannelRouter } from "../../dist/backend/src/channels/router.js";
 import { ChannelLinkDoc, ThreadBindingDoc } from "../../dist/backend/src/channels/state.js";
 import { WireError } from "../../dist/server/src/wire.js";
@@ -123,7 +122,7 @@ async function setupFixture(t, answer, {
   const policy = new ToolPolicy(() => h, trust, v => v ?? repo, [agentDir]);
   const promptExt = {
     name: "hush-standalone-prompt",
-    hooks: [modelToolOffer(() => h, policy), channelPrompt(() => h)],
+    hooks: [modelToolOffer(() => h, policy)],
   };
   const coding = extraTools.length ? defineExtension({ name: "fixture-coding", tools: extraTools }) : { name: "fixture-coding" };
   const registry = createRegistry();
@@ -260,7 +259,7 @@ test("new thread, follow-up, TUI wire projection, and fork isolation", { timeout
   await waitFor(() => f.adapter.handles[0]?.completed.length === 1, "first reply");
   assert.equal(f.adapter.handles[0].completed[0].text, "Echo: hello hush");
   assert.deepEqual(f.adapter.handles[0].acks, ["started"]);
-  assert.ok(seenSystem.length >= 1 && seenSystem[0].includes("Slack thread"), "channelPrompt injected");
+  assert.equal(seenSystem.length, 0, "no channel prompt injected");
 
   // Follow-up in same Slack thread continues the exact same Hush thread.
   await f.adapter.emit({

@@ -175,7 +175,7 @@ test("channels stay strictly disabled in --faux, --no-session, and read-only sto
   await roApp.close();
 });
 
-test("wired persistent backend keeps alive, lazily creates workspace channels, injects prompt section, and shuts down cleanly", { timeout: 25_000 }, async t => {
+test("wired persistent backend keeps alive, lazily creates workspace channels without injecting channel prompt, and shuts down cleanly", { timeout: 25_000 }, async t => {
   const dir = await realpath(await mkdtemp("/tmp/hush-channels-wiring-"));
   const repo = join(dir, "myrepo");
   const agentDir = join(dir, ".hush");
@@ -253,7 +253,7 @@ test("wired persistent backend keeps alive, lazily creates workspace channels, i
   // Wait for the lazily bound TUI turn's answer to mirror into Slack.
   await waitFor(() => adapter.handles.some(h => h.completed.some(c => c.text === "Loopback reply: local TUI start")), "mirrored TUI answer");
 
-  // Inbound top-level Slack message in the lazily created channel runs end-to-end with hushChannel prompt section.
+  // Inbound top-level Slack message in the lazily created channel runs end-to-end without leaking channel info into the prompt.
   await adapter.emit({
     kind: "message",
     eventId: "w1",
@@ -275,7 +275,7 @@ test("wired persistent backend keeps alive, lazily creates workspace channels, i
     .filter(m => m.role === "system" || m.role === "developer")
     .map(m => typeof m.content === "string" ? m.content : JSON.stringify(m.content))
     .join("\n");
-  assert.match(sysText, /## Channel/, "withWorkspaceChanges injected hushChannel prompt section");
+  assert.doesNotMatch(sysText, /## Channel|Slack thread/, "channels stay transparent in the system prompt");
 
   // !status command works on the bound Slack thread.
   await adapter.emit({
