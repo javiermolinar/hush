@@ -113,6 +113,7 @@ func newGoldenFixtureModel(t *testing.T, opts Options) (*Model, *fakeBackend) {
 	}
 	opts.NoSaveTheme = true
 	m := New(context.Background(), fb, opts)
+	m.Update(tea.BackgroundColorMsg{Color: theme.RGB(0x1e1e2e)})
 	m.now = t0
 	m.Update(helloMsg{hello: sdk.Hello{Version: 1, Epoch: "e1"}})
 	m.Update(dirLoadedMsg{seq: m.dirSeq, threads: fb.threads, workspaces: fb.workspaces})
@@ -340,6 +341,17 @@ func TestV2ThemeCapturesDarkAndLight(t *testing.T) {
 			}
 		})
 	}
+}
+
+func diffBadgeClick(t *testing.T, frame string) tea.MouseClickMsg {
+	t.Helper()
+	for y, row := range strings.Split(ansi.Strip(frame), "\n") {
+		if prefix, _, found := strings.Cut(row, "±2 +195 -126"); found {
+			return tea.MouseClickMsg{X: ansi.StringWidth(prefix), Y: y, Button: tea.MouseLeft}
+		}
+	}
+	t.Fatal("diff badge was not rendered")
+	return tea.MouseClickMsg{}
 }
 
 func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
@@ -769,7 +781,7 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 		if vWide.Cursor == nil || !vWide.Cursor.Blink || vWide.Cursor.Shape != tea.CursorBlock {
 			t.Fatalf("expected blinking block cursor in composer, got %#v", vWide.Cursor)
 		}
-		if vWide.Cursor.Position.X < RailWidth+1 || vWide.Cursor.Position.Y != 32 {
+		if vWide.Cursor.Position.X < 6 || vWide.Cursor.Position.Y != 32 {
 			t.Fatalf("unexpected wide composer cursor position: %+v", vWide.Cursor.Position)
 		}
 		m.setFocus(FocusRail)
@@ -932,14 +944,14 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 
 		// 2. Mouse wheel over WORKSPACES scrolls only WORKSPACES while PLANS & AGENTS stay pinned.
 		wsScrollBefore := m.rail.sections[railSecWorkspaces].scroll
-		wsY := m.rail.sections[railSecWorkspaces].startY + 1
+		wsY := m.lastTopH + m.rail.sections[railSecWorkspaces].startY + 1
 		m.Update(tea.MouseWheelMsg{X: 5, Y: wsY, Button: tea.MouseWheelDown})
 		if m.rail.sections[railSecWorkspaces].scroll <= wsScrollBefore {
 			t.Fatalf("expected WORKSPACES section to scroll down independently, got %d -> %d", wsScrollBefore, m.rail.sections[railSecWorkspaces].scroll)
 		}
 
-		// 3. Clicking the pinned PLANS header at its actual rendered Y toggles PLANS open.
-		plansY := m.rail.sections[railSecPlans].startY
+		// 3. Clicking the pinned PLANS header at its actual rendered screen Y toggles PLANS open.
+		plansY := m.lastTopH + m.rail.sections[railSecPlans].startY
 		_, clickCmd := m.Update(tea.MouseClickMsg{X: 5, Y: plansY, Button: tea.MouseLeft})
 		drainCmds(t, m, clickCmd, 2)
 		if !m.store.PlansSectionExpanded {
@@ -963,15 +975,7 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 		m, _ := newGoldenFixtureModel(t, Options{})
 		defer m.Close()
 		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
-		_ = m.View() // populate diff badge hit-box
-
-		// 1. Clicking "± 2 files +195 -126" on status rule opens OverlayDiff.
-		clickX := RailWidth + 1 + m.threadView.diffBadgeStartX + 2
-		clickY := m.threadView.diffBadgeY
-		if clickY < 0 {
-			t.Fatal("expected diffBadgeY populated after View")
-		}
-		_, cmd := m.Update(tea.MouseClickMsg{X: clickX, Y: clickY, Button: tea.MouseLeft})
+		_, cmd := m.Update(diffBadgeClick(t, m.View().Content))
 		drainCmds(t, m, cmd, 3)
 		if m.Overlay() != OverlayDiff {
 			t.Fatalf("expected clicking diff badge to open OverlayDiff, got %v", m.Overlay())
@@ -998,7 +1002,7 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 		// 3. Close diff overlay, then click "±2" on expanded hush row in the rail.
 		m.overlay.Close()
 		_ = m.View()
-		hushY := m.rail.wsScrollStartY
+		hushY := m.lastTopH + m.rail.wsScrollStartY
 		_, railDiffCmd := m.Update(tea.MouseClickMsg{X: RailWidth - 4, Y: hushY, Button: tea.MouseLeft})
 		drainCmds(t, m, railDiffCmd, 4)
 		if m.Overlay() != OverlayDiff {
@@ -1040,7 +1044,7 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 				plain := ansi.Strip(line)
 				if idx := strings.Index(plain, substr); idx >= 0 {
 					col := ansi.StringWidth(plain[:idx])
-					return RailWidth + 1 + col + 1, y
+					return RailWidth + 1 + col + 1, m.lastTopH + y
 				}
 			}
 			t.Fatalf("substring %q not found in rendered main pane", substr)
@@ -1087,7 +1091,7 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 		for y := len(m.threadView.renderedLines) - 1; y >= 0; y-- {
 			plain := ansi.Strip(m.threadView.renderedLines[y])
 			if idx := strings.Index(plain, "─ copy"); idx >= 0 {
-				cx2, cy2 = RailWidth+1+ansi.StringWidth(plain[:idx])+1, y
+				cx2, cy2 = RailWidth+1+ansi.StringWidth(plain[:idx])+1, m.lastTopH+y
 				break
 			}
 		}
@@ -1141,7 +1145,7 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 		// 3. M-5: clicking while ? help is open closes help without firing underlying diff badge.
 		m.showHelp = true
 		_ = m.View()
-		m.Update(tea.MouseClickMsg{X: RailWidth + 1 + m.threadView.diffBadgeStartX + 1, Y: m.threadView.diffBadgeY, Button: tea.MouseLeft})
+		m.Update(diffBadgeClick(t, beforeHoriz))
 		if m.showHelp {
 			t.Fatal("expected click to close help overlay")
 		}

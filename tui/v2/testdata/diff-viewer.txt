@@ -1,34 +1,34 @@
-  HUSH            ● up 4m │╭─ Diff · internal/trust/policy.go ─────────────────────────────────────────────────────────────────────  1/2  ─╮
-──────────────────────────││          @@ -10,4 +10,5 @@ func NewClient() *http.Client {                                                    │
- ▾ WORKSPACES           5 ││  10   10  func NewClient() *http.Client {                                                                     │
- ▾ open                 1 ││  11      - return &http.Client{Timeout: 5 * time.Second}                                                      │
- › ◐ hush:code look    4m ││       11 + return NewClientWithTimeout(defaultTimeout)                                                        │
-──────────────────────────││  12   12  }                                                                                                   │
- ▾ hush ·            ±2 + ││                                                                                                               │
- › ◐ code look            ││                                                                                                               │
+   HUSH           ● up 4m │ code look · hush · ⌥ main  ↳ 1                                               ctx ▰▰▱▱▱ 31% · 38.3M tok · $25.12 
+ ▾ WORKSPACES           5 │╭─ Diff · internal/trust/policy.go ─────────────────────────────────────────────────────────────────────  1/2  ─╮
+ ▾ open                 1 ││          @@ -10,4 +10,5 @@ func NewClient() *http.Client {                                                    │
+▎  ◐ code look         4m ││  10   10  func NewClient() *http.Client {                                                                     │
+                          ││  11      - return &http.Client{Timeout: 5 * time.Second}                                                      │
+ ▾ hush ·            ±2 + ││       11 + return NewClientWithTimeout(defaultTimeout)                                                        │
+   ◐ code look            ││  12   12  }                                                                                                   │
    ✓ install runta-dev    ││                                                                                                               │
  ▸ francix ·              ││                                                                                                               │
  ▸ tempo ·                ││                                                                                                               │
  ▸ canvas ·               ││                                                                                                               │
  ▸ scratch                ││                                                                                                               │
-──────────────────────────││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
  ▸ PLANS     ◐ 2 · 9 open ││                                                                                                               │
-──────────────────────────││                                                                                                               │
+                          ││                                                                                                               │
  ▸ AGENTS             ◐ 1 ││                                                                                                               │
-                          ││                                                                                                               │
-                          ││                                                                                                               │
-                          ││                                                                                                               │
-                          ││                                                                                                               │
-                          ││                                                                                                               │
-                          ││                                                                                                               │
-                          ││                                                                                                               │
-                          ││                                                                                                               │
-                          ││                                                                                                               │
-                          ││                                                                                                               │
-                          ││                                                                                                               │
-                          ││                                                                                                               │
-                          ││                                                                                                               │
-                          ││                                                                                                               │
-                          ││                                                                                                               │
-                          ││                                                                                                               │
                           │╰─ ↑↓/pgup/pgdn scroll  n/p file  esc files ────────────────────────────────────────────────────────────────────╯

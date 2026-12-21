@@ -141,10 +141,22 @@ func (d *doc) block(n ast.Node, w int) []string {
 		return []string{d.meta("· · ·")}
 	case *ast.Heading:
 		s := d.inline(n, true)
-		if !d.quiet {
-			s = d.ink(theme.RoleStrong, s)
+		if d.quiet {
+			return text.Wrap(s, w)
 		}
-		return text.Wrap(s, w)
+		switch v.Level {
+		case 1:
+			rule := d.ink(theme.RoleFaint, strings.Repeat("─", w))
+			lines := text.Wrap(d.ink(theme.RoleStrong, s), w)
+			return append([]string{rule}, lines...)
+		case 2:
+			if d.r.Palette != nil && d.r.Palette.AccentBoldInk.Start != "" {
+				return text.Wrap(d.r.Palette.AccentBoldInk.Paint(s), w)
+			}
+			return text.Wrap(d.ink(theme.RoleStrong, s), w)
+		default:
+			return text.Wrap(d.ink(theme.RoleStrong, s), w)
+		}
 	case *ast.Paragraph, *ast.TextBlock:
 		return text.Wrap(d.inline(n, true), w)
 	case *ast.FencedCodeBlock:
@@ -252,8 +264,8 @@ func (d *doc) inline(n ast.Node, links bool) string {
 					break
 				}
 			}
-			if !d.quiet && s != "" && d.r.Palette != nil && d.r.Palette.SoftInk != "" {
-				s = theme.Surface(s, d.r.Palette.SoftInk)
+			if !d.quiet && s != "" && d.r.Palette != nil && d.r.Palette.ChromeInk != "" {
+				s = theme.Surface(s, d.r.Palette.ChromeInk)
 			}
 		case *ast.Link:
 			s = d.inline(v, false)
@@ -560,7 +572,9 @@ func (d *doc) hyperlink(label, params, uri string, isPath bool) string {
 	styled := label
 	if !d.quiet {
 		styled = d.ink(theme.RoleLink, styled)
-		if isPath {
+		if d.r.Palette != nil && d.r.Palette.DottedLinkInk.Start != "" {
+			styled = d.r.Palette.DottedLinkInk.Paint(styled)
+		} else if isPath {
 			styled = theme.PathUnderline.Paint(styled)
 		} else {
 			styled = theme.LinkUnderline.Paint(styled)

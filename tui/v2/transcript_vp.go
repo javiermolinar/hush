@@ -17,6 +17,7 @@ type transcriptBlock struct {
 	entryID  sdk.ID
 	burst    *collapsedBurst
 	hasImage bool
+	isUser   bool
 }
 
 type blockIndexKey struct {
@@ -49,6 +50,9 @@ type transcriptViewport struct {
 	visibleToggles     []bool
 	visibleCodeCopy    []CopyCodeBlockMsg
 	visibleHasCodeCopy []bool
+	visibleCardToggle  []cardToggle
+	visibleCardOpenLog []sdk.ID
+	screensUp          int
 }
 
 func newTranscriptViewport(width, height int) transcriptViewport {
@@ -127,9 +131,15 @@ func (st *blockIndexState) appendEntries(blocks []transcriptBlock, entries []sdk
 		return blocks
 	}
 	for offset, e := range entries {
+		if isSubagentMergeInput(e) {
+			// Synthetic merge continuation prompt; the subagent card directly above
+			// already displays the merged worker results.
+			continue
+		}
 		hasText := false
 		hasThought := false
 		hasOtherVisible := false
+		isUserTurn := false
 		onlyToolResults := len(e.Messages) > 0
 		var ownedBurst *collapsedBurst
 		hideEntry := false
@@ -143,6 +153,7 @@ func (st *blockIndexState) appendEntries(blocks []transcriptBlock, entries []sdk
 				st.hasPendingThought = false
 				st.curBurst = nil
 				hasOtherVisible = true
+				isUserTurn = true
 			case "toolResult":
 				var call pendingToolCall
 				if st.pending != nil {
@@ -207,6 +218,7 @@ func (st *blockIndexState) appendEntries(blocks []transcriptBlock, entries []sdk
 			entryID:  e.ID,
 			burst:    ownedBurst,
 			hasImage: entryHasImage(e),
+			isUser:   isUserTurn && !isSubagentResultsEntry(e),
 		})
 	}
 	return blocks
@@ -218,6 +230,8 @@ type renderedRow struct {
 	toggle      bool
 	hasCodeCopy bool
 	codeCopy    CopyCodeBlockMsg
+	cardToggle  cardToggle
+	cardOpenLog sdk.ID
 }
 
 func (v *transcriptViewport) setVisibleRows(rows []renderedRow, width, height int, hasAbove bool) {
@@ -226,11 +240,15 @@ func (v *transcriptViewport) setVisibleRows(rows []renderedRow, width, height in
 		v.visibleToggles = make([]bool, height)
 		v.visibleCodeCopy = make([]CopyCodeBlockMsg, height)
 		v.visibleHasCodeCopy = make([]bool, height)
+		v.visibleCardToggle = make([]cardToggle, height)
+		v.visibleCardOpenLog = make([]sdk.ID, height)
 	} else {
 		v.visibleLines = v.visibleLines[:height]
 		v.visibleToggles = v.visibleToggles[:height]
 		v.visibleCodeCopy = v.visibleCodeCopy[:height]
 		v.visibleHasCodeCopy = v.visibleHasCodeCopy[:height]
+		v.visibleCardToggle = v.visibleCardToggle[:height]
+		v.visibleCardOpenLog = v.visibleCardOpenLog[:height]
 	}
 	blank := text.Spaces(width)
 	for i := range height {
@@ -239,11 +257,15 @@ func (v *transcriptViewport) setVisibleRows(rows []renderedRow, width, height in
 			v.visibleToggles[i] = rows[i].toggle
 			v.visibleCodeCopy[i] = rows[i].codeCopy
 			v.visibleHasCodeCopy[i] = rows[i].hasCodeCopy
+			v.visibleCardToggle[i] = rows[i].cardToggle
+			v.visibleCardOpenLog[i] = rows[i].cardOpenLog
 		} else {
 			v.visibleLines[i] = blank
 			v.visibleToggles[i] = false
 			v.visibleCodeCopy[i] = CopyCodeBlockMsg{}
 			v.visibleHasCodeCopy[i] = false
+			v.visibleCardToggle[i] = cardToggle{}
+			v.visibleCardOpenLog[i] = ""
 		}
 	}
 	if len(rows) > 0 {

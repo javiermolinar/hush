@@ -23,13 +23,13 @@ func TestMouseDragSelectionCopiesText(t *testing.T) {
 	m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
 	_ = m.View()
 
-	// Locate "Waiting on the reviewer" in the rendered transcript.
+	// Locate "Waiting on the reviewer" in the rendered transcript (body-relative -> screen Y).
 	var targetY, startCol, endCol int
 	found := false
 	for y, line := range m.lastMainLines {
 		plain := ansi.Strip(line)
 		if idx := strings.Index(plain, "Waiting on the reviewer"); idx >= 0 {
-			targetY = y
+			targetY = m.lastTopH + y
 			startCol = ansi.StringWidth(plain[:idx])
 			endCol = startCol + ansi.StringWidth("Waiting on the reviewer") - 1
 			found = true
@@ -84,11 +84,16 @@ func TestMouseDragSelectionCopiesText(t *testing.T) {
 	}
 
 	// Streaming frame change clears stale screen-cell selection highlight.
-	m.store.ActiveState.Streaming = &sdk.Streaming{
+	st := *m.store.ActiveState
+	st.Streaming = &sdk.Streaming{
 		Attempt: 1,
 		Blocks:  []sdk.Block{{Type: "text", Text: "New streamed line"}},
 	}
-	_ = m.View()
+	m.Update(threadStateMsg{token: m.threadFeed.token, threadID: st.Thread.ID, update: sdk.StateUpdate{Snapshot: sdk.Snapshot{State: st}}})
+	if strings.Contains(m.View().Content, closeLinkAndStyle+theme.ReverseSelection.Start+"Waiting on the reviewer") {
+		t.Fatal("painted a stale selection on the new frame")
+	}
+	m.Update(tea.FocusMsg{})
 	if m.selection.active() {
 		t.Fatal("expected transcript FrameRev change to clear stale selection highlight")
 	}

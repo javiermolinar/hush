@@ -1,13 +1,13 @@
-  HUSH          esc close │                               ⏎1 ◐1 ✓1   tab ▸ rail 
-──────────────────────────│ions to workspace trust, plan tools and coding… 7/8  
- ▾ WORKSPACES          27 │─────────────────────────────────────────────────────
- ▾ open                 4 │ allocates extra slices on patch.                    
-   ◐ hush:code look    5m │                                                     
-   ⏎ francix:ask user  6m │ppens when ApplyPatch grows entries without pre-     
+   HUSH  ●  replica apply · sdk-go           ctx ▰▰▱▱▱ 31% · 184.0k tok · $1.42 
+ ◐ Apply review simplifications to workspace trust, plan tools and coding… 7/8  
+ ▾ WORKSPACES          27 │ allocates extra slices on patch.                    
+ ▾ open                 4 │                                                     
+   ◐ hush:code look    5m │ppens when ApplyPatch grows entries without pre-     
+   ⏎ francix:ask user  6m │                                                     
    ✓ loki:logql pars… new │                                                     
- ›   sdk-go:replica apply │                                                     
-──────────────────────────│                                                     
- ▸ hush ·               + │                                                     
+     replica apply        │                                                     
+                          │                                                     
+▎▸ hush ·               + │                                                     
  ▸ tempo ·                │                                                     
  ▸ grafana                │                                                     
  ▸ mimir                  │                                                     
@@ -16,9 +16,9 @@
  ▸ beyla                  │                                                     
  ▸ pyroscope              │                                                     
  ▸ k6                     │                                                     
-──────────────────────────│l+j next       ±1 +12 -4  ctx 31%  claude-opus-4 max 
- ▸ PLANS     ◐ 2 · 9 open │────────────────────────────────────────────────────╮
-──────────────────────────│                                                    │
- ▸ AGENTS                 │────────────────────────────────────────────────────╯
-────────────────────────────────────────────────────────────────────────────────
- ↑↓ move · ←→ fold · ↵ open · esc close · +/n new · / filter · ? keys           
+ ▸ canvas ·               │                                                     
+                          │                                                     
+ ▸ PLANS     ◐ 2 · 9 open │l+j next       ±1 +12 -4  ctx 31%  claude-opus-4 max 
+                          │────────────────────────────────────────────────────╮
+ ▸ AGENTS                 │                                                    │
+ ↵ open · + new · x close │────────────────────────────────────────────────────╯

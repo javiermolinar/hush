@@ -1,5 +1,4 @@
-  HUSH           ● up 18m │ replica apply · sdk-go · ⌥ main                                              ctx ▰▰▱▱▱ 31% · 184.0k tok / $1.42 
-──────────────────────────│─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   HUSH          ● up 18m │ replica apply · sdk-go · ⌥ main                                              ctx ▰▰▱▱▱ 31% · 184.0k tok · $1.42 
  ▾ WORKSPACES          27 │  │ Check why replica apply allocates extra slices on patch.                                                     
  ▾ open                 9 │                                                                                                                 
    ◐ hush:code look    5m │  The slice reallocation happens when ApplyPatch grows entries without pre-sizing.                               
@@ -10,9 +9,9 @@
    ⏎ infra:approve ro… 2m │                                                                                                                 
      waypoint:timeout re… │                                                                                                                 
      scratch:scratch not… │                                                                                                                 
- ›   sdk-go:replica apply │                                                                                                                 
-   show fewer             │                                                                                                                 
-──────────────────────────│                                                                                                                 
+     replica apply        │                                                                                                                 
+▎  show fewer             │                                                                                                                 
+                          │                                                                                                                 
  ▸ hush ·                 │                                                                                                                 
  ▸ tempo ·                │                                                                                                                 
  ▸ grafana                │                                                                                                                 
@@ -26,9 +25,10 @@
  ▸ francix ·              │                                                                                                                 
  ▸ waypoint               │                                                                                                                 
  ▸ rex                    │                                                                                                                 
- ▸ lumbrera               │ WAITING  ⏎ 2 waiting · ctrl+j next                                           ± 1 file +12 -4  claude-opus-4 max 
- ▸ hunk                   │╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-──────────────────────────││ you › Message…                                                                                                │
- ▸ PLANS     ◐ 2 · 9 open │╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-──────────────────────────│─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ▸ AGENTS                 │ ↑↓ move · ←→ fold · ↵ open · esc close · +/n new · / filter · ? keys                                            
+ ▸ lumbrera               │                                                                                                                 
+ ▸ hunk                   │                                                                                                                 
+                          │                                                                                                                 
+ ▸ PLANS     ◐ 2 · 9 open │ WAITING  ⏎ 2 waiting · ctrl+j next                                                 ±1 +12 -4  claude-opus-4 max 
+                          │╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+ ▸ AGENTS                 ││ you › Message…  ·  ? keys                                                                                     │
+ ↵ open · + new · x close │╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

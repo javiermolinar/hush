@@ -298,14 +298,14 @@ func (m *Model) renderWorkspaceTrust(width, height int, layout LayoutMode) []str
 	tv := &m.threadView
 	tv.archiveDock = true
 	defer func() { tv.archiveDock = false }()
-	rows := tv.ViewLines(m.store, &m.palette, m.focus, m.now, layout)
-	available := min(tv.vpHeight, max(0, height-tv.vpStartY))
+	rows := tv.ViewBodyLines(m.store, &m.palette, m.focus, m.now, layout, width, height)
+	available := min(tv.vpHeight, len(rows))
 	if available <= 0 {
 		m.overlay.trust.grantVisible = false
 		return rows
 	}
 	modalBlock := m.overlay.renderWorkspaceTrustModal(&m.palette, width, available)
-	return m.overlay.compositeCachedModal(rows, modalBlock, tv.FrameRev(), tv.vpStartY, available, width, &m.palette)
+	return m.overlay.compositeCachedModal(rows, modalBlock, tv.FrameRev(), 0, available, width, &m.palette)
 }
 
 func (o *OverlayModel) renderWorkspaceTrustModal(pal *theme.Palette, width, available int) string {

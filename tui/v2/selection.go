@@ -66,7 +66,7 @@ func (s paneSelection) span(y int) (int, int, bool) {
 
 func (m *Model) mainPaneOriginX() int {
 	if m.layout == LayoutWide {
-		return RailWidth + 1
+		return m.railWidth() + 1
 	}
 	return 0
 }
@@ -90,8 +90,8 @@ func (m *Model) selectableRectAt(x, y int) (selRect, bool) {
 	case m.mainMode == MainPlan:
 		rects = m.planView.selectableRects
 	case m.mainMode == MainAgentLog:
-		if m.height > 4 && m.mainPaneWidth() > 0 {
-			rects = []selRect{{minX: 0, maxX: m.mainPaneWidth() - 1, minY: 2, maxY: m.height - 3}}
+		if m.lastBodyH > 2 && m.mainPaneWidth() > 0 {
+			rects = []selRect{{minX: 0, maxX: m.mainPaneWidth() - 1, minY: 0, maxY: m.lastBodyH - 1}}
 		}
 	}
 	for _, r := range rects {

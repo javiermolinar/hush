@@ -1,5 +1,4 @@
  hush › code look                              ◐1 
-──────────────────────────────────────────────────
   │ Look at how the review simplifications touch  
   │ workspace trust.                              
                                                   
@@ -14,7 +13,8 @@
                                                   
                                                   
                                                   
- THINKING  4m 00s      ctx 31%  claude-opus-4 max 
+                                                  
+ THINKING  ◐ 4m 00s ·… ctx 31%  claude-opus-4 max 
 ╭────────────────────────────────────────────────╮
-│ steer › Message…                               │
+│ steer › Message…  ·  ? keys                    │
 ╰────────────────────────────────────────────────╯

@@ -4,52 +4,74 @@ import (
 	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/textarea"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
-// PaintSelectedRow paints a single-line row padded to width with a bright fill
-// when focused or a dim fill when unfocused. When fills are disabled, it uses
-// reverse video only when focused so selection remains clear without color fills.
-func (p *Palette) PaintSelectedRow(row string, focused bool) string {
-	if p == nil {
+// PaintChrome paints a row on the unified Chrome surface (header band, rail,
+// key-hint bar, modals, subagent card). Returns row unchanged when fills are off.
+func (p *Palette) PaintChrome(row string) string {
+	if p == nil || p.ChromeInk == "" {
 		return row
 	}
-	if focused {
-		if p.SelectedInk != "" {
-			return Surface(row, p.SelectedInk)
-		}
-		return ReverseSelection.Paint(row)
-	}
-	if p.DimSelectedInk != "" {
-		return Surface(row, p.DimSelectedInk)
-	}
-	return row
+	return Surface(row, p.ChromeInk)
 }
 
-// PaintRailSurface paints a full-width rail group row on the rail-surface
-// tint (one step lighter on dark themes, subtle tinted equivalent on light).
-func (p *Palette) PaintRailSurface(row string) string {
-	if p == nil || p.RailSurfaceInk == "" {
+// PaintHighlight paints a row on the blue-leaning Highlight surface (`open`
+// group tint and selected rows). Falls back to PaintChrome when fills are off.
+func (p *Palette) PaintHighlight(row string) string {
+	if p == nil || p.HighlightInk == "" {
+		return p.PaintChrome(row)
+	}
+	return Surface(row, p.HighlightInk)
+}
+
+// PaintSelectedRow paints a single-line row on the Highlight surface when
+// focused (or reverse video when fills are disabled).
+func (p *Palette) PaintSelectedRow(row string, focused bool) string {
+	if p == nil || !focused {
 		return row
 	}
-	return Surface(row, p.RailSurfaceInk)
+	if p.HighlightInk != "" {
+		return Surface(row, p.HighlightInk)
+	}
+	return ReverseSelection.Paint(row)
+}
+
+// PaintSelectedBarRow paints a focused cursor row on HighlightInk with a 1-col
+// blue accent left bar ("▎") on column 0, preserving exact row width.
+func (p *Palette) PaintSelectedBarRow(row string, focused bool) string {
+	if p == nil || !focused {
+		return row
+	}
+	bar := p.Ink(RoleAccent, "▎")
+	rest := ansi.Cut(row, 1, ansi.StringWidth(row))
+	out := bar + rest
+	if p.HighlightInk != "" {
+		return Surface(out, p.HighlightInk)
+	}
+	return ReverseSelection.Paint(row)
 }
 
 // HelpStyles returns Bubbles help.Styles derived from the active Palette.
-// All keys use one uniform normal/control foreground weight, while descriptions,
-// separators, and ellipsis render in the dimmer quiet role.
+// All keys use one uniform Primary/Secondary foreground weight, while
+// descriptions, separators, and ellipsis render in the dimmer Dim (RoleQuiet)
+// role — never SGR Faint.
 func (p *Palette) HelpStyles() help.Styles {
 	if p == nil || p.NoColor {
 		return help.Styles{}
 	}
 	keyStyle := lipgloss.NewStyle()
-	if keyFg := p.Swatch(RoleControl); keyFg != nil {
+	if keyFg := p.Swatch(RoleNormal); keyFg != nil {
 		keyStyle = keyStyle.Foreground(keyFg)
-	} else if keyFg := p.Swatch(RoleNormal); keyFg != nil {
+	} else if keyFg := p.Swatch(RoleSecondary); keyFg != nil {
 		keyStyle = keyStyle.Foreground(keyFg)
+	} else {
+		// Without OSC 11 inherit the terminal foreground and use weight instead.
+		keyStyle = keyStyle.Bold(true)
 	}
-	descStyle := lipgloss.NewStyle().Faint(true)
+	descStyle := lipgloss.NewStyle()
 	if descFg := p.Swatch(RoleQuiet); descFg != nil {
-		descStyle = lipgloss.NewStyle().Foreground(descFg)
+		descStyle = descStyle.Foreground(descFg)
 	}
 	return help.Styles{
 		ShortKey:       keyStyle,

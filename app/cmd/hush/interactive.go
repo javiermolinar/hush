@@ -111,6 +111,7 @@ func runInteractive(ctx context.Context, o headless.InteractiveOptions) error {
 			ThemeName:      o.Theme,
 			Fills:          tuiv2.FillMode(o.Fills),
 			ImageMode:      o.Images,
+			DisableSpinner: !o.Motion,
 			WorkspaceTrust: workspaceTrustOptionsV2(o),
 		})
 		err = m.Run()

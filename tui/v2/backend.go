@@ -54,7 +54,10 @@ type helloMsg struct {
 	err   error
 }
 
+type dirRetryMsg struct{ seq uint64 }
+
 type dirLoadedMsg struct {
+	indexing   bool
 	seq        uint64
 	page       int
 	threads    []sdk.ThreadDirectoryRow
@@ -185,11 +188,12 @@ type imageLoadedMsg struct {
 }
 
 type threadCreatedMsg struct {
-	row         sdk.ThreadDirectoryRow
-	workspaceID string
-	cwd         string
-	autoSubmit  string
-	err         error
+	selectionSeq uint64
+	row          sdk.ThreadDirectoryRow
+	workspaceID  string
+	cwd          string
+	autoSubmit   *SubmitPromptMsg
+	err          error
 }
 
 type submitResultMsg struct {
@@ -285,27 +289,32 @@ type ApplyThemeMsg struct {
 	Theme themePreview
 }
 type CreateThreadMsg struct {
-	WorkspaceID string
-	CWD         string
+	selectionSeq uint64
+	WorkspaceID  string
+	CWD          string
 }
 type SubmitPromptMsg struct {
-	Text     string
-	FollowUp bool
-	Images   []sdk.Image
+	ThreadID  sdk.ID
+	newThread CreateThreadMsg // target when Enter was pressed before selecting a thread
+	Text      string
+	FollowUp  bool
+	Images    []sdk.Image
 }
 type PasteImagePathMsg struct {
-	Path string
+	ThreadID sdk.ID
+	Path     string
 }
 type stagedImageLoadedMsg struct {
-	label string
-	img   sdk.Image
-	err   error
+	threadID sdk.ID
+	label    string
+	img      sdk.Image
+	err      error
 }
 type SlashCommandMsg struct {
 	Command string
 	Raw     string
 }
-type AbortThreadMsg struct{}
+type AbortThreadMsg struct{ ThreadID sdk.ID }
 type ToggleHelpMsg struct{}
 
 // watchLease tracks one active watch channel and its cancellation handle.

@@ -1,24 +1,24 @@
-  HUSH          esc close │                                     ◐1   tab ▸ rail 
-──────────────────────────│ions to workspace trust, plan tools … 7/8  ↳ 1 agent 
- ▾ WORKSPACES           5 │─────────────────────────────────────────────────────
- ▾ open                 1 │simplifications touch workspace trust.               
- › ◐ hush:code look    4m │                                                     
-──────────────────────────│efore changing anything.                             
- ▾ hush ·            ±2 + │                                                     
- › ◐ code look            │───────────────                                      
-   ✓ install runta-dev    │ring) bool {                                         
+   HUSH  ●  code look · hush · ⌥ main        ctx ▰▰▱▱▱ 31% · 38.3M tok · $25.12 
+ ◐ Apply review simplifications to workspace trust, plan tools … 7/8  ↳ 1 agent 
+ ▾ WORKSPACES           5 │simplifications touch workspace trust.               
+ ▾ open                 1 │                                                     
+   ◐ code look         4m │efore changing anything.                             
+                          │                                                     
+ ▾ hush ·            ±2 + │───────────────                                      
+▎  ◐ code look            │ring) bool {                                         
+   ✓ install runta-dev    │                                                     
  ▸ francix ·              │                                                     
- ▸ tempo ·                │                                                     
- ▸ canvas ·               │───────────────                                      
+ ▸ tempo ·                │───────────────                                      
+ ▸ canvas ·               │                                                     
  ▸ scratch                │                                                     
-──────────────────────────│                                                     
+                          │                                                     
  ▾ PLANS     ◐ 2 · 9 open │                                                     
    hush                   │                                                     
    ◐ Apply review si… 7/8 │                                                     
    ○ Improve Hush de… 4/5 │                                                     
-   ○ Live activity d… 1/7 │            ±2 +195 -126  ctx 31%  claude-opus-4 max 
-     +4 pending           │────────────────────────────────────────────────────╮
-──────────────────────────│                                                    │
- ▸ AGENTS             ◐ 1 │────────────────────────────────────────────────────╯
-────────────────────────────────────────────────────────────────────────────────
- ↑↓ move · ←→ fold · ↵ open · esc close · +/n new · / filter · ? keys           
+   ○ Live activity d… 1/7 │                                                     
+     +4 pending           │                                                     
+   other · running        │ng on rev…  ±2 +195 -126  ctx 31%  claude-opus-4 max 
+                          │────────────────────────────────────────────────────╮
+ ▸ AGENTS             ◐ 1 │ys                                                  │
+ ↵ open · + new · x close │────────────────────────────────────────────────────╯

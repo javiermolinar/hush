@@ -136,15 +136,13 @@ func renderRoundedFrameRow(inner string, innerW int, pal *theme.Palette, focused
 	return l + text.Fit(inner, innerW) + r
 }
 
-// renderPillBar composes a single-row segmented Lip Gloss status bar of exact
-// width cells: a left state pill (highest priority), a single uniform tinted
-// middle strip carrying optional left activity text and right-aligned inline
-// metadata, and flush right-edge anchor pills with zero unpainted gaps.
-func renderPillBar(left, midLeft, midRight, right string, width int, pal *theme.Palette) string {
+// renderPillBar composes a single-row status bar of exact width cells on plain
+// Ground (no bar fill): left state pill + activity text, right-aligned inline
+// metadata, and flush right-edge pills (such as the quiet Chrome model pill).
+func renderPillBar(left, midLeft, midRight, right string, width int, _ *theme.Palette) string {
 	if width <= 0 {
 		return ""
 	}
-	st := pal.V2()
 	lw := text.Width(left)
 	rw := text.Width(right)
 	if lw+rw >= width {
@@ -177,18 +175,14 @@ func renderPillBar(left, midLeft, midRight, right string, width int, pal *theme.
 	}
 	gap := max(0, rem-mlw-mrw)
 	midFit := midLeft + text.Spaces(gap) + midRight
-	if st.StatusStripInk != "" {
-		midFit = theme.Surface(midFit, st.StatusStripInk)
-	}
 	return left + midFit + right
 }
 
-// paintModalSurface applies the modal background surface across every line of
-// a rendered Lip Gloss modal box using theme.Surface so nested \x1b[m resets
-// from inner styled titles and buttons never leave unpainted background gaps.
+// paintModalSurface applies the Chrome surface across every line of a rendered
+// Lip Gloss modal box using theme.Surface so nested \x1b[m resets never leave
+// unpainted background gaps.
 func paintModalSurface(rendered string, pal *theme.Palette) string {
-	st := pal.V2()
-	if st.ModalBarInk == "" || rendered == "" {
+	if pal == nil || pal.ChromeInk == "" || rendered == "" {
 		return rendered
 	}
 	lines := strings.Split(rendered, "\n")
@@ -199,7 +193,7 @@ func paintModalSurface(rendered string, pal *theme.Palette) string {
 		}
 	}
 	for i, l := range lines {
-		lines[i] = theme.Surface(text.Fit(l, boxW), st.ModalBarInk)
+		lines[i] = pal.PaintChrome(text.Fit(l, boxW))
 	}
 	return strings.Join(lines, "\n")
 }

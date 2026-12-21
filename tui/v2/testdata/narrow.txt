@@ -1,6 +1,5 @@
- hush › code look                                               ◐1   tab ▸ rail 
+   HUSH  ●  code look · hush · ⌥ main        ctx ▰▰▱▱▱ 31% · 38.3M tok · $25.12 
  ◐ Apply review simplifications to workspace trust, plan tools … 7/8  ↳ 1 agent 
-────────────────────────────────────────────────────────────────────────────────
   │ Look at how the review simplifications touch workspace trust.               
                                                                                 
   Waiting on the reviewer before changing anything.                             
@@ -18,7 +17,8 @@
                                                                                 
                                                                                 
                                                                                 
- THINKING  4m 00s                      ±2 +195 -126  ctx 31%  claude-opus-4 max 
+                                                                                
+ THINKING  ◐ 4m 00s · waiting on rev…  ±2 +195 -126  ctx 31%  claude-opus-4 max 
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ steer › Message…                                                             │
+│ steer › Message…  ·  ? keys                                                  │
 ╰──────────────────────────────────────────────────────────────────────────────╯

@@ -4,14 +4,17 @@ import (
 	"image/color"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/colorprofile"
 )
 
 // V2Styles holds prebuilt Lip Gloss v2 styles derived from a Palette revision.
 // Never allocate lipgloss.NewStyle() per segment or cell in hot render paths:
 // fetch the cached bundle via Palette.V2().
 type V2Styles struct {
-	// Status bar pills & segments
+	// Unified pills (HUSH badge, state pills, model pill share one geometry;
+	// model pill is the quietest, using the Chrome fill).
 	PillAccent  lipgloss.Style
+	PillRunning lipgloss.Style
 	PillIdle    lipgloss.Style
 	PillSuccess lipgloss.Style
 	PillWarning lipgloss.Style
@@ -63,13 +66,9 @@ type V2Styles struct {
 	MutedTopRight    string
 	MutedBottomLeft  string
 	MutedBottomRight string
+	RailDividerGlyph string
 	FocusHorizInk    RoleInk
 	MutedHorizInk    RoleInk
-
-	// Precomputed surface inks (empty when Fills is off)
-	StatusStripInk string
-	HeaderBarInk   string
-	ModalBarInk    string
 }
 
 // V2 returns the cached Lip Gloss v2 style bundle for the palette's current
@@ -88,43 +87,30 @@ func (p *Palette) V2() *V2Styles {
 	return s
 }
 
-// roleColor maps a resolved Palette role to a Lip Gloss color.Color while
-// honoring Hush's terminal-palette-first and truecolor rules:
-// - Normal and Control stay unset (terminal default fg) unless custom RGB is active.
-// - ANSI-slotted roles use lipgloss.ANSIColor(slot) when not custom/truecolor.
-// - Custom RGB is emitted only when TrueColor is enabled and !NoColor.
 func (p *Palette) roleColor(role Role) color.Color {
 	if p == nil || p.NoColor {
 		return nil
 	}
-	allowRGB := p.TrueColor && !p.NoColor
-	res := p.Roles[role]
-	def := RoleDefs[role]
-	if allowRGB && res.RGB != nil {
-		if res.Custom || p.SemanticTheme || role == RoleQuiet || role == RoleStrong {
-			if role == RoleStrong && res.Ink.Start == def.Terminal.Start {
-				return nil
-			}
-			return res.RGB
-		}
+	profile := p.EffectiveProfile()
+	if profile == colorprofile.Ascii || profile == colorprofile.NoTTY {
+		return nil
 	}
-	if def.AnsiSlot != 0 {
-		return lipgloss.ANSIColor(def.AnsiSlot)
-	}
-	if role == RoleQuiet && !allowRGB && res.Ink.Start == "\x1b[90m" {
-		return lipgloss.BrightBlack
-	}
-	return nil
+	return p.Roles[role].RGB
 }
 
 func buildV2Styles(p *Palette) *V2Styles {
 	s := &V2Styles{}
 	rounded := lipgloss.RoundedBorder()
+	profile := colorprofile.Ascii
+	if p != nil {
+		profile = p.EffectiveProfile()
+	}
 
-	if p == nil || p.NoColor {
+	if p == nil || p.NoColor || profile == colorprofile.Ascii || profile == colorprofile.NoTTY {
 		basePill := lipgloss.NewStyle().Padding(0, 1).Bold(true)
 		mutedPill := lipgloss.NewStyle().Padding(0, 1)
 		s.PillAccent = basePill
+		s.PillRunning = basePill
 		s.PillIdle = mutedPill
 		s.PillSuccess = basePill
 		s.PillWarning = basePill
@@ -171,43 +157,40 @@ func buildV2Styles(p *Palette) *V2Styles {
 		s.MutedTopRight = rounded.TopRight
 		s.MutedBottomLeft = rounded.BottomLeft
 		s.MutedBottomRight = rounded.BottomRight
+		s.RailDividerGlyph = rounded.Left
 		return s
 	}
 
 	accent := p.roleColor(RoleAccent)
+	running := p.roleColor(RoleRunning)
 	success := p.roleColor(RoleSuccess)
 	warning := p.roleColor(RoleWarning)
 	errCol := p.roleColor(RoleError)
-	normal := p.roleColor(RoleNormal)
-	strong := p.roleColor(RoleStrong)
-	quiet := p.roleColor(RoleQuiet)
-	control := p.roleColor(RoleControl)
+	primary := p.roleColor(RoleNormal)
+	heading := p.roleColor(RoleStrong)
+	secondary := p.roleColor(RoleSecondary)
+	dim := p.roleColor(RoleQuiet)
+	faint := p.roleColor(RoleFaint)
 
-	// Truecolor RGB swatches for solid pill backgrounds when Fills are enabled.
-	fills := p.Fills && p.TrueColor
-	accentRGB := p.Swatch(RoleAccent)
-	successRGB := p.Swatch(RoleSuccess)
-	warningRGB := p.Swatch(RoleWarning)
-	errRGB := p.Swatch(RoleError)
+	fills := p.Fills
+	chromeBg := p.Chrome
+	highlightBg := p.Highlight
 
-	softBg := p.Soft
-	keyBg := p.Key
-	if keyBg == nil {
-		keyBg = softBg
-	}
-	selectedBg := p.Selected
-	if selectedBg == nil {
-		selectedBg = keyBg
-	}
-
-	// Solid pill uses pure black/white contrastEndpoint (always >= 4.58:1 on sRGB)
-	// and falls back to foreground-only styling when fills are off or contrast fails.
-	makeSolidPill := func(bgRGB color.Color, fgFallback color.Color, padX int) lipgloss.Style {
+	// Shared pill helper: all pills share Padding(0, padX) geometry.
+	// Solid pills use pure black/white contrastEndpoint (>= 4.58:1 on sRGB),
+	// degraded cleanly via lipgloss.Complete(profile) for 256-color and ANSI.
+	complete := lipgloss.Complete(profile)
+	pillBlack := complete(lipgloss.Black, lipgloss.Color("16"), color.Black)
+	pillWhite := complete(lipgloss.BrightWhite, lipgloss.Color("231"), color.White)
+	makeSolidPill := func(bg color.Color, fgFallback color.Color, padX int) lipgloss.Style {
 		st := lipgloss.NewStyle().Padding(0, padX).Bold(true)
-		if fills && bgRGB != nil {
-			fg := contrastEndpoint(bgRGB)
-			if ContrastRatio(fg, bgRGB) >= MinTextContrast {
-				return st.Background(bgRGB).Foreground(fg)
+		if fills && bg != nil {
+			fg := pillBlack
+			if contrastEndpoint(bg) == color.White {
+				fg = pillWhite
+			}
+			if profile != colorprofile.TrueColor || ContrastRatio(contrastEndpoint(bg), bg) >= MinTextContrast {
+				return st.Background(bg).Foreground(fg)
 			}
 		}
 		if fgFallback != nil {
@@ -230,79 +213,67 @@ func buildV2Styles(p *Palette) *V2Styles {
 		return st
 	}
 
-	// Status bar pills
-	s.PillAccent = makeSolidPill(accentRGB, accent, 1)
-	s.PillSuccess = makeSolidPill(successRGB, success, 1)
-	s.PillWarning = makeSolidPill(warningRGB, warning, 1)
-	s.PillError = makeSolidPill(errRGB, errCol, 1)
-	s.PillIdle = makeSoftPill(keyBg, control, true, 1)
-	s.PillMuted = makeSoftPill(keyBg, normal, false, 1)
-	s.PillMeta = makeSoftPill(selectedBg, strong, false, 1)
-	if fills {
-		s.StatusStripInk = p.SoftInk
-		s.HeaderBarInk = p.RailSurfaceInk
-		if s.HeaderBarInk == "" {
-			s.HeaderBarInk = p.SoftInk
-		}
-		s.ModalBarInk = p.PanelInk
-		if s.ModalBarInk == "" {
-			s.ModalBarInk = p.SoftInk
-		}
-	}
+	// Unified pills (HUSH, THINKING, RUNNING, model pill share one geometry;
+	// quiet pills use the Chrome surface so no extra grey tones are introduced).
+	s.BrandBadge = makeSolidPill(accent, accent, 1)
+	s.PillAccent = makeSolidPill(accent, accent, 1)
+	s.PillRunning = makeSolidPill(running, running, 1)
+	s.PillSuccess = makeSolidPill(success, success, 1)
+	s.PillWarning = makeSolidPill(warning, warning, 1)
+	s.PillError = makeSolidPill(errCol, errCol, 1)
+	s.PillIdle = makeSoftPill(chromeBg, secondary, true, 1)
+	s.PillMuted = makeSoftPill(chromeBg, secondary, false, 1)
+	s.PillMeta = makeSoftPill(chromeBg, dim, false, 1) // quietest pill
 
-	// Brand & header chrome
-	s.BrandBadge = makeSolidPill(accentRGB, accent, 1)
+	// Header title: Primary + bold
 	s.HeaderTitle = lipgloss.NewStyle().Bold(true)
-	if strong != nil {
-		s.HeaderTitle = s.HeaderTitle.Foreground(strong)
+	if heading != nil {
+		s.HeaderTitle = s.HeaderTitle.Foreground(heading)
 	}
 
-	// Centered modal dialogs & pill buttons.
-	// Note: ModalBox intentionally omits .Background(...) because nested Render()
-	// calls emit \x1b[m]; paintModalSurface applies theme.Surface(line, ModalBarInk)
-	// per line so fills stay unbroken across resets.
+	// Centered modal dialogs & pill buttons (background painted via Palette.PaintChrome)
 	s.ModalBox = lipgloss.NewStyle().Border(rounded).Padding(1, 2)
 	if accent != nil {
 		s.ModalBox = s.ModalBox.BorderForeground(accent)
 	}
 	s.ModalTitle = lipgloss.NewStyle().Bold(true)
-	if strong != nil {
-		s.ModalTitle = s.ModalTitle.Foreground(strong)
+	if heading != nil {
+		s.ModalTitle = s.ModalTitle.Foreground(heading)
 	}
 	s.ModalBody = lipgloss.NewStyle()
-	if normal != nil {
-		s.ModalBody = s.ModalBody.Foreground(normal)
+	if primary != nil {
+		s.ModalBody = s.ModalBody.Foreground(primary)
 	}
 	s.ModalMuted = lipgloss.NewStyle()
-	if quiet != nil {
-		s.ModalMuted = s.ModalMuted.Foreground(quiet)
+	if dim != nil {
+		s.ModalMuted = s.ModalMuted.Foreground(dim)
 	}
 
-	s.ButtonPrimary = makeSolidPill(accentRGB, accent, 2)
-	s.ButtonWarning = makeSolidPill(warningRGB, warning, 2)
-	s.ButtonSuccess = makeSolidPill(successRGB, success, 2)
-	s.ButtonSecondary = makeSoftPill(keyBg, control, false, 2)
+	s.ButtonPrimary = makeSolidPill(accent, accent, 2)
+	s.ButtonWarning = makeSolidPill(warning, warning, 2)
+	s.ButtonSuccess = makeSolidPill(success, success, 2)
+	s.ButtonSecondary = makeSoftPill(highlightBg, secondary, false, 2)
 
-	// Structured panels, overlays & precomputed table styles (no per-cell .Align allocs)
+	// Structured panels, overlays & precomputed table styles
 	s.PanelTitle = lipgloss.NewStyle().Bold(true)
-	if strong != nil {
-		s.PanelTitle = s.PanelTitle.Foreground(strong)
+	if heading != nil {
+		s.PanelTitle = s.PanelTitle.Foreground(heading)
 	}
-	s.BadgeCount = makeSoftPill(keyBg, quiet, false, 1)
+	s.BadgeCount = makeSoftPill(chromeBg, dim, false, 1)
 
 	s.TableHeader = lipgloss.NewStyle().Bold(true).Padding(0, 1)
-	if quiet != nil {
-		s.TableHeader = s.TableHeader.Foreground(quiet)
+	if secondary != nil {
+		s.TableHeader = s.TableHeader.Foreground(secondary)
 	}
 	s.TableHeaderRight = s.TableHeader.Align(lipgloss.Right)
 
 	s.TableCell = lipgloss.NewStyle().Padding(0, 1)
-	if normal != nil {
-		s.TableCell = s.TableCell.Foreground(normal)
+	if primary != nil {
+		s.TableCell = s.TableCell.Foreground(primary)
 	}
 	s.TableCellMuted = lipgloss.NewStyle().Padding(0, 1)
-	if quiet != nil {
-		s.TableCellMuted = s.TableCellMuted.Foreground(quiet)
+	if dim != nil {
+		s.TableCellMuted = s.TableCellMuted.Foreground(dim)
 	}
 	s.TableCellSuccess = lipgloss.NewStyle().Padding(0, 1)
 	if success != nil {
@@ -320,12 +291,12 @@ func buildV2Styles(p *Palette) *V2Styles {
 	}
 	s.TableCellErrorRight = s.TableCellError.Align(lipgloss.Right)
 
-	// Selected row uses focus fill (or reverse video when fills are off) without bolding whole rows.
+	// Selected row uses Highlight surface (or reverse video when fills off), never bolding whole rows.
 	s.TableSelected = lipgloss.NewStyle().Padding(0, 1)
-	if fills && selectedBg != nil {
-		s.TableSelected = s.TableSelected.Background(selectedBg)
-		if normal != nil {
-			s.TableSelected = s.TableSelected.Foreground(normal)
+	if fills && highlightBg != nil {
+		s.TableSelected = s.TableSelected.Background(highlightBg)
+		if primary != nil {
+			s.TableSelected = s.TableSelected.Foreground(primary)
 		}
 	} else {
 		s.TableSelected = s.TableSelected.Reverse(true)
@@ -333,13 +304,13 @@ func buildV2Styles(p *Palette) *V2Styles {
 	s.TableSelectedRight = s.TableSelected.Align(lipgloss.Right)
 
 	s.TableBorder = lipgloss.NewStyle()
-	if quiet != nil {
-		s.TableBorder = s.TableBorder.Foreground(quiet)
+	if faint != nil {
+		s.TableBorder = s.TableBorder.Foreground(faint)
 	}
 
-	// Pre-rendered border glyphs via RoleInk so sides/corners match horizontal rules exactly.
+	// Pre-rendered border glyphs via RoleInk (Faint for muted decoration, Blue for focus).
 	s.FocusHorizInk = p.Roles[RoleAccent].Ink
-	s.MutedHorizInk = p.Roles[RoleQuiet].Ink
+	s.MutedHorizInk = p.Roles[RoleFaint].Ink
 	s.FocusLeftGlyph = s.FocusHorizInk.Paint(rounded.Left)
 	s.FocusRightGlyph = s.FocusHorizInk.Paint(rounded.Right)
 	s.FocusTopLeft = s.FocusHorizInk.Paint(rounded.TopLeft)
@@ -352,6 +323,10 @@ func buildV2Styles(p *Palette) *V2Styles {
 	s.MutedTopRight = s.MutedHorizInk.Paint(rounded.TopRight)
 	s.MutedBottomLeft = s.MutedHorizInk.Paint(rounded.BottomLeft)
 	s.MutedBottomRight = s.MutedHorizInk.Paint(rounded.BottomRight)
+	s.RailDividerGlyph = p.RailDividerInk.Paint(rounded.Left)
+	if s.RailDividerGlyph == "" {
+		s.RailDividerGlyph = s.MutedLeftGlyph
+	}
 
 	return s
 }

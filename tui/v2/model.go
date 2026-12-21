@@ -67,7 +67,7 @@ const (
 	MainAgentLog
 )
 
-// FillMode controls background surface fills (auto, on, off).
+// FillMode controls background surface fills; auto follows the terminal preference.
 type FillMode = theme.FillMode
 
 const (
@@ -87,6 +87,9 @@ type Options struct {
 	PlusSelectedOnly          bool   // show "+" new-thread affordance only on the selected rail row
 	AutoOpenRunningSections   bool   // auto-open Plans/Agents rail sections when one starts running
 	StripPlanAlways           bool   // show an open plan on narrow strip line 2 even when none is running
+	NotifyOnAttention         bool   // emit OSC 9 / bell when an `open` thread transitions to ⏎ or ✓ while unfocused (off by default)
+	DisableSpinner            bool   // disable ~2 fps rotating running glyphs (◐ ◓ ◑ ◒) in rail & status bar
+	StatusInComposerBorder    bool   // optional (off by default): draw status line inside the composer box's top border
 	ImageMode                 string // "auto" (default), "kitty", "blocks", or "none"
 	NoSaveTheme               bool   // skip writing ~/.hush/theme and ~/.hush/fills (used in tests)
 	WorkspaceTrust            *WorkspaceTrustOptions
@@ -108,6 +111,7 @@ type Model struct {
 	layout   LayoutMode
 	focus    FocusZone
 	mainMode MainMode
+	focused  bool // terminal focus reported by Bubble Tea (tea.FocusMsg / tea.BlurMsg)
 
 	palette     theme.Palette
 	activeTheme theme.NamedTheme
@@ -136,15 +140,22 @@ type Model struct {
 	now               time.Time
 
 	// Progressive directory pagination accumulator for current dirSeq.
-	dirAccRows []sdk.ThreadDirectoryRow
-	dirAccWS   []*sdk.ThreadWorkspace
+	dirRetryCount  int
+	dirRetryCancel context.CancelFunc
+	dirAccRows     []sdk.ThreadDirectoryRow
+	dirAccWS       []*sdk.ThreadWorkspace
 
 	// Cached dimmed background rows for the narrow-mode rail drawer.
 	dimCacheKey  compactDimCacheKey
 	dimCacheRows []string
 	dimCacheOK   bool
 
-	// Mouse drag text selection inside the main pane.
+	// Header and body geometry for rendering and input routing.
+	lastTopH   int
+	lastBodyH  int
+	headerHits []hitRegion
+
+	// Mouse drag text selection inside Band 2 (body-relative coordinates).
 	selection     paneSelection
 	lastMainLines []string
 
@@ -188,6 +199,7 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 	store.StripPlanAlways = opts.StripPlanAlways
 	rail := NewRailModel(rKeys)
 	rail.SetPlusSelectedOnly(opts.PlusSelectedOnly)
+	rail.disableSpinner = opts.DisableSpinner
 
 	useKitty := false
 	switch strings.ToLower(strings.TrimSpace(opts.ImageMode)) {
@@ -209,6 +221,7 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 		layout:         LayoutWide,
 		focus:          FocusComposer,
 		mainMode:       MainThread,
+		focused:        true,
 		palette:        pal,
 		activeTheme:    activeTheme,
 		fills:          fills,
@@ -227,6 +240,8 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 	if strings.EqualFold(strings.TrimSpace(opts.ImageMode), "none") {
 		m.threadView.SetHideImages(true)
 	}
+	m.threadView.disableSpinner = opts.DisableSpinner
+	m.threadView.statusInComposerBorder = opts.StatusInComposerBorder
 	m.applySize()
 	return m
 }
@@ -259,7 +274,7 @@ func v2EventFilter(model tea.Model, msg tea.Msg) tea.Msg {
 	case tea.MouseMotionMsg:
 		if m, ok := model.(*Model); ok && m.selection.dragging {
 			p := v.Mouse()
-			next := m.selection.clamp(p.X-m.mainPaneOriginX(), p.Y)
+			next := m.selection.clamp(p.X-m.mainPaneOriginX(), p.Y-m.lastTopH)
 			if next == m.selection.to {
 				return nil
 			}
@@ -400,9 +415,29 @@ func (m *Model) needsFastTick() bool {
 	return false
 }
 
+func (m *Model) hasRunningSpinner() bool {
+	if m.opts.DisableSpinner {
+		return false
+	}
+	if m.store.IsRunning() || m.store.LiveSubagentCount() > 0 {
+		return true
+	}
+	if _, running, _ := m.store.AttentionCounts(); running > 0 {
+		return true
+	}
+	if m.store.WorkspaceHasRunning(m.store.WorkspaceByID(m.store.ExpandedWorkspaceID)) {
+		return true
+	}
+	return m.store.RailPlans().RunningCount > 0
+}
+
 func (m *Model) scheduleNextTick() tea.Cmd {
 	m.tickGen++
 	gen := m.tickGen
+	if m.hasRunningSpinner() {
+		m.tickFast = true
+		return tea.Tick(500*time.Millisecond, func(t time.Time) tea.Msg { return tickMsg{gen: gen, now: t} })
+	}
 	if m.needsFastTick() {
 		m.tickFast = true
 		return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tickMsg{gen: gen, now: t} })
@@ -417,7 +452,7 @@ func (m *Model) scheduleNextTick() tea.Cmd {
 }
 
 func (m *Model) ensureFastTick() tea.Cmd {
-	if m.tickGen == 0 || m.tickFast || !m.needsFastTick() {
+	if m.tickGen == 0 || m.tickFast || (!m.needsFastTick() && !m.hasRunningSpinner()) {
 		return nil
 	}
 	return m.scheduleNextTick()
@@ -439,7 +474,41 @@ func (m *Model) helloCmd() tea.Cmd {
 	}
 }
 
+// Poll for about 15 seconds before falling back to the normal refresh.
+// This is independent of the page cap; indexing responses have no cursor.
+const maxDirectoryRetries = 18
+
+func (m *Model) retryDirectoryCmd() tea.Cmd {
+	if m.dirRetryCount >= maxDirectoryRetries {
+		return nil
+	}
+	delay := min(time.Second, 100*time.Millisecond<<m.dirRetryCount)
+	m.dirRetryCount++
+	seq := m.dirSeq
+	ctx, cancel := context.WithCancel(m.ctx)
+	m.dirRetryCancel = cancel
+	return func() tea.Msg {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-timer.C:
+			return dirRetryMsg{seq}
+		}
+	}
+}
+
 func (m *Model) loadDirectoryCmd() tea.Cmd {
+	m.dirRetryCount = 0
+	return m.startDirectoryListing()
+}
+
+func (m *Model) startDirectoryListing() tea.Cmd {
+	if m.dirRetryCancel != nil {
+		m.dirRetryCancel()
+		m.dirRetryCancel = nil
+	}
 	m.dirSeq++
 	m.dirAccRows = nil
 	m.dirAccWS = nil
@@ -474,6 +543,7 @@ func (m *Model) loadDirectoryPageCmd(seq uint64, pageNum int, cursor string) tea
 			threads:    page.Threads,
 			workspaces: ws,
 			nextCursor: next,
+			indexing:   page.Indexing,
 		}
 	}
 }
@@ -544,7 +614,14 @@ func (m *Model) switchThread(id sdk.ID) tea.Cmd {
 	if !m.now.IsZero() {
 		m.store.lastNow = m.now
 	}
+	prevID := m.store.ActiveThreadID
+	if prevID.Valid() && prevID != id {
+		m.threadView.SaveDraftFor(prevID)
+	}
 	m.store.SetActiveThread(id)
+	if prevID.Valid() && prevID != id {
+		m.threadView.RestoreDraftFor(id)
+	}
 	m.store.Notice = ""
 	m.rail.Sync(m.store)
 	m.rail.FocusActiveThread(id)
@@ -599,8 +676,7 @@ func (m *Model) closeSubViews() {
 	m.store.ActivePlanID = ""
 	m.store.ActivePlan = nil
 	m.store.ActivePlanErr = nil
-	m.store.PlanSubagentOwner = ""
-	m.store.PlanSubagents = nil
+	m.store.setPlanSubagentOwner("")
 	m.rail.SetActiveOverlay("", "")
 }
 
@@ -673,24 +749,20 @@ func (m *Model) startSubagentsWatch(threadID sdk.ID) tea.Cmd {
 }
 
 func (m *Model) syncPlanSubagentsWatch(plan *sdk.Plan) tea.Cmd {
-	if m.backend == nil || plan == nil || len(plan.Runs) == 0 {
-		m.planSubagentsFeed.stop()
-		m.store.PlanSubagentOwner = ""
-		m.store.PlanSubagents = nil
-		return nil
+	var runThread sdk.ID
+	if m.backend != nil && plan != nil && len(plan.Runs) > 0 {
+		runThread = plan.Runs[0].ThreadID
 	}
-	runThread := plan.Runs[0].ThreadID
 	if !runThread.Valid() || runThread == m.store.ActiveThreadID {
 		m.planSubagentsFeed.stop()
-		m.store.PlanSubagentOwner = ""
-		m.store.PlanSubagents = nil
+		m.store.setPlanSubagentOwner("")
 		return nil
 	}
 	if m.store.PlanSubagentOwner == runThread && m.planSubagentsFeed.ch != nil {
 		return nil
 	}
 	m.planSubagentsFeed.stop()
-	m.store.PlanSubagentOwner = runThread
+	m.store.setPlanSubagentOwner(runThread)
 	wctx, cancel := context.WithCancel(m.ctx)
 	tok := m.allocToken()
 	ch := m.backend.WatchSubagents(wctx, runThread)
@@ -1010,6 +1082,7 @@ func (m *Model) executeAction(id string) tea.Cmd {
 		m.closeSubViews()
 		m.mainMode = MainPlansList
 		m.plansList.Open("")
+		m.plansList.syncRows(m.store)
 		return m.setFocus(FocusComposer)
 	case "diff":
 		m.overlay.OpenDiff(m.store.GitDiff)
@@ -1055,7 +1128,7 @@ func (m *Model) executeAction(id string) tea.Cmd {
 		}
 		m.store.Notice = "Creating thread…"
 		m.store.NoticeRole = theme.RoleQuiet
-		return m.createThreadCmd(wsID, cwd, "")
+		return m.createThreadCmd(m.store.newThreadRequest(wsID, cwd), nil)
 	case "details":
 		next := !m.threadView.ShowReasoning()
 		m.detailsOverridden = true
@@ -1130,7 +1203,11 @@ func (m *Model) startIntroWatch(scope sdk.IntroScope) tea.Cmd {
 	)
 }
 
-func (m *Model) createThreadCmd(wsID, cwd, autoSubmit string) tea.Cmd {
+func (m *Model) createThreadCmd(req CreateThreadMsg, autoSubmit *SubmitPromptMsg) tea.Cmd {
+	if req.selectionSeq == 0 {
+		req = m.store.newThreadRequest(req.WorkspaceID, req.CWD)
+	}
+	wsID, cwd := req.WorkspaceID, req.CWD
 	b := m.backend
 	ctx := m.ctx
 	if cwd == "" {
@@ -1149,7 +1226,7 @@ func (m *Model) createThreadCmd(wsID, cwd, autoSubmit string) tea.Cmd {
 			// Fallback to core thread.new if threadDirectory:2 is unavailable.
 			th, err2 := b.NewThread(ctx, sdk.NewThread{CWD: cwd})
 			if err2 != nil {
-				return threadCreatedMsg{workspaceID: wsID, cwd: cwd, err: err}
+				return threadCreatedMsg{selectionSeq: req.selectionSeq, err: err}
 			}
 			row = sdk.ThreadDirectoryRow{
 				ID:       th.ID,
@@ -1157,7 +1234,7 @@ func (m *Model) createThreadCmd(wsID, cwd, autoSubmit string) tea.Cmd {
 				Checkout: &sdk.ThreadCheckout{Kind: "shared", CWD: cwd},
 			}
 		}
-		return threadCreatedMsg{row: row, workspaceID: wsID, cwd: cwd, autoSubmit: autoSubmit}
+		return threadCreatedMsg{selectionSeq: req.selectionSeq, row: row, workspaceID: wsID, cwd: cwd, autoSubmit: autoSubmit}
 	}
 }
 
@@ -1184,22 +1261,22 @@ func (m *Model) submitCmd(threadID sdk.ID, prompt string, followUp bool, images 
 	}
 }
 
-func (m *Model) loadPastedImageCmd(path string) tea.Cmd {
+func (m *Model) loadPastedImageCmd(threadID sdk.ID, path string) tea.Cmd {
 	return func() tea.Msg {
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return stagedImageLoadedMsg{err: err}
+			return stagedImageLoadedMsg{threadID: threadID, err: err}
 		}
 		if len(data) == 0 || len(data) > sdk.MaxImageBytes {
-			return stagedImageLoadedMsg{err: fmt.Errorf("image exceeds %d MiB limit", sdk.MaxImageBytes>>20)}
+			return stagedImageLoadedMsg{threadID: threadID, err: fmt.Errorf("image exceeds %d MiB limit", sdk.MaxImageBytes>>20)}
 		}
 		mime := http.DetectContentType(data)
 		switch mime {
 		case "image/png", "image/jpeg", "image/gif", "image/webp":
 		default:
-			return stagedImageLoadedMsg{err: fmt.Errorf("unsupported image format %s", mime)}
+			return stagedImageLoadedMsg{threadID: threadID, err: fmt.Errorf("unsupported image format %s", mime)}
 		}
-		return stagedImageLoadedMsg{
+		return stagedImageLoadedMsg{threadID: threadID,
 			label: filepath.Base(path),
 			img:   sdk.Image{MIMEType: mime, Data: data},
 		}
@@ -1217,33 +1294,45 @@ func (m *Model) abortCmd(threadID sdk.ID) tea.Cmd {
 	}
 }
 
+// The rail and the main pane share all rows below the header. In narrow
+// mode a running plan or worker can change header height without a resize.
 func (m *Model) applySize() {
 	m.layout = LayoutForWidth(m.width)
-	mainW := m.mainWidth()
-	m.threadView.SetSize(mainW, m.height)
-	railH := m.height
-	if m.layout != LayoutWide {
-		railH = max(1, m.height-min(2, max(0, m.height-1)))
+	top := 1
+	if m.mainMode == MainThread {
+		top = m.threadView.HeaderBandHeight(m.store, m.layout)
 	}
-	m.rail.SetHeight(railH)
+	top = min(top, max(0, m.height))
+	body := max(0, m.height-top)
+	width := m.mainWidth()
+	if top == m.lastTopH && body == m.lastBodyH && width == m.threadView.width {
+		return
+	}
+	m.lastTopH, m.lastBodyH = top, body
+	m.threadView.SetSize(width, body)
+	m.rail.SetHeight(max(1, body))
+}
+
+func (m *Model) railWidth() int {
+	return RailWidthFor(m.width)
 }
 
 func (m *Model) mainWidth() int {
 	if m.layout == LayoutWide {
-		return max(1, m.width-RailWidth-1)
+		return max(1, m.width-m.railWidth()-1)
 	}
 	return max(1, m.width)
 }
 
 func (m *Model) visibleRailWidth() int {
 	if m.layout == LayoutWide {
-		return RailWidth
+		return m.railWidth()
 	}
 	if m.focus == FocusRail {
 		if m.layout == LayoutTiny {
 			return m.width
 		}
-		return min(RailWidth, m.width)
+		return min(m.railWidth(), m.width)
 	}
 	return 0
 }
@@ -1332,6 +1421,13 @@ func (m *Model) jumpAdjacentWorkspace(delta int) tea.Cmd {
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.layout == LayoutNarrow {
+		defer m.applySize()
+	}
+	if m.selection.selected && m.mainMode == MainThread && m.selection.frameRev != m.threadView.FrameRev() {
+		m.selection = paneSelection{}
+	}
+
 	// 1. Terminal color / OSC messages.
 	if handled, cmd := m.palette.HandleTerminalMsg(msg, m.activeTheme, m.fills); handled {
 		m.threadView.SyncTheme(&m.palette)
@@ -1339,6 +1435,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	switch msg := msg.(type) {
+	case tea.FocusMsg:
+		m.focused = true
+		return m, nil
+
+	case tea.BlurMsg:
+		m.focused = false
+		return m, nil
+
 	case tea.WindowSizeMsg:
 		m.selection = paneSelection{}
 		m.overlay.archiveVisible = false
@@ -1374,9 +1478,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.store.ApplyHello(msg.hello, msg.err)
 		return m, nil
 
+	case dirRetryMsg:
+		if msg.seq != m.dirSeq || m.dirRetryCancel == nil {
+			return m, nil
+		}
+		return m, m.startDirectoryListing()
+
 	case dirLoadedMsg:
 		if msg.seq != m.dirSeq {
 			return m, nil
+		}
+		if msg.err != nil || !msg.indexing {
+			m.dirRetryCount = 0
+			if m.store.Notice == "Indexing threads…" {
+				m.store.Notice = ""
+			}
 		}
 		if msg.err != nil {
 			if len(m.dirAccRows) == 0 {
@@ -1385,42 +1501,51 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		var cmds []tea.Cmd
+		if msg.indexing {
+			retry := m.retryDirectoryCmd()
+			// Keep the last complete listing during a background reindex. At
+			// startup, show and watch the available rows without picking one.
+			if m.store.initialDirLoaded {
+				return m, retry
+			}
+			if !m.store.ActiveThreadID.Valid() && m.store.Notice == "" {
+				m.store.Notice, m.store.NoticeRole = "Indexing threads…", theme.RoleQuiet
+			}
+			cmds = append(cmds, retry)
+		}
 		if msg.page <= 1 {
-			m.dirAccRows = append([]sdk.ThreadDirectoryRow(nil), msg.threads...)
-			m.dirAccWS = append([]*sdk.ThreadWorkspace(nil), msg.workspaces...)
+			m.dirAccRows = slices.Clone(msg.threads)
+			m.dirAccWS = slices.Clone(msg.workspaces)
 		} else {
 			m.dirAccRows = append(m.dirAccRows, msg.threads...)
 			m.dirAccWS = append(m.dirAccWS, msg.workspaces...)
 		}
-		m.store.ApplyDirectory(m.dirAccRows, m.dirAccWS, m.now)
+		prevOpen := m.snapshotOpenAttention()
+		m.store.applyDirectory(m.dirAccRows, m.dirAccWS, m.now, msg.indexing)
 		m.rail.SyncPreserveScroll(m.store)
-		var cmds []tea.Cmd
-		if !m.store.ActiveThreadID.Valid() {
-			if id := m.store.DefaultThreadChoice(); id.Valid() {
-				cmds = append(cmds, m.switchThread(id))
-			} else {
-				cmds = append(cmds, m.syncDirectoryWatch())
-			}
+		cmds = append(cmds, m.notifyOpenTransition(prevOpen))
+		var initial sdk.ID
+		if !msg.indexing && m.store.selectionSeq == 0 && !m.store.ActiveThreadID.Valid() && m.threadView.ComposerEmpty() {
+			initial = m.store.DefaultThreadChoice()
+		}
+		if initial.Valid() {
+			cmds = append(cmds, m.switchThread(initial))
 		} else {
-			cmds = append(cmds, m.syncDirectoryWatch())
+			cmds = append(cmds, m.syncDirectoryWatch(), m.syncWorkspaceTrust())
 		}
-		if trustCmd := m.syncWorkspaceTrust(); trustCmd != nil {
-			cmds = append(cmds, trustCmd)
-		}
-		if msg.nextCursor != "" && msg.page > 0 && msg.page < 5 {
+		if !msg.indexing && msg.nextCursor != "" && msg.page > 0 && msg.page < 5 {
 			cmds = append(cmds, m.loadDirectoryPageCmd(msg.seq, msg.page+1, msg.nextCursor))
 		}
-		if tCmd := m.ensureFastTick(); tCmd != nil {
-			cmds = append(cmds, tCmd)
-		}
-		return m, tea.Batch(cmds...)
+		return m, tea.Batch(append(cmds, m.ensureFastTick())...)
 
 	case dirWatchMsg:
 		if msg.token != m.dirWatch.token {
 			return m, nil
 		}
-		var refresh tea.Cmd
+		var refresh, notify tea.Cmd
 		if msg.update.Err == nil {
+			prevOpen := m.snapshotOpenAttention()
 			// A queued report can predate our write. Rebuild the lease when
 			// the reply arrives rather than applying it to the target mid-write.
 			report := msg.update.Report
@@ -1433,12 +1558,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				refresh = m.loadDirectoryCmd()
 			}
 			m.rail.SyncPreserveScroll(m.store)
+			notify = m.notifyOpenTransition(prevOpen)
 		}
 		next := nextFromChan(m.ctx, msg.token, m.dirWatch.ch,
 			func(t uint64, u sdk.ThreadDirectoryUpdate) tea.Msg { return dirWatchMsg{token: t, update: u} },
 			func(t uint64) tea.Msg { return dirWatchClosedMsg{token: t} },
 		)
-		return m, tea.Batch(next, refresh)
+		return m, tea.Batch(next, refresh, notify, m.ensureFastTick())
 
 	case dirWatchClosedMsg:
 		if msg.token == m.dirWatch.token {
@@ -1454,7 +1580,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.update.Err != nil {
 			m.store.ConnectErr = text.OneLine(msg.update.Err.Error())
 		} else {
+			prevOpen := m.snapshotOpenAttention()
 			if m.store.ApplySnapshot(msg.update.Snapshot, m.now) {
+				cmds = append(cmds, m.notifyOpenTransition(prevOpen))
 				m.rail.SyncPreserveScroll(m.store)
 			}
 			if tCmd := m.ensureFastTick(); tCmd != nil {
@@ -1517,9 +1645,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case PasteImagePathMsg:
-		return m, m.loadPastedImageCmd(msg.Path)
+		if msg.ThreadID != m.store.ActiveThreadID {
+			return m, nil
+		}
+		return m, m.loadPastedImageCmd(msg.ThreadID, msg.Path)
 
 	case stagedImageLoadedMsg:
+		if msg.threadID != m.store.ActiveThreadID {
+			return m, nil
+		}
 		if msg.err != nil {
 			m.store.Notice = "Image: " + text.OneLine(msg.err.Error())
 			m.store.NoticeRole = theme.RoleWarning
@@ -1579,7 +1713,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		var cmds []tea.Cmd
 		if msg.update.Err == nil {
+			prevOpen := m.snapshotOpenAttention()
 			m.store.ApplyIntro(msg.update.Report)
+			cmds = append(cmds, m.notifyOpenTransition(prevOpen))
 			m.rail.SyncPreserveScroll(m.store)
 			if tCmd := m.ensureFastTick(); tCmd != nil {
 				cmds = append(cmds, tCmd)
@@ -1598,19 +1734,26 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case threadCreatedMsg:
+		current := msg.selectionSeq == m.store.selectionSeq
 		if msg.err != nil {
+			if !current {
+				return m, nil
+			}
 			m.store.Notice = "New thread failed: " + text.OneLine(msg.err.Error())
 			m.store.NoticeRole = theme.RoleError
 			return m, nil
 		}
 		m.store.AddCreatedThread(msg.row, msg.workspaceID, msg.cwd)
-		cmds := []tea.Cmd{
-			m.switchThread(msg.row.ID),
-			m.setFocus(FocusComposer),
-			m.loadDirectoryCmd(),
+		// A later selection owns the UI, but the original prompt (if any)
+		// still belongs to the thread the backend just created.
+		cmds := []tea.Cmd{m.loadDirectoryCmd()}
+		if current {
+			cmds = append(cmds, m.switchThread(msg.row.ID), m.setFocus(FocusComposer))
+		} else {
+			m.rail.SyncPreserveScroll(m.store)
 		}
-		if msg.autoSubmit != "" {
-			cmds = append(cmds, m.submitCmd(msg.row.ID, msg.autoSubmit, false, nil))
+		if prompt := msg.autoSubmit; prompt != nil {
+			cmds = append(cmds, m.submitCmd(msg.row.ID, prompt.Text, prompt.FollowUp, prompt.Images))
 		}
 		return m, tea.Batch(cmds...)
 
@@ -1621,6 +1764,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.receiveWorkspaceTrust(msg)
 
 	case submitResultMsg:
+		if msg.threadID != m.store.ActiveThreadID {
+			return m, nil
+		}
 		if msg.err != nil {
 			m.store.Notice = "Submit failed: " + text.OneLine(msg.err.Error())
 			m.store.NoticeRole = theme.RoleError
@@ -1630,6 +1776,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case abortResultMsg:
+		if msg.threadID != m.store.ActiveThreadID {
+			return m, nil
+		}
 		if msg.err != nil {
 			m.store.Notice = "Stop failed: " + text.OneLine(msg.err.Error())
 			m.store.NoticeRole = theme.RoleWarning
@@ -1643,11 +1792,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.store.ApplyPlans(msg.update)
+		if m.mainMode == MainPlansList {
+			m.plansList.syncRows(m.store)
+		}
 		m.rail.SyncPreserveScroll(m.store)
-		return m, nextFromChan(m.ctx, msg.token, m.plansFeed.ch,
+		return m, tea.Batch(m.ensureFastTick(), nextFromChan(m.ctx, msg.token, m.plansFeed.ch,
 			func(t uint64, u sdk.PlanListUpdate) tea.Msg { return plansListMsg{token: t, update: u} },
 			func(t uint64) tea.Msg { return plansListClosedMsg{token: t} },
-		)
+		))
 
 	case plansListClosedMsg:
 		if msg.token == m.plansFeed.token {
@@ -1659,7 +1811,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.token != m.planFeed.token {
 			return m, nil
 		}
+		first := m.store.ActivePlan == nil
 		m.store.ApplyPlanDetail(msg.planID, msg.update)
+		if first {
+			m.planView.focusRunningStep(m.store.ActivePlan)
+		}
 		m.planView.SyncPlan(m.store.ActivePlan)
 		cmds := []tea.Cmd{
 			nextFromChan(m.ctx, msg.token, m.planFeed.ch,
@@ -1725,12 +1881,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.store.ApplySubagents(msg.threadID, msg.update, m.now)
 		m.rail.SyncPreserveScroll(m.store)
-		return m, nextFromChan(m.ctx, msg.token, m.subagentsFeed.ch,
+		return m, tea.Batch(m.ensureFastTick(), nextFromChan(m.ctx, msg.token, m.subagentsFeed.ch,
 			func(t uint64, u sdk.SubagentUpdate) tea.Msg {
 				return subagentsMsg{token: t, threadID: msg.threadID, update: u}
 			},
 			func(t uint64) tea.Msg { return subagentsClosedMsg{token: t} },
-		)
+		))
 
 	case subagentsClosedMsg:
 		if msg.token == m.subagentsFeed.token {
@@ -1931,6 +2087,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.closeSubViews()
 		m.mainMode = MainPlansList
 		m.plansList.Open(msg.FromRailKey)
+		m.plansList.syncRows(m.store)
 		return m, m.setFocus(FocusComposer)
 
 	case OpenAgentLogMsg:
@@ -1974,21 +2131,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.togglePlanCloseCmd(msg.PlanID, msg.Closed)
 
 	case CreateThreadMsg:
-		m.store.Notice = "Creating thread…"
-		m.store.NoticeRole = theme.RoleQuiet
-		return m, m.createThreadCmd(msg.WorkspaceID, msg.CWD, "")
+		if msg.selectionSeq == 0 || msg.selectionSeq == m.store.selectionSeq {
+			m.store.Notice = "Creating thread…"
+			m.store.NoticeRole = theme.RoleQuiet
+		}
+		return m, m.createThreadCmd(msg, nil)
 
 	case SubmitPromptMsg:
-		m.store.Notice = ""
-		if !m.store.ActiveThreadID.Valid() {
-			ws := m.rail.SelectedWorkspace(m.store)
-			wsID, cwd := "", m.opts.CWD
-			if ws != nil {
-				wsID, cwd = ws.ID, ws.CWD
-			}
-			return m, m.createThreadCmd(wsID, cwd, msg.Text)
+		if msg.ThreadID == m.store.ActiveThreadID {
+			m.store.Notice = ""
 		}
-		return m, m.submitCmd(m.store.ActiveThreadID, msg.Text, msg.FollowUp, msg.Images)
+		if !msg.ThreadID.Valid() {
+			return m, m.createThreadCmd(msg.newThread, &msg)
+		}
+		return m, m.submitCmd(msg.ThreadID, msg.Text, msg.FollowUp, msg.Images)
 
 	case SlashCommandMsg:
 		switch msg.Command {
@@ -2036,8 +2192,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case AbortThreadMsg:
-		if m.store.ActiveThreadID.Valid() {
-			return m, m.abortCmd(m.store.ActiveThreadID)
+		if msg.ThreadID.Valid() {
+			return m, m.abortCmd(msg.ThreadID)
 		}
 		return m, nil
 
@@ -2048,13 +2204,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	// Mouse routing: rail column scrolls & clicks independently of focus zone.
+	// Mouse routing: Band 2 (body) only for wheel scrolling; Band 1/2/3 for clicks.
 	case tea.MouseWheelMsg:
 		m.selection = paneSelection{}
 		if m.overlay.Kind() == OverlayThreadArchive || m.overlay.Kind() == OverlayWorkspaceTrust {
 			return m, nil
 		}
 		mouse := msg.Mouse()
+		if mouse.Y < m.lastTopH || mouse.Y >= m.lastTopH+m.lastBodyH {
+			return m, nil
+		}
+		bodyY := mouse.Y - m.lastTopH
 		railW := m.visibleRailWidth()
 		if railW > 0 && mouse.X < railW {
 			if mouse.Button == tea.MouseWheelUp || mouse.Button == tea.MouseWheelDown {
@@ -2062,7 +2222,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if mouse.Button == tea.MouseWheelUp {
 					delta = -3
 				}
-				m.rail.ScrollByAt(delta, mouse.Y)
+				m.rail.ScrollByAt(delta, bodyY)
 			}
 			return m, nil
 		}
@@ -2097,7 +2257,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		mouse := msg.Mouse()
-		m.selection.to = m.selection.clamp(mouse.X-m.mainPaneOriginX(), mouse.Y)
+		m.selection.to = m.selection.clamp(mouse.X-m.mainPaneOriginX(), mouse.Y-m.lastTopH)
 		return m, nil
 
 	case tea.MouseReleaseMsg:
@@ -2110,7 +2270,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.selection.dragging = false
-		m.selection.to = m.selection.clamp(mouse.X-m.mainPaneOriginX(), mouse.Y)
+		m.selection.to = m.selection.clamp(mouse.X-m.mainPaneOriginX(), mouse.Y-m.lastTopH)
 		if m.selection.from != m.selection.to {
 			m.selection.selected = true
 			if picked := m.pickedSelection(); strings.TrimSpace(picked) != "" {
@@ -2129,9 +2289,23 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.showHelp = false
 			return m, nil
 		}
+		// 1. Band 1 (full-width header) hit-testing.
+		if mouse.Y < m.lastTopH {
+			for _, hr := range m.headerHits {
+				if mouse.Y == hr.y && mouse.X >= hr.startX && mouse.X < hr.endX {
+					return m, m.threadView.DispatchHitAction(hr)
+				}
+			}
+			return m, nil
+		}
+		if mouse.Y >= m.height {
+			return m, nil
+		}
+		// Body clicks use pane-relative coordinates.
+		bodyY := mouse.Y - m.lastTopH
 		railW := m.visibleRailWidth()
 		if railW > 0 && mouse.X < railW {
-			intent := m.rail.handleClickIntent(mouse.X, mouse.Y, railW, m.store)
+			intent := m.rail.handleClickIntent(mouse.X, bodyY, railW, m.store)
 			return m.dispatchRailIntent(intent)
 		}
 		if m.focus == FocusRail {
@@ -2142,8 +2316,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		startDrag := func() {
-			if rect, ok := m.selectableRectAt(localX, mouse.Y); ok {
-				c := selCell{x: localX, y: mouse.Y}
+			if rect, ok := m.selectableRectAt(localX, bodyY); ok {
+				c := selCell{x: localX, y: bodyY}
 				m.selection = paneSelection{
 					from: c, to: c, dragging: true,
 					rect:     rect,
@@ -2153,7 +2327,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.overlay.Active() {
 			var cmd tea.Cmd
-			m.overlay, cmd = m.overlay.HandleClick(mouse.Y, m.store, &m.palette)
+			m.overlay, cmd = m.overlay.HandleClick(bodyY, m.store, &m.palette)
 			if cmd == nil {
 				startDrag()
 			}
@@ -2161,20 +2335,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.mainMode == MainPlansList {
 			var cmd tea.Cmd
-			m.plansList, cmd = m.plansList.HandleClick(mouse.Y, m.store)
+			m.plansList, cmd = m.plansList.HandleClick(bodyY, m.store)
 			return m, cmd
 		}
 		if m.mainMode == MainPlan {
 			prevCursor := m.planView.stepCursor
 			var cmd tea.Cmd
-			m.planView, cmd = m.planView.HandleClick(localX, mouse.Y, m.store)
+			m.planView, cmd = m.planView.HandleClick(localX, bodyY, m.store)
 			if cmd == nil && m.planView.stepCursor == prevCursor {
 				startDrag()
 			}
 			return m, cmd
 		}
 		if m.mainMode == MainThread {
-			if cmd := m.threadView.HandleClick(localX, mouse.Y, m.store); cmd != nil {
+			if cmd := m.threadView.HandleClick(localX, bodyY, m.store); cmd != nil {
 				return m, cmd
 			}
 			startDrag()
@@ -2308,14 +2482,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.executeAction("plans")
 		}
 		if key.Matches(msg, m.cKeys.NewThread) {
-			ws := m.rail.SelectedWorkspace(m.store)
-			wsID, cwd := "", m.opts.CWD
-			if ws != nil {
-				wsID, cwd = ws.ID, ws.CWD
-			}
-			m.store.Notice = "Creating thread…"
-			m.store.NoticeRole = theme.RoleQuiet
-			return m, m.createThreadCmd(wsID, cwd, "")
+			return m, m.executeAction("new")
 		}
 		if key.Matches(msg, m.cKeys.NextOpen) {
 			return m, m.jumpOpenThread(1)
@@ -2443,23 +2610,66 @@ func (m *Model) View() tea.View {
 	switch {
 	case m.width < MinCols || m.height < MinRows:
 		content = m.renderTooSmall()
-	case m.layout == LayoutWide:
-		content = m.renderWide()
 	default:
-		content = m.renderCompact()
+		content = m.renderFrame()
 	}
 	v := tea.NewView(content)
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
+	v.ReportFocus = true
+	v.WindowTitle = m.windowTitle()
 	if m.width >= MinCols && m.height >= MinRows && m.focus == FocusComposer && m.mainMode == MainThread &&
 		!m.overlay.Active() && !m.showHelp {
-		offsetX := 0
-		if m.layout == LayoutWide {
-			offsetX = RailWidth + 1
-		}
-		v.Cursor = m.threadView.ComposerCursor(m.store, offsetX)
+		v.Cursor = m.threadView.ComposerCursor(m.store, m.mainPaneOriginX(), m.lastTopH)
 	}
 	return v
+}
+
+// windowTitle formats the terminal/tmux title as "hush ⏎N ◐M" using counts from
+// `open` plus any other attention across non-archived threads.
+func (m *Model) windowTitle() string {
+	input, running, _ := m.store.TotalAttentionCounts()
+	var parts []string
+	parts = append(parts, "hush")
+	if input > 0 {
+		parts = append(parts, fmt.Sprintf("⏎%d", input))
+	}
+	if running > 0 {
+		parts = append(parts, fmt.Sprintf("◐%d", running))
+	}
+	return strings.Join(parts, " ")
+}
+
+func (m *Model) notifyOpenTransition(prev map[sdk.ID]AttentionKind) tea.Cmd {
+	if !m.opts.NotifyOnAttention || m.focused || os.Getenv("TERM_PROGRAM") == "rex" {
+		return nil
+	}
+	for _, o := range m.store.OpenThreads() {
+		if o.Attention != AttentionInput && o.Attention != AttentionUnread {
+			continue
+		}
+		if prev[o.ThreadID] == o.Attention {
+			continue
+		}
+		label := "finished"
+		if o.Attention == AttentionInput {
+			label = "waiting for input"
+		}
+		return tea.Raw("\x1b]9;" + text.OneLine(o.Title+" · "+label) + "\x07")
+	}
+	return nil
+}
+
+func (m *Model) snapshotOpenAttention() map[sdk.ID]AttentionKind {
+	if !m.opts.NotifyOnAttention || m.focused {
+		return nil
+	}
+	open := m.store.OpenThreads()
+	out := make(map[sdk.ID]AttentionKind, len(open))
+	for _, o := range open {
+		out[o.ThreadID] = o.Attention
+	}
+	return out
 }
 
 func (m *Model) renderTooSmall() string {
@@ -2467,7 +2677,7 @@ func (m *Model) renderTooSmall() string {
 	return m.palette.Ink(theme.RoleQuiet, msg)
 }
 
-func (m *Model) renderMainPane(width, height int, layout LayoutMode, focus FocusZone) []string {
+func (m *Model) renderMainBody(width, height int, layout LayoutMode, focus FocusZone) []string {
 	var lines []string
 	switch {
 	case m.overlay.Kind() == OverlayThreadArchive:
@@ -2477,143 +2687,163 @@ func (m *Model) renderMainPane(width, height int, layout LayoutMode, focus Focus
 	case m.overlay.Active():
 		lines = m.overlay.ViewLines(m.store, &m.palette, width, height)
 	case m.mainMode == MainPlan:
-		lines = m.planView.ViewLines(m.store, &m.palette, width, height, m.now)
+		lines = m.planView.ViewBodyLines(m.store, &m.palette, width, height, m.now)
 	case m.mainMode == MainPlansList:
-		lines = m.plansList.ViewLines(m.store, &m.palette, width, height)
+		lines = m.plansList.ViewBodyLines(m.store, &m.palette, width, height)
 	case m.mainMode == MainAgentLog:
-		lines = m.agentLog.ViewLines(m.store, &m.palette, width, height, m.now)
+		lines = m.agentLog.ViewBodyLines(m.store, &m.palette, width, height, m.now)
 	default:
-		lines = m.threadView.ViewLines(m.store, &m.palette, focus, m.now, layout)
+		lines = m.threadView.ViewBodyLines(m.store, &m.palette, focus, m.now, layout, width, height)
 	}
 	m.lastMainLines = lines
 	return lines
 }
 
-func (m *Model) renderWide() string {
-	railLines := m.rail.ViewLines(m.store, &m.palette, RailWidth, m.height, m.focus == FocusRail, false, m.now)
-	mainLines := m.renderMainPane(m.mainWidth(), m.height, LayoutWide, m.focus)
-	if m.selection.selected && m.mainMode == MainThread && !m.overlay.Active() && m.threadView.FrameRev() != m.selection.frameRev {
-		m.selection = paneSelection{}
-	}
-	if m.selection.active() {
-		mainLines = m.paintSelection(mainLines, m.mainWidth())
-	}
-	if m.showHelp {
-		mainLines = overlayBottom(mainLines, m.threadView.RenderFullHelp(&m.palette, m.focus, m.mainWidth()))
-	}
-
+// renderFrame composes a full-width header above the rail and main pane.
+func (m *Model) renderFrame() string {
+	topH, bodyH := m.lastTopH, m.lastBodyH
 	st := m.palette.V2()
-	div := st.MutedLeftGlyph
+	div := st.RailDividerGlyph
 	if m.focus == FocusRail {
 		div = st.FocusLeftGlyph
 	}
-	railBlank := text.Spaces(RailWidth)
-	mainBlank := text.Spaces(m.mainWidth())
-	est := m.height * (len(div) + 1)
-	for y := range m.height {
-		if y < len(railLines) {
-			est += len(railLines[y])
-		} else {
-			est += len(railBlank)
-		}
-		if y < len(mainLines) {
-			est += len(mainLines[y])
-		} else {
-			est += len(mainBlank)
+
+	mainW := m.mainWidth()
+	railW := 0
+	brand, prefix := "", ""
+	if m.layout == LayoutWide {
+		railW = m.railWidth()
+		brand = m.rail.RenderBrand(m.store, &m.palette, railW, false, m.now)
+		if m.mainMode != MainThread {
+			prefix = brand + m.palette.PaintChrome(div)
 		}
 	}
+	var headerLines []string
+	m.headerHits = m.headerHits[:0]
+	switch m.mainMode {
+	case MainPlan:
+		headerLines = []string{prefix + m.planView.RenderHeaderSegment(m.store, &m.palette, mainW)}
+	case MainPlansList:
+		headerLines = []string{prefix + m.plansList.RenderHeaderSegment(m.store, &m.palette, mainW)}
+	case MainAgentLog:
+		headerLines = []string{prefix + m.agentLog.RenderHeaderSegment(m.store, &m.palette, mainW, m.now)}
+	default:
+		var hits []hitRegion
+		headerLines, hits = m.threadView.RenderHeaderBand(m.store, &m.palette, m.layout, m.width, railW, brand, div)
+		m.headerHits = append(m.headerHits, hits...)
+	}
+	if len(headerLines) > topH {
+		headerLines = headerLines[:topH]
+	}
+	mainLines := m.renderMainBody(mainW, bodyH, m.layout, m.focus)
+	stale := m.selection.selected && m.mainMode == MainThread && m.threadView.FrameRev() != m.selection.frameRev
+	if !stale && m.selection.active() && !(m.layout != LayoutWide && m.focus == FocusRail) {
+		mainLines = m.paintSelection(mainLines, mainW)
+	}
+
+	var railLines []string
+	if m.layout == LayoutWide {
+		railLines = m.rail.ViewLines(m.store, &m.palette, railW, bodyH, m.focus == FocusRail, false, m.now)
+	} else if m.focus == FocusRail {
+		mainLines = m.composeCompactBody(mainLines, bodyH)
+	}
+	// A styled row can contain many more bytes than terminal cells. Size the
+	// frame from the rendered rows, not a guess based on terminal dimensions.
+	size := m.height - 1
+	for _, lines := range [][]string{headerLines, railLines, mainLines} {
+		for _, line := range lines {
+			size += len(line)
+		}
+	}
+	if m.layout == LayoutWide {
+		size += bodyH * len(div)
+	}
 	var b strings.Builder
-	b.Grow(est)
-	for y := range m.height {
+	b.Grow(size)
+	for y, row := range headerLines {
 		if y > 0 {
 			b.WriteByte('\n')
 		}
-		if y < len(railLines) {
-			b.WriteString(railLines[y])
-		} else {
-			b.WriteString(railBlank)
+		b.WriteString(row)
+	}
+	for y := range bodyH {
+		b.WriteByte('\n')
+		if m.layout == LayoutWide {
+			if y < len(railLines) {
+				b.WriteString(railLines[y])
+			} else {
+				b.WriteString(text.Spaces(railW))
+			}
+			b.WriteString(div)
 		}
-		b.WriteString(div)
 		if y < len(mainLines) {
 			b.WriteString(mainLines[y])
 		} else {
-			b.WriteString(mainBlank)
+			b.WriteString(text.Spaces(mainW))
 		}
+	}
+	if m.showHelp {
+		rows := strings.Split(b.String(), "\n")
+		return strings.Join(overlayBottom(rows, m.threadView.RenderFullHelp(&m.palette, m.focus, m.width)), "\n")
 	}
 	return b.String()
 }
 
-func (m *Model) renderCompact() string {
-	// Fast path when main thread pane owns the full compact screen cleanly.
-	if m.focus != FocusRail && !m.showHelp && m.mainMode == MainThread && !m.overlay.Active() && !m.selection.active() {
-		m.lastMainLines = m.threadView.ViewLines(m.store, &m.palette, m.focus, m.now, m.layout)
-		return m.threadView.joinedRenderedLines()
+func (m *Model) composeCompactBody(mainLines []string, bodyH int) []string {
+	if bodyH <= 0 {
+		return nil
 	}
-	// Render underlying main pane at full terminal width so the Tab drawer
-	// truly overlays the left side while the remaining transcript is dimmed.
-	mainLines := m.renderMainPane(m.width, m.height, m.layout, m.focus)
-	if m.selection.selected && m.mainMode == MainThread && !m.overlay.Active() && m.threadView.FrameRev() != m.selection.frameRev {
-		m.selection = paneSelection{}
-	}
-	if m.selection.active() && m.focus != FocusRail {
-		mainLines = m.paintSelection(mainLines, m.width)
-	}
-	rows := mainLines
-	if m.focus == FocusRail {
-		drawerW := min(RailWidth, m.width)
-		if m.layout == LayoutTiny {
-			drawerW = m.width
-		}
-		footerH := min(2, max(0, m.height-1))
-		railH := max(1, m.height-footerH)
-		railLines := m.rail.ViewLines(m.store, &m.palette, drawerW, railH, true, true, m.now)
-		div := m.palette.Ink(theme.RoleQuiet, "│")
-		rows = make([]string, m.height)
-		if drawerW >= m.width {
-			for y := range railH {
-				rows[y] = railLines[y]
-			}
-		} else {
-			dimKey := compactDimCacheKey{
-				mainRev:  m.threadView.FrameRev(),
-				mainMode: m.mainMode,
-				overlay:  m.overlay.Kind(),
-				width:    m.width,
-				height:   m.height,
-				drawerW:  drawerW,
-				railH:    railH,
-				themeRev: m.palette.Revision,
-			}
-			canCache := m.mainMode == MainThread && !m.overlay.Active()
-			if !canCache || !m.dimCacheOK || m.dimCacheKey != dimKey || len(m.dimCacheRows) != railH {
-				rem := m.width - drawerW - 1
-				dimRows := make([]string, railH)
-				for y := range railH {
-					bgSlice := ""
-					if y < len(mainLines) {
-						bgSlice = text.SliceCells(mainLines[y], drawerW+1, m.width)
-					}
-					dimRows[y] = m.palette.Ink(theme.RoleQuiet, text.Fit(bgSlice, rem))
-				}
-				m.dimCacheRows = dimRows
-				m.dimCacheKey = dimKey
-				m.dimCacheOK = canCache
-			}
-			for y := range railH {
-				rows[y] = railLines[y] + div + m.dimCacheRows[y]
+	if m.focus != FocusRail {
+		out := make([]string, bodyH)
+		blank := text.Spaces(m.width)
+		for y := range bodyH {
+			if y < len(mainLines) {
+				out[y] = mainLines[y]
+			} else {
+				out[y] = blank
 			}
 		}
-		if footerH == 2 {
-			rows[m.height-2] = m.threadView.RenderFooterRule(&m.palette, m.width)
-			rows[m.height-1] = m.threadView.RenderFooter(&m.palette, FocusRail, m.width)
-		} else if footerH == 1 {
-			rows[m.height-1] = m.threadView.RenderFooter(&m.palette, FocusRail, m.width)
+		return out
+	}
+	drawerW := min(m.railWidth(), m.width)
+	if m.layout == LayoutTiny {
+		drawerW = m.width
+	}
+	railLines := m.rail.ViewLines(m.store, &m.palette, drawerW, bodyH, true, true, m.now)
+	if drawerW >= m.width {
+		return railLines
+	}
+	div := m.palette.V2().FocusLeftGlyph
+	dimKey := compactDimCacheKey{
+		mainRev:  m.threadView.FrameRev(),
+		mainMode: m.mainMode,
+		overlay:  m.overlay.Kind(),
+		width:    m.width,
+		height:   bodyH,
+		drawerW:  drawerW,
+		railH:    bodyH,
+		themeRev: m.palette.Revision,
+	}
+	canCache := m.mainMode == MainThread && !m.overlay.Active()
+	if !canCache || !m.dimCacheOK || m.dimCacheKey != dimKey || len(m.dimCacheRows) != bodyH {
+		rem := m.width - drawerW - 1
+		dimRows := make([]string, bodyH)
+		for y := range bodyH {
+			bgSlice := ""
+			if y < len(mainLines) {
+				bgSlice = text.SliceCells(mainLines[y], drawerW+1, m.width)
+			}
+			dimRows[y] = m.palette.Ink(theme.RoleQuiet, text.Fit(bgSlice, rem))
 		}
+		m.dimCacheRows = dimRows
+		m.dimCacheKey = dimKey
+		m.dimCacheOK = canCache
 	}
-	if m.showHelp {
-		rows = overlayBottom(rows, m.threadView.RenderFullHelp(&m.palette, m.focus, m.width))
+	out := make([]string, bodyH)
+	for y := range bodyH {
+		out[y] = railLines[y] + div + m.dimCacheRows[y]
 	}
-	return strings.Join(rows, "\n")
+	return out
 }
 
 func overlayBottom(base, panel []string) []string {

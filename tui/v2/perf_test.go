@@ -431,7 +431,7 @@ func TestRailWheelScrollNotSnappedByStreamingToken(t *testing.T) {
 	m.View()
 
 	// Scroll the WORKSPACES rail down with the mouse wheel while cursor stays near top.
-	wsY := m.rail.wsScrollStartY
+	wsY := m.lastTopH + m.rail.wsScrollStartY
 	m.Update(tea.MouseWheelMsg(tea.Mouse{X: 5, Y: wsY, Button: tea.MouseWheelDown}))
 	m.Update(tea.MouseWheelMsg(tea.Mouse{X: 5, Y: wsY, Button: tea.MouseWheelDown}))
 	scrolled := m.rail.sections[railSecWorkspaces].scroll
@@ -476,21 +476,21 @@ func TestWarmThreadCacheInstantSwitch(t *testing.T) {
 	seedPerfTranscript(m, "1", 5)
 	m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
 	v1 := m.View().Content
-	if !strings.Contains(v1, "Entry 5") {
+	if !strings.Contains(strings.ToUpper(v1), "ENTRY 5") {
 		t.Fatalf("expected thread 1 content rendered, got:\n%s", v1)
 	}
 
 	// Switch to thread 2 and populate it.
 	seedPerfTranscript(m, "2", 3)
 	v2 := m.View().Content
-	if !strings.Contains(v2, "Entry 3") {
+	if !strings.Contains(strings.ToUpper(v2), "ENTRY 3") {
 		t.Fatalf("expected thread 2 content rendered")
 	}
 
 	// Switch back to thread 1 without any backend RPC: warm cache must paint immediately.
 	m.Update(SwitchThreadMsg{ThreadID: "1"})
 	back := m.View().Content
-	if !strings.Contains(back, "Entry 5") {
+	if !strings.Contains(strings.ToUpper(back), "ENTRY 5") {
 		t.Fatalf("expected warm thread 1 content immediately on Frame 1, got:\n%s", back)
 	}
 }
@@ -572,5 +572,124 @@ func TestProgressiveDirectoryLoad(t *testing.T) {
 	})
 	if len(m.store.Workspaces) != 2 {
 		t.Fatalf("expected 2 workspaces after page 2, got %d", len(m.store.Workspaces))
+	}
+}
+
+type indexingBackend struct {
+	*fakeBackend
+	calls int
+}
+
+func (b *indexingBackend) ListThreadDirectory(_ context.Context, opts sdk.ThreadDirectoryOptions) (sdk.ThreadDirectoryPage, error) {
+	b.calls++
+	if opts.Cursor != "" {
+		return sdk.ThreadDirectoryPage{}, fmt.Errorf("index retry used cursor %q", opts.Cursor)
+	}
+	rows := []sdk.ThreadDirectoryRow{{ID: "7", Status: "idle", Title: "latest", LastMessageMS: 100}, {ID: "9", Status: "idle", Title: "older", LastMessageMS: 1}}
+	if b.calls == 1 {
+		return sdk.ThreadDirectoryPage{Indexing: true, Threads: rows[1:]}, nil
+	}
+	return sdk.ThreadDirectoryPage{Threads: rows}, nil
+}
+
+func TestDirectoryIndexRetry(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		backend := &indexingBackend{fakeBackend: newFakeBackend()}
+		m := New(t.Context(), backend, Options{NoSaveTheme: true, ThemeName: "terminal"})
+		t.Cleanup(m.Close)
+		_, retry := m.Update(m.loadDirectoryCmd()())
+		if retry == nil || m.store.ActiveThreadID.Valid() || m.store.Threads["9"] == nil {
+			t.Fatal("partial directory must be browsable, not auto-selected")
+		}
+		if !slices.Contains(m.dirWatchID, sdk.ID("9")) {
+			t.Fatal("partial directory not watched")
+		}
+		want := sdk.ID("7")
+		if explicit {
+			want = "9"
+			m.Update(tea.PasteMsg{Content: "startup draft"})
+			m.Update(SwitchThreadMsg{ThreadID: want})
+		}
+		tick := dirRetryMsg{seq: m.dirSeq}
+		_, list := m.Update(tick)
+		if list == nil {
+			t.Fatal("missing fresh listing after indexing")
+		}
+		m.Update(list())
+		if m.store.ActiveThreadID != want || len(m.store.Threads) != 2 || m.dirRetryCount != 0 {
+			t.Fatalf("explicit=%t active=%s rows=%d retry=%d", explicit, m.store.ActiveThreadID, len(m.store.Threads), m.dirRetryCount)
+		}
+		if explicit && m.threadView.composer.Value() != "startup draft" {
+			t.Fatal("startup selection dropped the draft")
+		}
+		if _, cmd := m.Update(tick); cmd != nil {
+			t.Fatal("obsolete retry issued a second listing")
+		}
+	}
+}
+
+func TestDirectoryRetryLifetime(t *testing.T) {
+	m := New(t.Context(), nil, Options{NoSaveTheme: true})
+	defer m.Close()
+	partial := func() tea.Cmd {
+		_, cmd := m.Update(dirLoadedMsg{seq: m.dirSeq, page: 1, indexing: true, threads: []sdk.ThreadDirectoryRow{{ID: "1", Status: "idle"}}})
+		return cmd
+	}
+	pending := partial()
+	stale := dirRetryMsg{seq: m.dirSeq}
+	m.loadDirectoryCmd()
+	if pending == nil || pending() != nil {
+		t.Fatal("refresh did not cancel pending retry")
+	}
+	if _, cmd := m.Update(stale); cmd != nil {
+		t.Fatal("stale retry superseded refresh")
+	}
+	m.Update(dirLoadedMsg{seq: stale.seq, threads: []sdk.ThreadDirectoryRow{{ID: "5"}}})
+	if m.store.Threads["5"] != nil {
+		t.Fatal("stale response changed the listing")
+	}
+	for i := range maxDirectoryRetries {
+		if partial() == nil {
+			t.Fatalf("stopped after %d retries", i)
+		}
+		m.Update(dirRetryMsg{seq: m.dirSeq})
+	}
+	if partial() != nil || m.store.ActiveThreadID.Valid() {
+		t.Fatal("expected to wait for normal refresh, without auto-selecting a partial row")
+	}
+	m.loadDirectoryCmd()
+	if _, cmd := m.Update(dirLoadedMsg{seq: m.dirSeq, err: context.DeadlineExceeded}); cmd != nil {
+		t.Fatal("ordinary directory error retried")
+	}
+	pending = partial()
+	m.Close()
+	if pending == nil || pending() != nil {
+		t.Fatal("shutdown did not cancel pending retry")
+	}
+}
+
+func TestColdMarkdownJumpIsLazy(t *testing.T) {
+	m := newLinkedHistoryModel(t.Context())
+	defer m.Close()
+	m.View()
+	before := len(m.threadView.cache)
+	m.Update(tea.KeyPressMsg{Code: tea.KeyHome, Mod: tea.ModCtrl})
+	m.View()
+	if m.threadView.vp.AtBottom() || m.threadView.vp.topAnchor.block != 0 {
+		t.Fatal("did not jump to first block")
+	}
+	if added := len(m.threadView.cache) - before; added != 1 {
+		t.Errorf("rendered %d blocks for a single visible block", added)
+	}
+}
+
+func TestPlanStartsFastTick(t *testing.T) {
+	m := New(t.Context(), nil, Options{NoSaveTheme: true})
+	defer m.Close()
+	m.scheduleNextTick()
+	gen := m.tickGen
+	m.Update(plansListMsg{token: m.plansFeed.token, update: sdk.PlanListUpdate{Plans: []sdk.PlanSummary{{ID: "p1", Running: true, Total: 1}}}})
+	if m.tickGen == gen || !m.tickFast {
+		t.Fatal("plan did not wake the idle ticker")
 	}
 }

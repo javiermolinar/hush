@@ -67,6 +67,7 @@ type ThreadInfo struct {
 	attentionSeq    uint64
 	Checkout        *sdk.ThreadCheckout
 	Archived        bool
+	IsSubagent      bool
 }
 
 // OpenThread represents one row under the virtual `open` workspace row.
@@ -165,6 +166,7 @@ type Store struct {
 	ActivePlanHistoryLoading bool
 	ActivePlanActivity       *sdk.PlanActivityRun
 
+	subagentsRev      uint64
 	Subagents         []sdk.Subagent
 	SubagentUsage     sdk.Usage
 	PlanSubagents     []sdk.Subagent
@@ -190,6 +192,7 @@ type Store struct {
 	StoppedAt     time.Time
 
 	initialDirLoaded   bool
+	selectionSeq       uint64 // zero while the directory may still choose a default
 	lastSeenMS         map[sdk.ID]uint64
 	unread             map[sdk.ID]bool
 	openThreads        []sdk.ID
@@ -200,13 +203,16 @@ type Store struct {
 	lastNow            time.Time
 	nextAttentionSeq   uint64
 
-	// Single-source-of-truth cache for `open` rows, strip counts, and workspace dots.
-	openRev        uint64
-	openCacheRev   uint64
-	openCache      []OpenThread
-	wsAttentionMap map[string]bool
-	openCounts     [3]int // [input, running, unread] from `open` rows only
-	openCacheValid bool
+	// Single-source-of-truth cache for `open` rows, strip counts, workspace dots,
+	// and disambiguated duplicate thread titles.
+	openRev             uint64
+	openCacheRev        uint64
+	openCache           []OpenThread
+	wsAttentionMap      map[string]bool
+	disambiguatedTitles map[sdk.ID]string
+	totalCounts         [3]int
+	openCounts          [3]int // [input, running, unread] from `open` rows only
+	openCacheValid      bool
 
 	Notice     string
 	NoticeRole theme.Role
@@ -220,6 +226,7 @@ type Store struct {
 	entriesCacheTranscript *sdk.Transcript
 	entriesCache           []sdk.Entry
 	entriesCacheValid      bool
+	toolActivity           toolActivity
 
 	// Cached rail plans summary (invalidated on plan/workspace changes).
 	plansRev           uint64
@@ -262,20 +269,33 @@ func (s *Store) ApplyHello(h sdk.Hello, err error) {
 
 // ApplyDirectory updates workspace groupings and thread metadata from a full listing.
 func (s *Store) ApplyDirectory(rows []sdk.ThreadDirectoryRow, workspaces []*sdk.ThreadWorkspace, now time.Time) {
+	s.applyDirectory(rows, workspaces, now, false)
+}
+
+func (s *Store) applyDirectory(rows []sdk.ThreadDirectoryRow, workspaces []*sdk.ThreadWorkspace, now time.Time, indexing bool) {
 	s.Connected = true
 	s.ConnectErr = ""
 	if now.IsZero() {
 		now = time.Now()
 	}
 
+	// Do not freeze workspace order or implicit focus from a partial index.
+	if !s.initialDirLoaded && !s.ActiveThreadID.Valid() {
+		s.FocusedWorkspaceID = ""
+		if !s.ExpandedWorkspaceCollapsed {
+			s.ExpandedWorkspaceID = ""
+		}
+	}
 	prevOrder := make(map[string]int, len(s.Workspaces))
 	prevCWDOrder := make(map[string]int, len(s.Workspaces))
-	for i, ws := range s.Workspaces {
-		prevOrder[ws.ID] = i
-		if ws.CWD != "" {
-			clean := filepath.Clean(ws.CWD)
-			if _, exists := prevCWDOrder[clean]; !exists {
-				prevCWDOrder[clean] = i
+	if s.initialDirLoaded {
+		for i, ws := range s.Workspaces {
+			prevOrder[ws.ID] = i
+			if ws.CWD != "" {
+				clean := filepath.Clean(ws.CWD)
+				if _, exists := prevCWDOrder[clean]; !exists {
+					prevCWDOrder[clean] = i
+				}
 			}
 		}
 	}
@@ -336,12 +356,14 @@ func (s *Store) ApplyDirectory(rows []sdk.ThreadDirectoryRow, workspaces []*sdk.
 
 		// Seed any newly discovered thread (including later directory pages)
 		// without marking historic finished threads as unread.
-		s.trackThreadTransition(info, prevStatus, now, !s.initialDirLoaded || isNewToStore)
+		s.trackThreadTransition(info, prevStatus, now, isNewToStore)
 
 		ws.Threads = append(ws.Threads, row.ID)
 		seenThreads[row.ID] = true
 	}
-	s.initialDirLoaded = true
+	if !indexing {
+		s.initialDirLoaded = true
+	}
 
 	// Ensure a synthetic launch workspace exists if the server has no threads yet
 	// or if the launch CWD isn't represented yet.
@@ -692,7 +714,23 @@ func (s *Store) saveWarmActiveThread() {
 
 // AddOpenThread appends id to the per-session `open` working set if not already present.
 // Order is preserved as insertion order; never reorders existing entries.
+// Subagent threads are skipped unless explicitly user-selected via SelectOpenThread.
 func (s *Store) AddOpenThread(id sdk.ID) {
+	if !id.Valid() {
+		return
+	}
+	if info := s.Threads[id]; info != nil && (info.Archived || info.IsSubagent) {
+		return
+	}
+	if !slices.Contains(s.openThreads, id) {
+		s.openThreads = append(s.openThreads, id)
+		s.invalidateOpen()
+	}
+}
+
+// SelectOpenThread explicitly adds a user-selected thread (even a subagent
+// thread) to the per-session `open` working set.
+func (s *Store) SelectOpenThread(id sdk.ID) {
 	if !id.Valid() {
 		return
 	}
@@ -720,9 +758,25 @@ func (s *Store) DismissOpenThread(id sdk.ID) bool {
 	return true
 }
 
+// A pending clipboard or file read already belongs to the new-thread
+// composer, even though no text or attachment is visible yet.
+func (s *Store) keepStartupDraft() {
+	if s.selectionSeq == 0 {
+		s.selectionSeq++
+	}
+}
+
+// Reserve the target when the user asks for a new thread, not when the
+// command or backend reply eventually comes back to the event loop.
+func (s *Store) newThreadRequest(wsID, cwd string) CreateThreadMsg {
+	s.selectionSeq++
+	return CreateThreadMsg{WorkspaceID: wsID, CWD: cwd, selectionSeq: s.selectionSeq}
+}
+
 // SetActiveThread switches the viewed thread, records it in `open`, and expands
 // its workspace, restoring a warm cached transcript when available so switches paint on Frame 1.
 func (s *Store) SetActiveThread(id sdk.ID) {
+	s.selectionSeq++
 	now := s.lastNow
 	if now.IsZero() {
 		now = time.Now()
@@ -751,6 +805,8 @@ func (s *Store) SetActiveThread(id sdk.ID) {
 	}
 	s.saveWarmActiveThread()
 	s.ActiveThreadID = id
+	s.subagentsRev++
+	s.toolActivity = toolActivity{}
 	s.GitDiffErr = nil
 	s.HistoryLoading = false
 
@@ -812,6 +868,7 @@ func (s *Store) SetActiveThread(id sdk.ID) {
 		s.OldestEntryID = nil
 	}
 	s.entriesCacheValid = false
+	s.syncToolActivity()
 	s.railPlansValid = false
 	s.invalidateOpen()
 }
@@ -827,12 +884,18 @@ func (s *Store) ApplySnapshot(snap sdk.Snapshot, now time.Time) bool {
 	s.ConnectErr = ""
 	st := snap.State
 	s.ActiveState = &st
+	if st.Thread.Owner != nil {
+		if info := s.Threads[st.Thread.ID]; info != nil {
+			info.IsSubagent = true
+		}
+	}
 
 	if s.Transcript == nil {
 		s.Transcript = sdk.NewTranscript(s.ActiveThreadID)
 	}
 	_ = s.Transcript.MergeWindow(snap)
 	s.entriesCacheValid = false
+	s.syncToolActivity()
 	if len(st.Window.Entries) > 0 {
 		first := st.Window.Entries[0].ID
 		if s.OldestEntryID == nil || cmpIDAsc(first, *s.OldestEntryID) < 0 {
@@ -942,6 +1005,7 @@ func (s *Store) ApplyHistory(threadID sdk.ID, page sdk.HistoryPage) {
 		},
 	})
 	s.entriesCacheValid = false
+	s.syncToolActivity()
 	first := page.Entries[0].ID
 	if s.OldestEntryID == nil || cmpIDAsc(first, *s.OldestEntryID) < 0 {
 		cp := first
@@ -1066,9 +1130,29 @@ func (s *Store) ActiveThreadTitle() string {
 		return "New thread"
 	}
 	if info := s.Threads[s.ActiveThreadID]; info != nil && info.Title != "" {
-		return text.OneLine(info.Title)
+		return s.DisplayTitle(s.ActiveThreadID)
 	}
 	return "thread #" + string(s.ActiveThreadID)
+}
+
+// ActiveWorkspaceID returns the active thread's workspace ID, falling back to
+// FocusedWorkspaceID when no active thread is selected.
+func (s *Store) ActiveWorkspaceID() string {
+	if info := s.Threads[s.ActiveThreadID]; info != nil && info.WorkspaceID != "" {
+		return info.WorkspaceID
+	}
+	return s.FocusedWorkspaceID
+}
+
+// DisplayTitle returns the thread's display title with deterministic " ·2", " ·3"
+// disambiguation suffixes when multiple non-archived threads in the same workspace
+// share an identical title.
+func (s *Store) DisplayTitle(id sdk.ID) string {
+	s.ensureOpenCache()
+	if d, ok := s.disambiguatedTitles[id]; ok {
+		return d
+	}
+	return ThreadDisplayTitle(s.Threads[id])
 }
 
 func (s *Store) ActiveWorkspaceName() string {
@@ -1246,13 +1330,25 @@ func (s *Store) ApplySubagents(threadID sdk.ID, update sdk.SubagentUpdate, now t
 	if now.IsZero() {
 		now = time.Now()
 	}
-	s.Subagents = slices.Clone(update.Workers)
+	if !slices.Equal(s.Subagents, update.Workers) {
+		s.subagentsRev++
+		s.Subagents = slices.Clone(update.Workers)
+	}
 	s.SubagentUsage = update.Usage
 	s.trackSubagentStarts(update.Workers, now)
 	if s.AutoOpenRunningSections && !s.agentsAutoOpened && s.LiveSubagentCount() > 0 {
 		s.AgentsSectionExpanded = true
 		s.agentsAutoOpened = true
 	}
+}
+
+func (s *Store) setPlanSubagentOwner(owner sdk.ID) {
+	if s.PlanSubagentOwner == owner {
+		return
+	}
+	s.PlanSubagentOwner = owner
+	s.PlanSubagents = nil
+	s.subagentsRev++
 }
 
 // ApplyPlanSubagents updates the subagent roster for an active plan run's thread.
@@ -1263,7 +1359,10 @@ func (s *Store) ApplyPlanSubagents(threadID sdk.ID, update sdk.SubagentUpdate, n
 	if now.IsZero() {
 		now = time.Now()
 	}
-	s.PlanSubagents = slices.Clone(update.Workers)
+	if !slices.Equal(s.PlanSubagents, update.Workers) {
+		s.subagentsRev++
+		s.PlanSubagents = slices.Clone(update.Workers)
+	}
 	s.trackSubagentStarts(update.Workers, now)
 }
 
@@ -1500,24 +1599,20 @@ func (s *Store) LiveSubagentCount() int {
 
 // FindSubagent looks up a worker by ID across active thread and plan run rosters.
 func (s *Store) FindSubagent(id sdk.ID) (LiveAgentInfo, bool) {
-	for _, a := range s.AllKnownSubagents() {
-		if a.Worker.ID == id {
-			return a, true
-		}
-	}
-	if s.PlanSubagentOwner.Valid() {
-		wsName, thTitle := s.threadContextLabels(s.PlanSubagentOwner)
-		for _, w := range s.PlanSubagents {
+	lookup := func(owner sdk.ID, workers []sdk.Subagent) (LiveAgentInfo, bool) {
+		for _, w := range workers {
 			if w.ID == id {
-				return LiveAgentInfo{
-					Worker:        w,
-					ThreadID:      s.PlanSubagentOwner,
-					ThreadTitle:   thTitle,
-					WorkspaceName: wsName,
-					StartedAt:     s.SubagentStartedAt[w.ID],
-				}, true
+				wsName, thTitle := s.threadContextLabels(owner)
+				return LiveAgentInfo{Worker: w, ThreadID: owner, ThreadTitle: thTitle, WorkspaceName: wsName, StartedAt: s.SubagentStartedAt[id]}, true
 			}
 		}
+		return LiveAgentInfo{}, false
+	}
+	if info, ok := lookup(s.ActiveThreadID, s.Subagents); ok {
+		return info, true
+	}
+	if s.PlanSubagentOwner.Valid() {
+		return lookup(s.PlanSubagentOwner, s.PlanSubagents)
 	}
 	return LiveAgentInfo{}, false
 }
@@ -1539,7 +1634,7 @@ func (s *Store) PlanWorkers(run *sdk.PlanActiveRun) []sdk.Subagent {
 func (s *Store) threadContextLabels(id sdk.ID) (wsName, thTitle string) {
 	if info := s.Threads[id]; info != nil {
 		wsName = info.WorkspaceName
-		thTitle = ThreadDisplayTitle(info)
+		thTitle = s.DisplayTitle(id)
 		return wsName, thTitle
 	}
 	wsName = s.ActiveWorkspaceName()
@@ -1632,6 +1727,54 @@ func (s *Store) ensureOpenCache() {
 	if s.openCacheValid && s.openCacheRev == s.openRev {
 		return
 	}
+	// Build deterministic duplicate-title disambiguation per workspace.
+	// Newest thread (by LastMessageMS desc, ID desc) keeps the bare title;
+	// older duplicates get " ·2", " ·3", ...
+	disambig := make(map[sdk.ID]string)
+	for _, ws := range s.Workspaces {
+		byTitle := make(map[string][]sdk.ID)
+		for _, id := range ws.Threads {
+			info := s.Threads[id]
+			if info == nil || info.Archived || strings.TrimSpace(info.Title) == "" {
+				continue
+			}
+			base := text.OneLine(strings.TrimSpace(info.Title))
+			byTitle[base] = append(byTitle[base], id)
+		}
+		for base, ids := range byTitle {
+			if len(ids) <= 1 {
+				continue
+			}
+			slices.SortFunc(ids, func(a, b sdk.ID) int {
+				ia, ib := s.Threads[a], s.Threads[b]
+				if ia != nil && ib != nil && ia.LastMessageMS != ib.LastMessageMS {
+					return cmp.Compare(ib.LastMessageMS, ia.LastMessageMS)
+				}
+				return cmp.Compare(parseNumericID(b), parseNumericID(a))
+			})
+			for i := 1; i < len(ids); i++ {
+				disambig[ids[i]] = fmt.Sprintf("%s ·%d", base, i+1)
+			}
+		}
+	}
+	s.disambiguatedTitles = disambig
+
+	// Include each non-archived thread once. Open threads have a different
+	// unread policy; account for that distinction while building the open rows.
+	var totals [3]int
+	for id, info := range s.Threads {
+		if info == nil || info.Archived {
+			continue
+		}
+		switch s.ThreadAttention(id) {
+		case AttentionInput:
+			totals[0]++
+		case AttentionRunning:
+			totals[1]++
+		case AttentionUnread:
+			totals[2]++
+		}
+	}
 	list := make([]OpenThread, 0, len(s.openThreads))
 	var counts [3]int
 
@@ -1641,6 +1784,12 @@ func (s *Store) ensureOpenCache() {
 			continue
 		}
 		att := s.ThreadOpenAttention(id)
+		if s.ThreadAttention(id) == AttentionUnread {
+			totals[2]--
+		}
+		if att == AttentionUnread {
+			totals[2]++
+		}
 		switch att {
 		case AttentionInput:
 			counts[0]++
@@ -1658,7 +1807,11 @@ func (s *Store) ensureOpenCache() {
 					wsName = ws.Name
 				}
 			}
-			title = ThreadDisplayTitle(info)
+			if d, ok := disambig[id]; ok {
+				title = d
+			} else {
+				title = ThreadDisplayTitle(info)
+			}
 		} else {
 			wsName = s.ActiveWorkspaceName()
 			title = "thread #" + string(id)
@@ -1691,6 +1844,7 @@ func (s *Store) ensureOpenCache() {
 	s.openCache = list
 	s.wsAttentionMap = wsMap
 	s.openCounts = counts
+	s.totalCounts = totals
 	s.openCacheRev = s.openRev
 	s.openCacheValid = true
 }
@@ -1732,6 +1886,133 @@ func (s *Store) WorkspaceAttention(ws *Workspace, now time.Time) (AttentionKind,
 		}
 	}
 	return best, longestRun
+}
+
+// ActiveThreadPlan returns the active thread's linked plan progress (◇ done/total),
+// returning ok=false when the active thread has no plan run.
+func (s *Store) ActiveThreadPlan() (planID string, done, total int, running bool, ok bool) {
+	run := s.ActivePlanActivity
+	if run == nil || run.PlanID == "" {
+		return "", 0, 0, false, false
+	}
+	planID = run.PlanID
+	running = run.State == "running"
+	for _, p := range s.Plans {
+		if p.ID == planID {
+			return planID, p.Done, p.Total, running || p.Running, true
+		}
+	}
+	total = len(run.Steps)
+	for _, st := range run.Steps {
+		if st.Status == "done" {
+			done++
+		}
+	}
+	return planID, done, total, running, total > 0
+}
+
+// ActiveQueuedCount returns the number of queued steering/follow-up messages
+// waiting on the active thread.
+func (s *Store) ActiveQueuedCount() int {
+	if s.ActiveState == nil {
+		return 0
+	}
+	return len(s.ActiveState.Queue)
+}
+
+// ActiveActivityText derives the active thread's status badge ("THINKING",
+// "RUNNING", "COMPACTING") and concise Dim activity description (for example
+// "waiting on reviewer", "running go test", "reading model.go") client-side.
+func (s *Store) ActiveActivityText() (badge, activity string) {
+	if !s.IsRunning() {
+		return "", ""
+	}
+	if s.ActiveState != nil && len(s.ActiveState.Compactions) > 0 {
+		return "COMPACTING", "compacting context"
+	}
+	for _, w := range s.Subagents {
+		if w.Active() {
+			return "THINKING", "waiting on " + FormatAgentRole(w)
+		}
+	}
+	if s.toolActivity.label != "" {
+		return "RUNNING", s.toolActivity.label
+	}
+	return "THINKING", ""
+}
+
+// Tool arguments belong to immutable transcript entries. Extract the short
+// label when the active call changes, never while building a frame cache key.
+type toolActivity struct {
+	callID, name, label string
+	entryID             sdk.ID
+}
+
+func (s *Store) syncToolActivity() {
+	if s.ActiveState != nil {
+		for _, tl := range s.ActiveState.Tools {
+			if tl.Status != "running" && tl.Status != "pending" {
+				continue
+			}
+			if tl.CallID != "" && tl.CallID == s.toolActivity.callID && tl.Name == s.toolActivity.name && s.toolActivity.entryID.Valid() {
+				return
+			}
+			entries := s.Entries()
+			for i := len(entries) - 1; i >= 0 && i >= len(entries)-8; i-- {
+				for _, msg := range entries[i].Messages {
+					for _, blk := range msg.Blocks {
+						if blk.Type != "toolCall" || blk.Name != tl.Name || (tl.CallID != "" && blk.ID != tl.CallID) {
+							continue
+						}
+						if s.toolActivity.entryID != entries[i].ID || s.toolActivity.name != tl.Name || s.toolActivity.callID != tl.CallID {
+							target := extractToolTarget(tl.Name, string(blk.Arguments))
+							s.toolActivity = toolActivity{callID: tl.CallID, name: tl.Name, entryID: entries[i].ID, label: formatToolActivity(tl.Name, target)}
+						}
+						return
+					}
+				}
+			}
+			s.toolActivity = toolActivity{name: tl.Name, label: formatToolActivity(tl.Name, "")}
+			return
+		}
+	}
+	s.toolActivity = toolActivity{}
+}
+
+func formatToolActivity(name, target string) string {
+	n := text.OneLine(name)
+	t := text.Truncate(text.OneLine(target), 36)
+	switch n {
+	case "bash":
+		if t != "" {
+			return "running " + t
+		}
+		return "running command"
+	case "read":
+		if t != "" {
+			return "reading " + filepath.Base(t)
+		}
+		return "reading file"
+	case "edit", "write":
+		if t != "" {
+			return "editing " + filepath.Base(t)
+		}
+		return "editing file"
+	case "subagent":
+		return "waiting on subagent"
+	default:
+		if t != "" {
+			return "running " + n + " " + t
+		}
+		return "running " + n
+	}
+}
+
+// TotalAttentionCounts returns counts across `open` plus all other non-archived
+// threads for window title / terminal attention indicators.
+func (s *Store) TotalAttentionCounts() (input, running, unread int) {
+	s.ensureOpenCache()
+	return s.totalCounts[0], s.totalCounts[1], s.totalCounts[2]
 }
 
 // AttentionCounts returns counts for input, running, and unread threads
@@ -2049,6 +2330,22 @@ func FormatElapsed(d time.Duration) string {
 	return fmt.Sprintf("%dh %02dm", sec/3600, (sec%3600)/60)
 }
 
+var runningSpinnerFrames = [4]string{"◐", "◓", "◑", "◒"}
+
+// SpinnerFrame returns the 0..3 frame index at ~2 fps (500ms/frame), or 0 when disabled.
+func SpinnerFrame(now time.Time, disabled bool) int {
+	if disabled {
+		return 0
+	}
+	return int((now.UnixMilli() / 500) % int64(len(runningSpinnerFrames)))
+}
+
+// SpinnerGlyph returns the slowly rotating running glyph (◐ ◓ ◑ ◒) at ~2 fps,
+// or static "◐" when disabled.
+func SpinnerGlyph(now time.Time, disabled bool) string {
+	return runningSpinnerFrames[SpinnerFrame(now, disabled)]
+}
+
 func FormatShortElapsed(d time.Duration) string {
 	if d < 0 {
 		d = 0
@@ -2074,4 +2371,86 @@ func ThreadDisplayTitle(info *ThreadInfo) string {
 		return text.OneLine(info.WorkspaceName) + " #" + string(info.ID)
 	}
 	return "#" + string(info.ID)
+}
+
+func parseNumericID(id sdk.ID) uint64 {
+	n, _ := strconv.ParseUint(string(id), 10, 64)
+	return n
+}
+
+// FormatAgentRole derives a concise role label for a subagent worker, never
+// returning a raw prompt sentence.
+func FormatAgentRole(w sdk.Subagent) string {
+	raw := strings.TrimSpace(text.OneLine(w.Title))
+	if raw != "" && len(raw) <= 18 && !strings.ContainsAny(raw, ".,;:!?()[]\"'`") {
+		words := strings.Fields(raw)
+		if len(words) == 1 || (len(words) == 2 && len(raw) <= 14) {
+			return strings.ToLower(raw)
+		}
+	}
+	if w.ReadOnly {
+		return "reader"
+	}
+	return "worker"
+}
+
+// FormatShortModel condenses a provider/model ID into a compact label
+// such as "opus 4.5", "sonnet 4", or "gpt-5".
+func FormatShortModel(model string) string {
+	m := strings.TrimSpace(text.OneLine(model))
+	if m == "" {
+		return ""
+	}
+	if idx := strings.LastIndexByte(m, '/'); idx >= 0 {
+		m = m[idx+1:]
+	}
+	// Strip cloud provider prefixes like "anthropic." or "us.anthropic.".
+	if idx := strings.LastIndexByte(m, '.'); idx >= 0 && strings.Contains(m[:idx], "anthropic") {
+		m = m[idx+1:]
+	}
+	m = strings.TrimPrefix(m, "claude-")
+	// Strip trailing date stamps like -20250514 or -v1:0.
+	if idx := strings.IndexByte(m, ':'); idx > 0 {
+		m = m[:idx]
+	}
+	parts := strings.Split(m, "-")
+	for len(parts) > 1 {
+		last := parts[len(parts)-1]
+		if (len(last) == 8 && allDigits(last)) || (strings.HasPrefix(last, "v") && len(last) >= 2 && allDigits(last[1:])) {
+			parts = parts[:len(parts)-1]
+			continue
+		}
+		break
+	}
+	// Format claude family versions cleanly: ["opus", "4", "5"] -> "opus 4.5".
+	if len(parts) == 3 && (parts[0] == "opus" || parts[0] == "sonnet" || parts[0] == "haiku") && allDigits(parts[1]) && allDigits(parts[2]) {
+		return parts[0] + " " + parts[1] + "." + parts[2]
+	}
+	if len(parts) == 2 && (parts[0] == "opus" || parts[0] == "sonnet" || parts[0] == "haiku") && allDigits(parts[1]) {
+		return parts[0] + " " + parts[1]
+	}
+	return strings.Join(parts, "-")
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// FormatAgentLabel returns "role · short-model" (or just "role" when model is empty)
+// for AGENTS rail rows and subagent cards.
+func FormatAgentLabel(w sdk.Subagent) string {
+	role := FormatAgentRole(w)
+	model := FormatShortModel(w.Model)
+	if model == "" {
+		return role
+	}
+	return role + " · " + model
 }

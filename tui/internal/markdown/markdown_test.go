@@ -75,3 +75,29 @@ func TestStreamEquivalenceAndLateRef(t *testing.T) {
 		t.Fatalf("final mismatch:\ngot:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+func TestHeadingLinksAndQuietCode(t *testing.T) {
+	p := &theme.Palette{TrueColor: true, Background: theme.RGB(0x101010)}
+	p.Refresh(theme.NamedTheme{}, theme.FillOn)
+	r := Renderer{Palette: p, Workspace: "/Work/Repo"}
+	heading := strings.Join(r.Render("## [Docs](https://example.net/fooBar) `Foo/main.go:12`", 100, false), "\n")
+	for _, want := range []string{"\x1b]8;;https://example.net/fooBar\x1b\\", "\x1b]8;line=12;file:///Work/Repo/Foo/main.go\x1b\\", p.AccentBoldInk.Start} {
+		if !strings.Contains(heading, want) {
+			t.Fatalf("heading lost %q: %q", want, heading)
+		}
+	}
+	if got := ansi.Strip(heading); got != "Docs Foo/main.go:12" {
+		t.Fatalf("heading %q", got)
+	}
+	for _, line := range r.Render("# X", 4, false) {
+		if ansi.StringWidth(line) > 4 {
+			t.Fatalf("oversized heading %q", line)
+		}
+	}
+	for _, quiet := range []bool{false, true} {
+		label := r.Render("```go\nx\n```", 60, quiet)[0]
+		if strings.Contains(label, p.Roles[theme.RoleFaint].Ink.Start) || (quiet && ansi.Strip(label) != label) {
+			t.Fatalf("quiet=%v: %q", quiet, label)
+		}
+	}
+}

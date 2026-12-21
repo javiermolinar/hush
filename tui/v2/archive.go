@@ -142,21 +142,20 @@ func (m *Model) finishThreadArchive(msg threadArchiveResultMsg) tea.Cmd {
 }
 
 // renderThreadArchive composites a centered rounded Lip Gloss confirmation
-// dialog with pill buttons over the dimmed transcript backdrop, keeping the
-// header, pill status bar, and framed composer visible.
+// dialog over the dimmed transcript, keeping the header and composer visible.
 func (m *Model) renderThreadArchive(width, height int, layout LayoutMode) []string {
 	tv := &m.threadView
 	tv.archiveDock = true
 	defer func() { tv.archiveDock = false }()
-	rows := tv.ViewLines(m.store, &m.palette, m.focus, m.now, layout)
-	available := min(tv.vpHeight, max(0, height-tv.vpStartY))
+	rows := tv.ViewBodyLines(m.store, &m.palette, m.focus, m.now, layout, width, height)
+	available := min(tv.vpHeight, len(rows))
 	if available <= 0 {
 		m.overlay.archiveVisible = false
 		return rows
 	}
 
 	modalBlock := m.overlay.renderArchiveModal(m.store, &m.palette, width, available)
-	return m.overlay.compositeCachedModal(rows, modalBlock, tv.FrameRev(), tv.vpStartY, available, width, &m.palette)
+	return m.overlay.compositeCachedModal(rows, modalBlock, tv.FrameRev(), 0, available, width, &m.palette)
 }
 
 type archiveModalCacheKey struct {

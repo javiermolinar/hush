@@ -74,7 +74,7 @@ func Decode(name string, source []byte) (NamedTheme, error) {
 		if file.Version == 2 {
 			role, valid = map[string]Role{"accent": RoleAccent, "ok": RoleSuccess, "warn": RoleWarning, "err": RoleError}[k]
 		} else {
-			for i, def := range RoleDefs {
+			for i, def := range RoleDefs[:RoleSyntaxComment+1] {
 				if def.Name != "" && def.Name == k {
 					role, valid = Role(i), true
 					break
@@ -125,17 +125,16 @@ func ResolveNamed(override string) NamedTheme {
 
 // ResolveSavedFills reads ~/.hush/fills unless an explicit override is given.
 func ResolveSavedFills(override FillMode) FillMode {
-	if override == FillAuto || override == FillOn || override == FillOff {
+	switch override {
+	case FillOn, FillOff, FillAuto:
 		return override
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return FillAuto
-	}
-	if b, err := os.ReadFile(filepath.Join(home, ".hush", "fills")); err == nil {
-		switch m := FillMode(strings.TrimSpace(string(b))); m {
-		case FillAuto, FillOn, FillOff:
-			return m
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if b, err := os.ReadFile(filepath.Join(home, ".hush", "fills")); err == nil {
+			switch m := FillMode(strings.TrimSpace(string(b))); m {
+			case FillOn, FillOff:
+				return m
+			}
 		}
 	}
 	return FillAuto
@@ -159,7 +158,7 @@ func SaveSelectionIn(dir, themeName string, fills FillMode) error {
 	if themeName != TerminalName && !ValidName(themeName) {
 		return fmt.Errorf("invalid theme name %q", themeName)
 	}
-	if fills != FillAuto && fills != FillOn && fills != FillOff {
+	if fills != FillOff && fills != FillOn {
 		fills = FillAuto
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {

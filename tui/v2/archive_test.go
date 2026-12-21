@@ -298,16 +298,16 @@ func TestArchiveConfirmationWidthSweepAndModalSurface(t *testing.T) {
 		}
 	}
 
-	// Verify fill-on modal surface has no unpainted gaps after inner \x1b[m resets.
+	// Verify fill-on modal surface uses ChromeInk with no unpainted gaps after inner \x1b[m resets.
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	modal := m.overlay.renderArchiveModal(m.store, &m.palette, 80, 18)
-	ink := m.palette.V2().ModalBarInk
+	ink := m.palette.ChromeInk
 	if ink == "" {
-		t.Fatal("expected non-empty ModalBarInk under FillOn truecolor")
+		t.Fatal("expected non-empty ChromeInk under FillOn truecolor")
 	}
 	for i, line := range strings.Split(modal, "\n") {
 		if !strings.HasPrefix(line, ink) {
-			t.Errorf("modal line %d missing ModalBarInk prefix", i)
+			t.Errorf("modal line %d missing ChromeInk prefix", i)
 		}
 		if strings.Contains(line, "\x1b[m") && !strings.Contains(line, "\x1b[m"+ink) {
 			t.Errorf("modal line %d dropped background fill after reset: %q", i, line)

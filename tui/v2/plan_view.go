@@ -33,8 +33,7 @@ type workerTailCacheKey struct {
 	workerID        sdk.ID
 	status          string
 	cwd             string
-	textLen         int
-	textTailSig     uint64
+	text            string
 	width           int
 	maxLines        int
 	themeRev        uint64
@@ -68,16 +67,11 @@ func (c *workerTailCache) render(w sdk.Subagent, pal *theme.Palette, width, maxL
 	if raw == "" && !started.IsZero() {
 		emptySec = int(now.Sub(started).Seconds())
 	}
-	var tailSig uint64
-	if n := len(raw); n > 0 {
-		tailSig = fnvMix(14695981039346656037, raw[max(0, n-32):])
-	}
 	ck := workerTailCacheKey{
 		workerID:        w.ID,
 		status:          w.Status,
 		cwd:             w.CWD,
-		textLen:         len(raw),
-		textTailSig:     tailSig,
+		text:            raw,
 		width:           width,
 		maxLines:        maxLines,
 		themeRev:        themeRev,
@@ -259,6 +253,7 @@ func (pv *PlanViewModel) focusRunningStep(plan *sdk.Plan) {
 func (pv *PlanViewModel) SyncPlan(plan *sdk.Plan) {
 	if plan == nil || len(plan.Steps) == 0 {
 		pv.stepCursor = 0
+		clear(pv.selectedSteps)
 		return
 	}
 	if pv.stepCursor >= len(plan.Steps) {
@@ -266,6 +261,9 @@ func (pv *PlanViewModel) SyncPlan(plan *sdk.Plan) {
 	}
 	if pv.stepCursor < 0 {
 		pv.stepCursor = 0
+	}
+	if len(pv.selectedSteps) == 0 {
+		return
 	}
 	// Prune selections for steps that became done, running, or removed.
 	valid := make(map[string]bool, len(plan.Steps))
@@ -289,12 +287,12 @@ func (pv *PlanViewModel) SyncTheme(pal *theme.Palette) {
 	pv.help.Styles = pal.HelpStyles()
 }
 
-// HandleClick selects a clicked step row (or opens a clicked history run thread).
-func (pv PlanViewModel) HandleClick(localX, y int, store *Store) (PlanViewModel, tea.Cmd) {
-	if y < 2 {
+// HandleClick selects a clicked step row (or opens a clicked history run thread)
+// using body-relative Y coordinates (0 = first row of the body band).
+func (pv PlanViewModel) HandleClick(localX, bodyY int, store *Store) (PlanViewModel, tea.Cmd) {
+	if bodyY < 0 {
 		return pv, nil
 	}
-	bodyY := y - 2
 	if pv.lastBodyH > 0 && bodyY >= pv.lastBodyH {
 		return pv, nil
 	}
@@ -486,110 +484,105 @@ func (pv *PlanViewModel) targetStepIDs(plan *sdk.Plan) []string {
 	return nil
 }
 
-// ViewLines renders the plan step view inside the main pane to exact width x height.
-func (pv *PlanViewModel) ViewLines(store *Store, pal *theme.Palette, width, height int, now time.Time) []string {
+// RenderHeaderSegment renders the plan header segment for the full-width top header band.
+func (pv *PlanViewModel) RenderHeaderSegment(store *Store, pal *theme.Palette, width int) string {
+	return pv.renderHeader(store, store.ActivePlan, pal, width)
+}
+
+// ViewBodyLines renders the plan body cards inside the main pane to exact width x height,
+// placing contextual plan key hints on the last row on plain Ground when space allows.
+func (pv *PlanViewModel) ViewBodyLines(store *Store, pal *theme.Palette, width, height int, now time.Time) []string {
 	pv.SyncTheme(pal)
 	if width <= 0 || height <= 0 {
 		return nil
 	}
 	plan := store.ActivePlan
-	pv.SyncPlan(plan)
 
-	lines := make([]string, 0, height)
-	// 1. Top header + divider.
-	lines = append(lines, pv.renderHeader(store, plan, pal, width))
-	lines = append(lines, pal.Ink(theme.RoleQuiet, strings.Repeat("─", width)))
-
-	// Reserve 2 rows at bottom for rule + footer keys.
-	footerH := min(2, max(0, height-2))
-	bodyH := max(0, height-2-footerH)
+	showHint := height >= 4
+	bodyH := height
+	if showHint {
+		bodyH = height - 1
+	}
 	pv.lastBodyH = bodyH
 	pv.lastLeftW = 0
 	pv.stepRowMap = nil
 	pv.selectableRects = pv.selectableRects[:0]
 
-	if bodyH > 0 {
-		var body []string
-		bodyTopY := 2
-		switch {
-		case store.ActivePlanErr != nil && plan == nil:
-			body = []string{
-				"",
-				"  " + pal.Ink(theme.RoleError, "Failed to load plan: "+text.OneLine(store.ActivePlanErr.Error())),
-			}
-		case plan == nil:
-			body = []string{
-				"",
-				"  " + pal.Ink(theme.RoleQuiet, "Loading plan…"),
-			}
-		case pv.historyMode:
-			body = pv.renderHistory(store, plan, pal, width, bodyH)
-			pv.selectableRects = append(pv.selectableRects, selRect{minX: 0, maxX: width - 1, minY: bodyTopY, maxY: bodyTopY + bodyH - 1})
-		case pv.fullDetail || width < 70:
-			body = pv.renderDetailPane(store, plan, pal, width, bodyH, now)
-			if width >= 18 && bodyH >= 4 {
-				pv.selectableRects = append(pv.selectableRects, selRect{minX: 1, maxX: width - 2, minY: bodyTopY + 1, maxY: bodyTopY + bodyH - 2})
-			} else {
-				pv.selectableRects = append(pv.selectableRects, selRect{minX: 0, maxX: width - 1, minY: bodyTopY, maxY: bodyTopY + bodyH - 1})
-			}
-		default:
-			leftW := max(28, min(46, width*42/100))
-			pv.lastLeftW = leftW
-			rightW := max(20, width-leftW-1)
-			leftLines := pv.renderStepsPane(store, plan, pal, leftW, bodyH, now)
-			rightLines := pv.renderDetailPane(store, plan, pal, rightW, bodyH, now)
-			// Publish separate rects per card so dragging inside one card never crosses "│ │".
-			if leftW >= 16 && bodyH >= 4 {
-				pv.selectableRects = append(pv.selectableRects, selRect{minX: 1, maxX: leftW - 2, minY: bodyTopY + 1, maxY: bodyTopY + bodyH - 2})
-			} else {
-				pv.selectableRects = append(pv.selectableRects, selRect{minX: 0, maxX: leftW - 1, minY: bodyTopY, maxY: bodyTopY + bodyH - 1})
-			}
-			rightStartX := leftW + 1
-			if rightW >= 18 && bodyH >= 4 {
-				pv.selectableRects = append(pv.selectableRects, selRect{minX: rightStartX + 1, maxX: rightStartX + rightW - 2, minY: bodyTopY + 1, maxY: bodyTopY + bodyH - 2})
-			} else {
-				pv.selectableRects = append(pv.selectableRects, selRect{minX: rightStartX, maxX: rightStartX + rightW - 1, minY: bodyTopY, maxY: bodyTopY + bodyH - 1})
-			}
-			leftBlank := text.Spaces(leftW)
-			rightBlank := text.Spaces(rightW)
-			body = make([]string, bodyH)
-			for i := range bodyH {
-				l := leftBlank
-				if i < len(leftLines) {
-					l = leftLines[i]
-				}
-				r := rightBlank
-				if i < len(rightLines) {
-					r = rightLines[i]
-				}
-				body[i] = l + " " + r
-			}
+	var body []string
+	switch {
+	case store.ActivePlanErr != nil && plan == nil:
+		body = []string{
+			text.Spaces(width),
+			text.Fit("  "+pal.Ink(theme.RoleError, "Failed to load plan: "+text.OneLine(store.ActivePlanErr.Error())), width),
 		}
-		if !pv.historyMode && !pv.fullDetail && width >= 70 && plan != nil {
-			lines = append(lines, body...)
+	case plan == nil:
+		body = []string{
+			text.Spaces(width),
+			text.Fit("  "+pal.Ink(theme.RoleQuiet, "Loading plan…"), width),
+		}
+	case pv.historyMode:
+		body = pv.renderHistory(store, plan, pal, width, bodyH)
+		pv.selectableRects = append(pv.selectableRects, selRect{minX: 0, maxX: width - 1, minY: 0, maxY: bodyH - 1})
+	case pv.fullDetail || width < 70:
+		body = pv.renderDetailPane(store, plan, pal, width, bodyH, now)
+		if width >= 18 && bodyH >= 4 {
+			pv.selectableRects = append(pv.selectableRects, selRect{minX: 1, maxX: width - 2, minY: 1, maxY: bodyH - 2})
 		} else {
-			for i := range bodyH {
-				line := ""
-				if i < len(body) {
-					line = body[i]
-				}
-				lines = append(lines, text.Fit(line, width))
+			pv.selectableRects = append(pv.selectableRects, selRect{minX: 0, maxX: width - 1, minY: 0, maxY: bodyH - 1})
+		}
+	default:
+		leftW := max(28, min(46, width*42/100))
+		pv.lastLeftW = leftW
+		rightW := max(20, width-leftW-1)
+		leftLines := pv.renderStepsPane(store, plan, pal, leftW, bodyH, now)
+		rightLines := pv.renderDetailPane(store, plan, pal, rightW, bodyH, now)
+		// Publish separate rects per card so dragging inside one card never crosses "│ │".
+		if leftW >= 16 && bodyH >= 4 {
+			pv.selectableRects = append(pv.selectableRects, selRect{minX: 1, maxX: leftW - 2, minY: 1, maxY: bodyH - 2})
+		} else {
+			pv.selectableRects = append(pv.selectableRects, selRect{minX: 0, maxX: leftW - 1, minY: 0, maxY: bodyH - 1})
+		}
+		rightStartX := leftW + 1
+		if rightW >= 18 && bodyH >= 4 {
+			pv.selectableRects = append(pv.selectableRects, selRect{minX: rightStartX + 1, maxX: rightStartX + rightW - 2, minY: 1, maxY: bodyH - 2})
+		} else {
+			pv.selectableRects = append(pv.selectableRects, selRect{minX: rightStartX, maxX: rightStartX + rightW - 1, minY: 0, maxY: bodyH - 1})
+		}
+		leftBlank := text.Spaces(leftW)
+		rightBlank := text.Spaces(rightW)
+		body = make([]string, bodyH, height)
+		for i := range bodyH {
+			l := leftBlank
+			if i < len(leftLines) {
+				l = leftLines[i]
 			}
+			r := rightBlank
+			if i < len(rightLines) {
+				r = rightLines[i]
+			}
+			body[i] = l + " " + r
 		}
 	}
 
-	if footerH == 2 {
-		lines = append(lines, pal.Ink(theme.RoleQuiet, strings.Repeat("─", width)))
-		lines = append(lines, pv.renderFooter(store, pal, width))
-	} else if footerH == 1 {
-		lines = append(lines, pv.renderFooter(store, pal, width))
+	// The panes and history rows are already fitted. Do not rescan all
+	// their styled text just to add the footer.
+	body = body[:min(bodyH, len(body))]
+	for len(body) < bodyH {
+		body = append(body, text.Spaces(width))
 	}
+	if showHint {
+		body = append(body, pv.renderFooter(store, pal, width))
+	}
+	return body
+}
 
-	blank := text.Spaces(width)
-	for len(lines) < height {
-		lines = append(lines, blank)
+// ViewLines renders the plan step view standalone to exact width x height.
+func (pv *PlanViewModel) ViewLines(store *Store, pal *theme.Palette, width, height int, now time.Time) []string {
+	if width <= 0 || height <= 0 {
+		return nil
 	}
-	return lines[:height]
+	header := pv.RenderHeaderSegment(store, pal, width)
+	return append([]string{header}, pv.ViewBodyLines(store, pal, width, height-1, now)...)
 }
 
 type planHeaderCacheKey struct {
@@ -646,8 +639,8 @@ func (pv *PlanViewModel) renderHeader(store *Store, plan *sdk.Plan, pal *theme.P
 		statusBadge := st.PillIdle.Render("OPEN")
 		switch {
 		case hk.running:
-			glyph = pal.Ink(theme.RoleWarning, "◐")
-			statusBadge = st.PillWarning.Render("RUNNING")
+			glyph = pal.Ink(theme.RoleRunning, "◐")
+			statusBadge = st.PillRunning.Render("RUNNING")
 		case hk.complete:
 			glyph = pal.Ink(theme.RoleSuccess, "✓")
 			statusBadge = st.PillSuccess.Render("COMPLETE")
@@ -662,9 +655,7 @@ func (pv *PlanViewModel) renderHeader(store *Store, plan *sdk.Plan, pal *theme.P
 		left := " " + statusBadge + " " + glyph + " " + st.HeaderTitle.Render(text.Truncate(text.OneLine(plan.Title), titleRoom))
 		line = joinLeftRight(left, right, width)
 	}
-	if st.HeaderBarInk != "" {
-		line = theme.Surface(line, st.HeaderBarInk)
-	}
+	line = pal.PaintChrome(line)
 	pv.headerCacheKey = hk
 	pv.headerCacheVal = line
 	pv.headerCacheValid = true
@@ -727,8 +718,8 @@ func (pv *PlanViewModel) renderStepsPane(store *Store, plan *sdk.Plan, pal *them
 		right := ""
 		switch {
 		case activeRun != nil:
-			glyph = pal.Ink(theme.RoleWarning, "◐")
-			right = pal.Ink(theme.RoleWarning, "running") + " "
+			glyph = pal.Ink(theme.RoleRunning, "◐")
+			right = pal.Ink(theme.RoleRunning, "running") + " "
 		case st.Status == "done":
 			glyph = pal.Ink(theme.RoleSuccess, "✓")
 		case st.Status == "blocked":
@@ -1144,7 +1135,6 @@ func (pl *PlansListModel) buildRows(store *Store) []planListRow {
 	if len(store.Plans) == 0 {
 		return nil
 	}
-	pl.ensureDefaults(store)
 
 	type wsGroup struct {
 		label     string
@@ -1215,18 +1205,24 @@ func (pl *PlansListModel) Open(fromRailKey string) {
 	pl.initialized = false
 }
 
+func (pl *PlansListModel) syncRows(store *Store) {
+	if len(store.Plans) > 0 {
+		pl.ensureDefaults(store)
+	}
+	pl.cursor = min(pl.cursor, max(0, len(pl.buildRows(store))-1))
+}
+
 func (pl *PlansListModel) FromRailKey() string { return pl.fromRailKey }
 
-func (pl PlansListModel) HandleClick(y int, store *Store) (PlansListModel, tea.Cmd) {
-	if y < 2 {
+func (pl PlansListModel) HandleClick(bodyY int, store *Store) (PlansListModel, tea.Cmd) {
+	if bodyY < 0 {
 		return pl, nil
 	}
-	rowIdx := y - 2
-	if pl.lastBodyH > 0 && rowIdx >= pl.lastBodyH {
+	if pl.lastBodyH > 0 && bodyY >= pl.lastBodyH {
 		return pl, nil
 	}
 	rows := pl.buildRows(store)
-	idx := pl.scroll + rowIdx
+	idx := pl.scroll + bodyY
 	if idx < 0 || idx >= len(rows) {
 		return pl, nil
 	}
@@ -1306,94 +1302,89 @@ func (pl PlansListModel) Update(msg tea.Msg, store *Store) (PlansListModel, tea.
 	return pl, nil
 }
 
-func (pl *PlansListModel) ViewLines(store *Store, pal *theme.Palette, width, height int) []string {
+func (pl *PlansListModel) RenderHeaderSegment(store *Store, pal *theme.Palette, width int) string {
+	line := joinLeftRight(
+		" "+pal.Ink(theme.RoleStrong, "ALL PLANS"),
+		pal.Ink(theme.RoleQuiet, fmt.Sprintf("%d total", len(store.Plans)))+" ",
+		width,
+	)
+	return pal.PaintChrome(line)
+}
+
+func (pl *PlansListModel) ViewBodyLines(store *Store, pal *theme.Palette, width, height int) []string {
 	if width <= 0 || height <= 0 {
 		return nil
 	}
 	rows := pl.buildRows(store)
-	if pl.cursor >= len(rows) {
-		pl.cursor = max(0, len(rows)-1)
-	}
 	lines := make([]string, 0, height)
-	lines = append(lines, joinLeftRight(
-		" "+pal.Ink(theme.RoleStrong, "ALL PLANS"),
-		pal.Ink(theme.RoleQuiet, fmt.Sprintf("%d total", len(store.Plans)))+" ",
-		width,
-	))
-	lines = append(lines, pal.Ink(theme.RoleQuiet, strings.Repeat("─", width)))
-
-	footerH := min(2, max(0, height-2))
-	bodyH := max(0, height-2-footerH)
+	bodyH := height
 	pl.lastBodyH = bodyH
-	if bodyH > 0 {
-		if len(rows) == 0 {
-			lines = append(lines, text.Fit("  "+pal.Ink(theme.RoleQuiet, "No plans saved yet."), width))
-		} else {
-			if pl.cursor < pl.scroll {
-				pl.scroll = pl.cursor
-			}
-			if pl.cursor >= pl.scroll+bodyH {
-				pl.scroll = pl.cursor - bodyH + 1
-			}
-			maxScroll := max(0, len(rows)-bodyH)
-			pl.scroll = max(0, min(pl.scroll, maxScroll))
+	if len(rows) == 0 {
+		lines = append(lines, text.Fit("  "+pal.Ink(theme.RoleQuiet, "No plans saved yet."), width))
+	} else {
+		if pl.cursor < pl.scroll {
+			pl.scroll = pl.cursor
+		}
+		if pl.cursor >= pl.scroll+bodyH {
+			pl.scroll = pl.cursor - bodyH + 1
+		}
+		maxScroll := max(0, len(rows)-bodyH)
+		pl.scroll = max(0, min(pl.scroll, maxScroll))
 
-			end := min(len(rows), pl.scroll+bodyH)
-			for i := pl.scroll; i < end; i++ {
-				r := rows[i]
-				isSel := i == pl.cursor
-				mark := "  "
-				if isSel {
-					mark = pal.Ink(theme.RoleCursor, "› ")
+		end := min(len(rows), pl.scroll+bodyH)
+		for i := pl.scroll; i < end; i++ {
+			r := rows[i]
+			isSel := i == pl.cursor
+			mark := "  "
+			if isSel {
+				mark = pal.Ink(theme.RoleCursor, "› ")
+			}
+			if r.isHeader {
+				arrow := "▸"
+				if r.expanded {
+					arrow = "▾"
 				}
-				if r.isHeader {
-					arrow := "▸"
-					if r.expanded {
-						arrow = "▾"
-					}
-					row := joinLeftRight(
-						mark+pal.Ink(theme.RoleQuiet, arrow)+" "+pal.Ink(theme.RoleStrong, text.Truncate(r.wsName, max(8, width-14))),
-						pal.Ink(theme.RoleQuiet, fmt.Sprintf("%d", r.wsCount))+" ",
-						width,
-					)
-					if isSel {
-						row = pal.PaintSelectedRow(row, true)
-					}
-					lines = append(lines, row)
-					continue
-				}
-				p := r.plan
-				glyph, status := planSummaryBadge(p, pal)
-				right := status + " "
-				titleRoom := max(8, width-text.Width(right)-9)
-				title := text.Truncate(text.OneLine(p.Title), titleRoom)
-				if p.Closed {
-					title = pal.Ink(theme.RoleQuiet, title)
-				} else {
-					title = pal.Ink(theme.RoleNormal, title)
-				}
-				row := joinLeftRight(mark+"  "+glyph+" "+title, right, width)
+				row := joinLeftRight(
+					mark+pal.Ink(theme.RoleQuiet, arrow)+" "+pal.Ink(theme.RoleStrong, text.Truncate(r.wsName, max(8, width-14))),
+					pal.Ink(theme.RoleQuiet, fmt.Sprintf("%d", r.wsCount))+" ",
+					width,
+				)
 				if isSel {
 					row = pal.PaintSelectedRow(row, true)
 				}
 				lines = append(lines, row)
+				continue
 			}
+			p := r.plan
+			glyph, status := planSummaryBadge(p, pal)
+			right := status + " "
+			titleRoom := max(8, width-text.Width(right)-9)
+			title := text.Truncate(text.OneLine(p.Title), titleRoom)
+			if p.Closed {
+				title = pal.Ink(theme.RoleQuiet, title)
+			} else {
+				title = pal.Ink(theme.RoleNormal, title)
+			}
+			row := joinLeftRight(mark+"  "+glyph+" "+title, right, width)
+			if isSel {
+				row = pal.PaintSelectedRow(row, true)
+			}
+			lines = append(lines, row)
 		}
 	}
 	blank := text.Spaces(width)
-	for len(lines) < height-footerH {
-		lines = append(lines, blank)
-	}
-	if footerH == 2 {
-		lines = append(lines, pal.Ink(theme.RoleQuiet, strings.Repeat("─", width)))
-		lines = append(lines, text.Fit(" "+pal.Ink(theme.RoleQuiet, "↑↓ move  ←→ fold  ↵ open  esc back"), width))
-	} else if footerH == 1 {
-		lines = append(lines, text.Fit(" "+pal.Ink(theme.RoleQuiet, "↑↓ move  ←→ fold  ↵ open  esc back"), width))
-	}
 	for len(lines) < height {
 		lines = append(lines, blank)
 	}
 	return lines[:height]
+}
+
+func (pl *PlansListModel) ViewLines(store *Store, pal *theme.Palette, width, height int) []string {
+	if width <= 0 || height <= 0 {
+		return nil
+	}
+	header := pl.RenderHeaderSegment(store, pal, width)
+	return append([]string{header}, pl.ViewBodyLines(store, pal, width, height-1)...)
 }
 
 func planSummaryBadge(p sdk.PlanSummary, pal *theme.Palette) (glyph string, status string) {
@@ -1413,20 +1404,15 @@ func planSummaryBadge(p sdk.PlanSummary, pal *theme.Palette) (glyph string, stat
 
 // AgentLogModel renders a subagent's live public log in the main pane.
 type AgentLogModel struct {
-	keys             AgentLogKeys
-	help             help.Model
-	vp               viewport.Model
-	workerID         sdk.ID
-	fromRailKey      string
-	atBottom         bool
-	lastSig          string
-	lastThemeRev     uint64
-	tailCache        workerTailCache
-	fittedBody       []string
-	footerCacheW     int
-	footerCacheRev   uint64
-	footerCacheVal   string
-	footerCacheValid bool
+	keys         AgentLogKeys
+	vp           viewport.Model
+	workerID     sdk.ID
+	fromRailKey  string
+	atBottom     bool
+	lastSig      string
+	lastThemeRev uint64
+	tailCache    workerTailCache
+	fittedBody   []string
 }
 
 func NewAgentLogModel(keys AgentLogKeys, pal *theme.Palette) AgentLogModel {
@@ -1434,12 +1420,7 @@ func NewAgentLogModel(keys AgentLogKeys, pal *theme.Palette) AgentLogModel {
 	vp.MouseWheelEnabled = true
 	vp.MouseWheelDelta = 3
 	vp.SetHorizontalStep(0)
-	h := help.New()
-	h.ShortSeparator = "  "
-	if pal != nil {
-		h.Styles = pal.HelpStyles()
-	}
-	return AgentLogModel{keys: keys, help: h, vp: vp, atBottom: true}
+	return AgentLogModel{keys: keys, vp: vp, atBottom: true}
 }
 
 func (al *AgentLogModel) Open(workerID sdk.ID, fromRailKey string) {
@@ -1505,26 +1486,13 @@ func (al AgentLogModel) Update(msg tea.Msg) (AgentLogModel, tea.Cmd) {
 	return al, nil
 }
 
-func (al *AgentLogModel) ViewLines(store *Store, pal *theme.Palette, width, height int, now time.Time) []string {
-	if pal != nil && al.lastThemeRev != pal.Revision {
-		al.lastThemeRev = pal.Revision
-		al.help.Styles = pal.HelpStyles()
-		al.lastSig = ""
-		al.footerCacheValid = false
-	}
-	if width <= 0 || height <= 0 {
-		return nil
-	}
+func (al *AgentLogModel) RenderHeaderSegment(store *Store, pal *theme.Palette, width int, now time.Time) string {
 	info, ok := store.FindSubagent(al.workerID)
-	lines := make([]string, 0, height)
 	title := "Subagent"
 	right := ""
 	if ok {
-		title = text.OneLine(info.Worker.Title)
+		title = FormatAgentLabel(info.Worker)
 		var meta []string
-		if info.Worker.Model != "" {
-			meta = append(meta, shortModelName(info.Worker.Model))
-		}
 		if info.Worker.Thinking != "" {
 			meta = append(meta, info.Worker.Thinking)
 		}
@@ -1534,7 +1502,7 @@ func (al *AgentLogModel) ViewLines(store *Store, pal *theme.Palette, width, heig
 		}
 		right = pal.Ink(theme.RoleQuiet, strings.Join(meta, " · ")) + " "
 	}
-	glyph := pal.Ink(theme.RoleWarning, "◐")
+	glyph := pal.Ink(theme.RoleRunning, "◐")
 	if ok && !info.Worker.Active() {
 		if info.Worker.Status == "ok" {
 			glyph = pal.Ink(theme.RoleSuccess, "✓")
@@ -1543,15 +1511,23 @@ func (al *AgentLogModel) ViewLines(store *Store, pal *theme.Palette, width, heig
 		}
 	}
 	left := " " + glyph + " " + pal.Ink(theme.RoleStrong, text.Truncate(title, max(8, width-text.Width(right)-5)))
-	lines = append(lines, joinLeftRight(left, right, width))
-	lines = append(lines, pal.Ink(theme.RoleQuiet, strings.Repeat("─", width)))
+	return pal.PaintChrome(joinLeftRight(left, right, width))
+}
 
-	footerH := min(2, max(0, height-2))
-	bodyH := max(1, height-2-footerH)
+func (al *AgentLogModel) ViewBodyLines(store *Store, pal *theme.Palette, width, height int, now time.Time) []string {
+	if pal != nil && al.lastThemeRev != pal.Revision {
+		al.lastThemeRev = pal.Revision
+		al.lastSig = ""
+	}
+	if width <= 0 || height <= 0 {
+		return nil
+	}
+	info, ok := store.FindSubagent(al.workerID)
+	bodyH := height
 	al.vp.SetWidth(width)
 	al.vp.SetHeight(bodyH)
 
-	sig := string(al.workerID) + "|" + strconv.Itoa(width)
+	sig := string(al.workerID) + "|" + strconv.Itoa(width) + "|" + strconv.FormatUint(store.subagentsRev, 10)
 	if ok {
 		sig += "|" + info.Worker.Status + "|" + strconv.Itoa(len(info.Worker.Text)) + "|" + info.Worker.Detail
 	}
@@ -1585,6 +1561,7 @@ func (al *AgentLogModel) ViewLines(store *Store, pal *theme.Palette, width, heig
 		}
 	}
 
+	lines := make([]string, 0, bodyH)
 	blank := text.Spaces(width)
 	offset := al.vp.YOffset()
 	for i := range bodyH {
@@ -1595,25 +1572,13 @@ func (al *AgentLogModel) ViewLines(store *Store, pal *theme.Palette, width, heig
 			lines = append(lines, blank)
 		}
 	}
-	if footerH > 0 {
-		if footerH == 2 {
-			lines = append(lines, pal.Ink(theme.RoleQuiet, strings.Repeat("─", width)))
-		}
-		var themeRev uint64
-		if pal != nil {
-			themeRev = pal.Revision
-		}
-		if !al.footerCacheValid || al.footerCacheW != width || al.footerCacheRev != themeRev {
-			al.help.SetWidth(max(1, width-2))
-			al.footerCacheVal = text.Fit(" "+al.help.View(al.keys), width)
-			al.footerCacheW = width
-			al.footerCacheRev = themeRev
-			al.footerCacheValid = true
-		}
-		lines = append(lines, al.footerCacheVal)
+	return lines
+}
+
+func (al *AgentLogModel) ViewLines(store *Store, pal *theme.Palette, width, height int, now time.Time) []string {
+	if width <= 0 || height <= 0 {
+		return nil
 	}
-	for len(lines) < height {
-		lines = append(lines, blank)
-	}
-	return lines[:height]
+	header := al.RenderHeaderSegment(store, pal, width, now)
+	return append([]string{header}, al.ViewBodyLines(store, pal, width, height-1, now)...)
 }

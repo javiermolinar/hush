@@ -11,7 +11,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/colorprofile"
 	"github.com/javiermolinar/hush/sdk"
-	"github.com/javiermolinar/hush/tui/internal/theme"
 )
 
 var benchSink string
@@ -244,5 +243,58 @@ func BenchmarkLinkedStreaming(b *testing.B) {
 	}
 }
 
-// Keep theme import used if extended later.
-var _ = theme.FillOn
+func newLinkedHistoryModel(ctx context.Context) *Model {
+	m := New(ctx, nil, Options{ThemeName: "terminal", NoSaveTheme: true, Fills: FillOn})
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+	m.Update(SwitchThreadMsg{ThreadID: "1"})
+	entries := perfEntries("1", 40)
+	for i := range entries {
+		entries[i].Messages[0].Blocks[0].Text = perfLinkedAnswer(4096)
+	}
+	m.store.ApplySnapshot(sdk.Snapshot{State: sdk.State{Thread: sdk.Thread{ID: "1"}, Window: sdk.TranscriptWindow{Entries: entries}}}, m.now)
+	return m
+}
+
+func BenchmarkColdMarkdownJump(b *testing.B) {
+	m := newLinkedHistoryModel(b.Context())
+	defer m.Close()
+	m.View()
+	for b.Loop() {
+		b.StopTimer()
+		m.Update(tea.KeyPressMsg{Code: tea.KeyEnd, Mod: tea.ModCtrl})
+		m.View()
+		clear(m.threadView.cache)
+		b.StartTimer()
+		m.Update(tea.KeyPressMsg{Code: tea.KeyHome, Mod: tea.ModCtrl})
+		benchSink = m.View().Content
+	}
+}
+
+func BenchmarkTypingLargeTool(b *testing.B) {
+	m := New(b.Context(), nil, Options{ThemeName: "terminal", NoSaveTheme: true, Fills: FillOn})
+	defer m.Close()
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+	m.Update(SwitchThreadMsg{ThreadID: "1"})
+	entries := perfEntries("1", 1)
+	entries[0].Messages[0].Blocks = []sdk.Block{{
+		Type: "toolCall", Name: "write", ID: "call1",
+		Arguments: []byte(`{"path":"file.txt","content":"` + strings.Repeat("a", 256<<10) + `"}`),
+	}}
+	m.store.ApplySnapshot(sdk.Snapshot{State: sdk.State{
+		Thread: sdk.Thread{ID: "1"}, Run: &sdk.Run{TaskID: "123"},
+		Tools:  []sdk.Tool{{Name: "write", CallID: "call1", Status: "running"}},
+		Window: sdk.TranscriptWindow{Entries: entries},
+	}}, m.now)
+	if _, activity := m.store.ActiveActivityText(); activity != "editing file.txt" {
+		b.Fatal(activity)
+	}
+	m.View()
+	for i := 0; b.Loop(); i++ {
+		k := tea.KeyPressMsg{Code: 'z', Text: "z"}
+		if i%2 == 1 {
+			k = tea.KeyPressMsg{Code: tea.KeyBackspace}
+		}
+		m.Update(k)
+		benchSink = m.View().Content
+	}
+}

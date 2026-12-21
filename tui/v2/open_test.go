@@ -139,6 +139,7 @@ func new27WorkspaceHistoricFixture(t *testing.T, opts Options) (*Model, *fakeBac
 	}
 	opts.NoSaveTheme = true
 	m := New(context.Background(), fb, opts)
+	m.Update(tea.BackgroundColorMsg{Color: theme.RGB(0x1e1e2e)})
 	m.now = t0
 	m.Update(helloMsg{hello: sdk.Hello{Version: 1, Epoch: "e1"}})
 
@@ -215,16 +216,19 @@ func TestOpenVirtualWorkspaceRowGoldens(t *testing.T) {
 		if strings.Contains(plain, "ACTIVE") {
 			t.Fatalf("ACTIVE section must not exist:\n%s", plain)
 		}
-		for _, want := range []string{"▾ open", "3", "◐ hush:code look", "✓ loki:logql", "sdk-go:replica apply"} {
+		for _, want := range []string{"▾ open", "3", "◐ hush:code look", "✓ loki:logql", "replica apply"} {
 			if !strings.Contains(plain, want) {
 				t.Errorf("expected %q in 3-child view:\n%s", want, plain)
 			}
 		}
-		// Idle thread in `open` must have NO ○ glyph.
+		// Idle thread in `open` must have NO ○ glyph and omit current workspace prefix.
 		for _, line := range strings.Split(plain, "\n") {
 			railPart := strings.Split(line, "│")[0]
-			if strings.Contains(railPart, "sdk-go:replica") && strings.Contains(railPart, "○") {
+			if strings.Contains(railPart, "replica apply") && strings.Contains(railPart, "○") {
 				t.Errorf("idle child in `open` must have no glyph, got %q", railPart)
+			}
+			if strings.Contains(railPart, "sdk-go:replica") {
+				t.Errorf("current-workspace child in `open` must omit workspace prefix, got %q", railPart)
 			}
 		}
 		assertGolden(t, "open-27ws-3", frame, 140, 30)
@@ -260,7 +264,7 @@ func TestOpenVirtualWorkspaceRowGoldens(t *testing.T) {
 		}
 		expFrame := m.View().Content
 		expPlain := ansi.Strip(expFrame)
-		if !strings.Contains(expPlain, "sdk-go:replica") || !strings.Contains(expPlain, "show fewer") {
+		if !strings.Contains(expPlain, "replica apply") || !strings.Contains(expPlain, "show fewer") {
 			t.Fatalf("expected 9th row and 'show fewer' after expanding '+1 more':\n%s", expPlain)
 		}
 		assertGolden(t, "open-27ws-9-expanded", expFrame, 140, 34)
@@ -328,10 +332,10 @@ func TestOpenVirtualWorkspaceRowGoldens(t *testing.T) {
 
 		narrowFrame := m.View().Content
 		narrowLine0 := strings.Split(ansi.Strip(narrowFrame), "\n")[0]
-		// Only 1 waiting (110), 1 running (100), 1 unread (104) are in `open`.
-		for _, want := range []string{"⏎1", "◐1", "✓1"} {
+		// Narrow unified Chrome header collapses left cell to HUSH + dot and shows breadcrumb + ctx/tok/$.
+		for _, want := range []string{"HUSH", "●", "replica apply · sdk-go", "ctx", "$1.42"} {
 			if !strings.Contains(narrowLine0, want) {
-				t.Errorf("narrow strip missing %q: %q", want, narrowLine0)
+				t.Errorf("narrow header missing %q: %q", want, narrowLine0)
 			}
 		}
 		assertGolden(t, "open-27ws-narrow", narrowFrame, 80, 24)
@@ -555,7 +559,7 @@ func TestOpenWorkingSetBehavior(t *testing.T) {
 
 		// Mouse click on `open` row unfolds it again.
 		_ = m.View()
-		openY := m.rail.openStartY
+		openY := m.lastTopH + m.rail.openStartY
 		m.Update(tea.MouseClickMsg{X: 5, Y: openY, Button: tea.MouseLeft})
 		if !m.store.OpenRowExpanded {
 			t.Fatal("expected mouse click on `open` row to unfold it")
@@ -625,7 +629,7 @@ func TestOpenWorkingSetBehavior(t *testing.T) {
 			}
 		}
 		railHelp := ansi.Strip(strings.Join(m.threadView.RenderFullHelp(&m.palette, FocusRail, 140), "\n"))
-		for _, want := range []string{"x", "dismiss", "ctrl+j", "ctrl+k", "alt+1-9"} {
+		for _, want := range []string{"x", "close", "ctrl+j", "ctrl+k", "alt+1-9"} {
 			if !strings.Contains(railHelp, want) {
 				t.Errorf("expected %q in rail '?' help:\n%s", want, railHelp)
 			}
@@ -663,8 +667,8 @@ func TestOpen27WorkspacesDarkAndLight(t *testing.T) {
 			if m.palette.Light != p.light {
 				t.Fatalf("expected palette.Light=%v, got %v", p.light, m.palette.Light)
 			}
-			if m.palette.RailSurface == nil || m.palette.RailSurfaceInk == "" {
-				t.Fatalf("%s: expected non-empty RailSurface tint", p.name)
+			if m.palette.Chrome == nil || m.palette.ChromeInk == "" {
+				t.Fatalf("%s: expected non-empty Chrome surface", p.name)
 			}
 			for _, role := range []theme.Role{theme.RoleQuiet, theme.RoleAccent, theme.RoleSuccess, theme.RoleWarning, theme.RoleError} {
 				if sw := m.palette.Swatch(role); sw != nil {
@@ -675,31 +679,31 @@ func TestOpen27WorkspacesDarkAndLight(t *testing.T) {
 			}
 			for _, role := range []theme.Role{theme.RoleNormal, theme.RoleQuiet} {
 				if sw := m.palette.Swatch(role); sw != nil {
-					if ratio := theme.ContrastRatio(sw, m.palette.RailSurface); ratio < theme.MinTextContrast {
-						t.Errorf("%s role %d contrast on RailSurface %.2f < %.1f", p.name, role, ratio, theme.MinTextContrast)
+					if ratio := theme.ContrastRatio(sw, m.palette.Chrome); ratio < theme.MinTextContrast {
+						t.Errorf("%s role %d contrast on Chrome %.2f < %.1f", p.name, role, ratio, theme.MinTextContrast)
 					}
 				}
 			}
 
-			// Verify full-width RailSurface tint, Primary bold `open` name, and hairline separator.
+			// Verify full-width Highlight on `open`, Primary bold `open` name, and blank Chrome spacing row below.
 			m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
 			wideFrame := m.View().Content
 			assertFrameGeometry(t, wideFrame, 140, 30)
 			rawLines := strings.Split(wideFrame, "\n")
-			openHeaderLine := rawLines[m.rail.openStartY]
-			if !strings.HasPrefix(openHeaderLine, m.palette.RailSurfaceInk) {
-				t.Errorf("%s: expected `open` header row painted full-width with RailSurfaceInk", p.name)
+			openHeaderLine := rawLines[m.lastTopH+m.rail.openStartY]
+			if !strings.HasPrefix(openHeaderLine, m.palette.HighlightInk) {
+				t.Errorf("%s: expected `open` header row painted full-width with HighlightInk", p.name)
 			}
 			if !strings.Contains(openHeaderLine, m.palette.Ink(theme.RoleStrong, "open")) {
 				t.Errorf("%s: expected `open` name styled in Primary bold (RoleStrong)", p.name)
 			}
-			firstChildLine := rawLines[m.rail.openStartY+1]
-			if !strings.HasPrefix(firstChildLine, m.palette.RailSurfaceInk) {
-				t.Errorf("%s: expected `open` child row painted full-width with RailSurfaceInk", p.name)
+			firstChildLine := rawLines[m.lastTopH+m.rail.openStartY+1]
+			if !strings.HasPrefix(firstChildLine, m.palette.HighlightInk) {
+				t.Errorf("%s: expected `open` child row painted full-width with HighlightInk", p.name)
 			}
-			sepPlain := ansi.Strip(strings.Split(rawLines[m.rail.openEndY], "│")[0])
-			if sepPlain != strings.Repeat("─", RailWidth) {
-				t.Errorf("%s: expected hairline separator directly below last `open` child, got %q", p.name, sepPlain)
+			sepPlain := ansi.Strip(strings.Split(rawLines[m.lastTopH+m.rail.openEndY], "│")[0])
+			if sepPlain != strings.Repeat(" ", RailWidth) {
+				t.Errorf("%s: expected blank Chrome spacing row below last `open` child, got %q", p.name, sepPlain)
 			}
 
 			capture := func(label string, w, h int) {
@@ -720,11 +724,11 @@ func TestOpen27WorkspacesDarkAndLight(t *testing.T) {
 			m.store.OpenRowExpanded = false
 			m.rail.Sync(m.store)
 			capture("27ws-collapsed", 140, 30)
-			// Verify hairline separator sits directly below `open` row when collapsed too.
+			// Verify blank Chrome spacing row sits directly below `open` row when collapsed too.
 			collapsedLines := strings.Split(m.View().Content, "\n")
-			colSepPlain := ansi.Strip(strings.Split(collapsedLines[m.rail.openEndY], "│")[0])
-			if colSepPlain != strings.Repeat("─", RailWidth) {
-				t.Errorf("%s: expected hairline separator directly below collapsed `open` row, got %q", p.name, colSepPlain)
+			colSepPlain := ansi.Strip(strings.Split(collapsedLines[m.lastTopH+m.rail.openEndY], "│")[0])
+			if colSepPlain != strings.Repeat(" ", RailWidth) {
+				t.Errorf("%s: expected blank Chrome spacing row below collapsed `open` row, got %q", p.name, colSepPlain)
 			}
 			m.store.OpenRowExpanded = true
 			m.rail.Sync(m.store)

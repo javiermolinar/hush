@@ -1,5 +1,4 @@
- waypoint › 5-second timeout                                         tab ▸ rail 
-────────────────────────────────────────────────────────────────────────────────
+   HUSH  ●  5-second timeout · waypoint                       12.4k tok · $0.04 
   │ Make the fetch timeout configurable without changing the default.           
                                                                                 
   A configurable timeout                                                        
@@ -18,7 +17,8 @@
                                                                                 
                                                                                 
                                                                                 
- IDLE                                                         claude-opus-4 max 
+                                                                                
+                                                              claude-opus-4 max 
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│ you › Message…                                                               │
+│ you › Message…  ·  ? keys                                                    │
 ╰──────────────────────────────────────────────────────────────────────────────╯

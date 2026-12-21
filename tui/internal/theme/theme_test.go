@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/colorprofile"
 )
 
 func TestPaletteContrastDarkAndLight(t *testing.T) {
@@ -55,15 +58,80 @@ func TestSaveSelectionInRoundTrip(t *testing.T) {
 	}
 }
 
+func TestFillPreferenceIsNotTerminalSpecific(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("TERM_PROGRAM", "rex")
+	if ResolveSavedFills("") != FillAuto || EffectiveFills(FillAuto) != FillOff || EffectiveFills(FillOn) != FillOn {
+		t.Fatal("auto must respect Rex, explicit on must override it")
+	}
+	for _, mode := range []FillMode{FillOn, FillOff, FillAuto} {
+		if err := SaveSelectionIn(filepath.Join(home, ".hush"), "panther", mode); err != nil {
+			t.Fatal(err)
+		}
+		if got := ResolveSavedFills(""); got != mode {
+			t.Errorf("saved %s, loaded %s", mode, got)
+		}
+	}
+	t.Setenv("TERM_PROGRAM", "other")
+	if EffectiveFills(ResolveSavedFills("")) != FillOn {
+		t.Fatal("auto should allow fills outside Rex")
+	}
+}
+
+func TestTerminalColorOrderAndSurfaces(t *testing.T) {
+	for _, preset := range Presets {
+		for _, light := range []bool{false, true} {
+			bg, fg := RGB(0x000000), RGB(0xdddddd)
+			if light {
+				bg, fg = fg, bg
+			}
+			for _, bgFirst := range []bool{false, true} {
+				p := Palette{TrueColor: true}
+				msgs := []tea.Msg{tea.ForegroundColorMsg{Color: fg}, tea.BackgroundColorMsg{Color: bg}}
+				if bgFirst {
+					msgs[0], msgs[1] = msgs[1], msgs[0]
+				}
+				p.HandleTerminalMsg(msgs[0], preset, FillOn)
+				if !bgFirst && (p.Fills || p.Ink(RoleNormal, "plain") != "plain" || p.Swatch(RoleStrong) != nil) {
+					t.Fatalf("%s guessed unknown background", preset.Name)
+				}
+				p.HandleTerminalMsg(msgs[1], preset, FillOn)
+				for r, sw := range p.Roles {
+					if Role(r) != RoleFaint && !p.readable(sw.RGB, MinTextContrast) {
+						t.Errorf("%s unreadable role %d", preset.Name, r)
+					}
+				}
+			}
+		}
+	}
+	p := Palette{TrueColor: true, Background: RGB(0)}
+	p.Refresh(NamedTheme{Surface: SurfaceSolid}, FillOn)
+	if p.Chrome != p.Background {
+		t.Fatal("solid panels must use the terminal background")
+	}
+	p.Profile = colorprofile.ANSI256
+	p.Background = RGB(0xffffff)
+	p.Refresh(NamedTheme{}, FillOn)
+	if p.Fills || ContrastRatio(p.Background, p.Swatch(RoleWarning)) < MinTextContrast {
+		t.Fatal("unsafe indexed colors")
+	}
+	for _, role := range []string{"running", "subagent", "secondary", "faint"} {
+		if _, err := Decode("test", []byte(`{"version":1,"base":"terminal","colors":{"`+role+`":"#aabbcc"}}`)); err == nil {
+			t.Errorf("accepted v2-only role %q in v1 file", role)
+		}
+	}
+}
+
 func TestV2StylesPaletteAndContrast(t *testing.T) {
-	// 1. ANSI256 (TrueColor=false) with OSC 4 reported must NOT emit 24-bit RGB
-	//    on border glyphs or non-custom roles; sides and horizontal runs match.
+	// 1. ANSI256 profile must NOT emit 24-bit RGB
+	//    on border glyphs or roles; sides and horizontal runs match.
 	p256 := Palette{
-		Background: color.NRGBA{R: 0x16, G: 0x18, B: 0x20, A: 0xff},
-		Foreground: color.NRGBA{R: 0xe6, G: 0xe9, B: 0xf2, A: 0xff},
+		Background: color.NRGBA{R: 0x0e, G: 0x11, B: 0x16, A: 0xff},
+		Foreground: color.NRGBA{R: 0xe7, G: 0xed, B: 0xf2, A: 0xff},
+		Profile:    colorprofile.ANSI256,
 		TrueColor:  false,
 	}
-	p256.AnsiColors[4] = color.NRGBA{R: 95, G: 135, B: 215, A: 255}
 	p256.Refresh(NamedTheme{Name: TerminalName}, FillOn)
 	s256 := p256.V2()
 	if s256.FocusLeftGlyph != s256.FocusHorizInk.Paint("│") {
@@ -72,11 +140,47 @@ func TestV2StylesPaletteAndContrast(t *testing.T) {
 	if strings.Contains(s256.FocusLeftGlyph, "38;2;") || strings.Contains(s256.PillAccent.Render("RUN"), "38;2;") {
 		t.Fatalf("ANSI256 emitted 24-bit RGB: glyph=%q pill=%q", s256.FocusLeftGlyph, s256.PillAccent.Render("RUN"))
 	}
+	if !strings.Contains(s256.FocusLeftGlyph, "38;5;") {
+		t.Fatalf("ANSI256 expected indexed 38;5; escape, got %q", s256.FocusLeftGlyph)
+	}
 
-	// 2. FillOff must not emit background fills (48;) or reverse video (7m) on pills/buttons.
+	// 2. Basic 16-color ANSI profile must emit basic ANSI codes (no 38;2; or 38;5;) and no surface fills.
+	pANSI := Palette{
+		Background: color.NRGBA{R: 0x0e, G: 0x11, B: 0x16, A: 0xff},
+		Foreground: color.NRGBA{R: 0xe7, G: 0xed, B: 0xf2, A: 0xff},
+		Profile:    colorprofile.ANSI,
+		TrueColor:  false,
+	}
+	pANSI.Refresh(NamedTheme{Name: TerminalName}, FillOn)
+	if pANSI.Fills {
+		t.Fatal("expected basic ANSI profile to disable tinted surface fills")
+	}
+	sANSI := pANSI.V2()
+	for name, out := range map[string]string{
+		"FocusLeftGlyph": sANSI.FocusLeftGlyph,
+		"PillAccent":     sANSI.PillAccent.Render("THINKING"),
+		"PillMeta":       sANSI.PillMeta.Render("model"),
+	} {
+		if strings.Contains(out, "38;2;") || strings.Contains(out, "38;5;") || strings.Contains(out, "48;2;") || strings.Contains(out, "48;5;") {
+			t.Errorf("ANSI profile %s leaked truecolor/256 escape: %q", name, out)
+		}
+	}
+
+	// 3. Ascii / NO_COLOR profile emits no color escapes.
+	pAscii := Palette{
+		Background: color.NRGBA{R: 0x0e, G: 0x11, B: 0x16, A: 0xff},
+		Profile:    colorprofile.Ascii,
+	}
+	pAscii.Refresh(NamedTheme{Name: TerminalName}, FillOn)
+	if got := pAscii.Ink(RoleAccent, "hi"); got != "hi" {
+		t.Fatalf("Ascii profile painted text: %q", got)
+	}
+
+	// 4. FillOff must not emit background fills (48;) or reverse video (7m) on pills/buttons.
 	pOff := Palette{
-		Background: color.NRGBA{R: 0x16, G: 0x18, B: 0x20, A: 0xff},
-		Foreground: color.NRGBA{R: 0xe6, G: 0xe9, B: 0xf2, A: 0xff},
+		Background: color.NRGBA{R: 0x0e, G: 0x11, B: 0x16, A: 0xff},
+		Foreground: color.NRGBA{R: 0xe7, G: 0xed, B: 0xf2, A: 0xff},
+		Profile:    colorprofile.TrueColor,
 		TrueColor:  true,
 	}
 	pOff.Refresh(NamedTheme{Name: TerminalName}, FillOff)
@@ -84,6 +188,7 @@ func TestV2StylesPaletteAndContrast(t *testing.T) {
 	for name, out := range map[string]string{
 		"PillAccent":      sOff.PillAccent.Render("THINKING"),
 		"PillIdle":        sOff.PillIdle.Render("IDLE"),
+		"PillMeta":        sOff.PillMeta.Render("claude-opus-4"),
 		"ButtonPrimary":   sOff.ButtonPrimary.Render("OK"),
 		"ButtonSecondary": sOff.ButtonSecondary.Render("Cancel"),
 	} {
@@ -92,9 +197,109 @@ func TestV2StylesPaletteAndContrast(t *testing.T) {
 		}
 	}
 
-	// 3. Solid pill contrastEndpoint stays >= 4.5:1 even on mid-gray (120,120,120).
+	// 5. HelpStyles never uses SGR Faint (\x1b[2m) for text across profiles.
+	for _, prof := range []colorprofile.Profile{colorprofile.TrueColor, colorprofile.ANSI256, colorprofile.ANSI} {
+		p := Palette{Profile: prof, TrueColor: prof == colorprofile.TrueColor}
+		p.Refresh(NamedTheme{Name: TerminalName}, FillAuto)
+		hs := p.HelpStyles()
+		if rendered := hs.ShortDesc.Render("move"); strings.Contains(rendered, "\x1b[2m") || strings.Contains(rendered, ";2m") {
+			t.Errorf("profile %v HelpStyles emitted SGR Faint: %q", prof, rendered)
+		}
+	}
+
+	// 6. Solid pill contrastEndpoint stays >= 4.5:1 even on mid-gray (120,120,120).
 	midGray := color.NRGBA{R: 120, G: 120, B: 120, A: 255}
 	if r := ContrastRatio(contrastEndpoint(midGray), midGray); r < MinTextContrast {
 		t.Fatalf("contrastEndpoint on mid-gray = %.2f < %.1f", r, MinTextContrast)
+	}
+}
+
+func TestSemanticRoleContrastOnRealSurfaces(t *testing.T) {
+	modes := []struct {
+		name  string
+		light bool
+		bg    color.NRGBA
+	}{
+		{"dark", false, RGB(0x0e1116)},
+		{"light", true, RGB(0xf8f9fb)},
+	}
+	textRoles := []struct {
+		name string
+		role Role
+	}{
+		{"Primary", RoleNormal},
+		{"Heading", RoleStrong},
+		{"Secondary", RoleSecondary},
+		{"Dim", RoleQuiet},
+		{"Blue", RoleAccent},
+		{"Orange", RoleRunning},
+		{"Amber", RoleWarning},
+		{"Green", RoleSuccess},
+		{"Violet", RoleSubagent},
+		{"Red", RoleError},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			p := Palette{
+				Background: mode.bg,
+				Profile:    colorprofile.TrueColor,
+				TrueColor:  true,
+			}
+			p.Refresh(NamedTheme{Name: TerminalName}, FillOn)
+			if p.Light != mode.light {
+				t.Fatalf("Light = %v, want %v", p.Light, mode.light)
+			}
+
+			surfaces := []struct {
+				name string
+				bg   color.Color
+			}{
+				{"ground", p.Ground},
+				{"chrome", p.Chrome},
+				{"highlight", p.Highlight},
+			}
+			for _, surf := range surfaces {
+				if surf.bg == nil {
+					t.Fatalf("missing %s surface", surf.name)
+				}
+				for _, tr := range textRoles {
+					fg := p.Swatch(tr.role)
+					if fg == nil {
+						t.Fatalf("missing swatch for %s", tr.name)
+					}
+					if ratio := ContrastRatio(fg, surf.bg); ratio < MinTextContrast {
+						t.Errorf("%s/%s on %s: contrast %.2f < %.1f", mode.name, tr.name, surf.name, ratio, MinTextContrast)
+					}
+				}
+			}
+
+			// Faint is decoration-only and must meet >= 3.0:1 on ground and rail.
+			faint := p.Swatch(RoleFaint)
+			if faint == nil {
+				t.Fatal("missing RoleFaint swatch")
+			}
+			for _, surf := range surfaces[:2] {
+				if ratio := ContrastRatio(faint, surf.bg); ratio < MinFaintContrast {
+					t.Errorf("%s/Faint on %s: contrast %.2f < %.1f", mode.name, surf.name, ratio, MinFaintContrast)
+				}
+			}
+
+			// Greys must be tinted to the ground's cool hue (never neutral R==G==B).
+			for _, greyRole := range []struct {
+				name string
+				role Role
+			}{
+				{"Primary", RoleNormal},
+				{"Secondary", RoleSecondary},
+				{"Dim", RoleQuiet},
+				{"Faint", RoleFaint},
+			} {
+				r, g, b, _ := p.Swatch(greyRole.role).RGBA()
+				if r == g && g == b {
+					t.Errorf("%s/%s is a neutral grey (%d,%d,%d)", mode.name, greyRole.name, r>>8, g>>8, b>>8)
+				}
+			}
+		})
 	}
 }

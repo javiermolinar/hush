@@ -174,14 +174,16 @@ func TestFoldedComposerPasteAtWrapAndResize(t *testing.T) {
 		view := m.View()
 		assertFrameGeometry(t, view.Content, width, height)
 		outerH := m.threadView.composerOuterHeight()
+		// Main column composer extends to the bottom edge (row height-1).
 		top := height - outerH
-		rows := strings.Split(ansi.Strip(view.Content), "\n")[top:]
+		bottom := height - 1
+		rows := strings.Split(ansi.Strip(view.Content), "\n")[top : bottom+1]
 		if !strings.Contains(strings.Join(strings.Fields(strings.Join(rows, " ")), " "), marker) {
 			t.Errorf("%dx%d: paste marker not visible in composer: %q", width, height, rows)
 		}
-		minY, maxY := top, height-1
+		minY, maxY := top, bottom
 		if m.threadView.composerFramed() {
-			minY, maxY = top+1, height-2
+			minY, maxY = top+1, bottom-1
 		}
 		if c := view.Cursor; c == nil || c.X < 0 || c.X >= width || c.Y < minY || c.Y > maxY {
 			t.Errorf("%dx%d: cursor %+v outside composer rows %d–%d", width, height, c, minY, maxY)
@@ -283,4 +285,123 @@ func TestComposerPasteRequiresActiveComposer(t *testing.T) {
 	check("overlay", large)
 	m.overlay.Close()
 	check("stale clipboard result", composerClipboardMsg{threadID: "2", content: large.Content})
+}
+
+func TestDraftAndCommandOwnershipAcrossSwitch(t *testing.T) {
+	m, fb := newComposerTestModel(t)
+	m.Update(tea.PasteMsg{Content: "earlier"})
+	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	drainCmds(t, m, cmd, 3)
+	scratch := strings.Repeat("scratch\n", 15)
+	m.Update(tea.PasteMsg{Content: scratch})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+	if m.threadView.composer.Value() != "earlier" {
+		t.Fatal("history recall did not start")
+	}
+	m.Update(SwitchThreadMsg{ThreadID: "3"})
+	m.Update(tea.PasteMsg{Content: "thread three"})
+	m.Update(SwitchThreadMsg{ThreadID: "1"})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	if got := m.threadView.composer.draft().expanded(); got != scratch {
+		t.Fatalf("history lost unsent draft: %q", got)
+	}
+	image := sdk.Image{MIMEType: "image/png", Data: []byte("example")}
+	m.threadView.AddStagedImage("one.png", image)
+	_, send := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModAlt})
+	m.Update(SwitchThreadMsg{ThreadID: "3"})
+	m.Update(stagedImageLoadedMsg{threadID: "1", label: "late.png", img: image})
+	drainCmds(t, m, send, 3)
+	if len(fb.submitted) != 2 {
+		t.Fatalf("got %d submissions", len(fb.submitted))
+	}
+	if in := fb.submitted[1]; in.ThreadID != "1" || in.Text != scratch || len(in.Images) != 1 || in.WhenBusy != sdk.FollowUp {
+		t.Fatal("delayed submission did not retain the original thread, prompt, image and mode")
+	}
+	if m.threadView.composer.Value() != "thread three" || len(m.threadView.stagedImages) != 0 {
+		t.Fatal("late result changed the wrong draft")
+	}
+}
+
+func TestStartupDraftKeepsNewThreadTarget(t *testing.T) {
+	for _, scenario := range []string{"text", "image", "pending image", "delayed enter"} {
+		t.Run(scenario, func(t *testing.T) {
+			fb := newFakeBackend()
+			m := New(t.Context(), fb, Options{CWD: "/work/waypoint", NoSaveTheme: true})
+			defer m.Close()
+			m.Update(dirLoadedMsg{seq: m.dirSeq, indexing: true, threads: fb.threads[:1], workspaces: fb.workspaces[:1]})
+			img := sdk.Image{MIMEType: "image/png", Data: []byte("startup image")}
+			var send tea.Cmd
+			switch scenario {
+			case "text":
+				m.Update(tea.KeyPressMsg{Code: 'x', Text: "x"})
+			case "image":
+				m.threadView.AddStagedImage("file.png", img)
+			case "pending image":
+				m.Update(tea.PasteMsg{Content: "/tmp/file.png"})
+			case "delayed enter":
+				m.Update(tea.PasteMsg{Content: "before indexing"})
+				m.threadView.AddStagedImage("file.png", img)
+				_, send = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModAlt})
+			}
+			m.Update(dirRetryMsg{seq: m.dirSeq})
+			m.Update(dirLoadedMsg{seq: m.dirSeq, threads: fb.threads, workspaces: fb.workspaces})
+			if id := m.store.ActiveThreadID; id.Valid() {
+				t.Fatalf("startup draft bound to thread %s", id)
+			}
+			if scenario == "pending image" {
+				m.Update(stagedImageLoadedMsg{label: "file.png", img: img})
+			}
+			if scenario != "delayed enter" {
+				_, send = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+			}
+			if send == nil {
+				t.Fatal("lost startup draft")
+			}
+			_, create := m.Update(send())
+			if create == nil {
+				t.Fatal("lost creation request")
+			}
+			created := create().(threadCreatedMsg)
+			if created.cwd != "/work/waypoint" || created.autoSubmit == nil {
+				t.Fatalf("wrong target: %+v", created)
+			}
+			if scenario == "delayed enter" {
+				m.Update(SwitchThreadMsg{ThreadID: "3"})
+				m.Update(tea.PasteMsg{Content: "other draft"})
+				m.Update(FocusRailMsg{})
+			}
+			_, cmd := m.Update(created)
+			drainCmds(t, m, cmd, 12)
+			if len(fb.submitted) != 1 || fb.submitted[0].ThreadID != created.row.ID {
+				t.Fatalf("wrong submission: %+v", fb.submitted)
+			}
+			in := fb.submitted[0]
+			if scenario == "text" && in.Text != "x" || scenario != "text" && len(in.Images) != 1 {
+				t.Fatal("draft contents changed")
+			}
+			if scenario == "delayed enter" {
+				if in.WhenBusy != sdk.FollowUp || in.Text != "before indexing" {
+					t.Fatal("lost mode or prompt")
+				}
+				if m.store.ActiveThreadID != "3" || m.focus != FocusRail || m.threadView.composer.Value() != "other draft" {
+					t.Fatal("creation reply overrode the newer selection")
+				}
+			} else if m.store.ActiveThreadID != created.row.ID {
+				t.Fatal("new thread was not selected")
+			}
+		})
+	}
+}
+
+func TestNewThreadResultAfterReselection(t *testing.T) {
+	m, _ := newComposerTestModel(t)
+	_, cmd := m.Update(tea.KeyPressMsg{Code: 'n', Mod: tea.ModCtrl})
+	m.Update(SwitchThreadMsg{ThreadID: "3"})
+	m.Update(SwitchThreadMsg{ThreadID: "1"})
+	m.Update(FocusRailMsg{})
+	created := cmd().(threadCreatedMsg)
+	m.Update(created)
+	if m.store.ActiveThreadID != "1" || m.focus != FocusRail || m.store.Threads[created.row.ID] == nil {
+		t.Fatal("late response either stole focus or lost the created thread")
+	}
 }

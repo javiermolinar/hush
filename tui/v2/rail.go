@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"github.com/javiermolinar/hush/sdk"
@@ -16,11 +17,25 @@ import (
 
 const (
 	RailWidth               = 26
+	RailMaxWidth            = 32
+	railGrowStartCols       = 150
+	railGrowEndCols         = 180
 	defaultVisibleThreads   = 5
 	defaultVisibleOpen      = 8
 	minWorkspacesScrollRows = 6
-	railHeaderRows          = 2 // brand row + divider
 )
+
+// RailWidthFor returns the responsive rail width for a given terminal width:
+// 26 columns below 150 total columns, growing smoothly to 32 at >= 180 columns.
+func RailWidthFor(totalWidth int) int {
+	if totalWidth < railGrowStartCols {
+		return RailWidth
+	}
+	if totalWidth >= railGrowEndCols {
+		return RailMaxWidth
+	}
+	return RailWidth + (totalWidth-railGrowStartCols)*(RailMaxWidth-RailWidth)/(railGrowEndCols-railGrowStartCols)
+}
 
 const (
 	railSecWorkspaces = iota
@@ -150,8 +165,6 @@ type railCacheKey struct {
 	activeAgentID    sdk.ID
 	filterActive     bool
 	filterQuery      string
-	connected        bool
-	uptimeLabel      string
 	activeThreadID   sdk.ID
 	expandedWS       string
 	focusedWS        string
@@ -169,6 +182,7 @@ type railCacheKey struct {
 	attRunning       int
 	attUnread        int
 	runningNowSec    int64
+	spinnerFrame     int
 }
 
 // RailModel owns the single flat-cursor left rail across WORKSPACES (including
@@ -177,6 +191,8 @@ type railCacheKey struct {
 // can never push `open`, PLANS, or AGENTS off-screen.
 type RailModel struct {
 	keys             RailKeys
+	help             help.Model
+	lastThemeRev     uint64
 	items            []railItem
 	sections         [railSectionCount]railSection
 	wsScrollStart    int // start index of scrolling real workspaces inside WORKSPACES body
@@ -196,6 +212,7 @@ type RailModel struct {
 	brandCacheVal    string
 	brandCacheOK     bool
 	plusSelectedOnly bool
+	disableSpinner   bool
 	activePlanID     string
 	activeAgentID    sdk.ID
 	filterActive     bool
@@ -208,11 +225,21 @@ type RailModel struct {
 }
 
 func NewRailModel(keys RailKeys) RailModel {
-	return RailModel{keys: keys, openHeaderIdx: -1, wsScrollStartY: -1, wsScrollEndY: -1, openStartY: -1, openEndY: -1}
+	h := help.New()
+	h.ShortSeparator = " · "
+	return RailModel{keys: keys, help: h, lastThemeRev: ^uint64(0), openHeaderIdx: -1, wsScrollStartY: -1, wsScrollEndY: -1, openStartY: -1, openEndY: -1}
+}
+
+func railContentHeight(height int) int {
+	bottomPad := 0
+	if height >= 7 {
+		bottomPad = 1
+	}
+	return max(0, height-bottomPad)
 }
 
 func (r *RailModel) SetHeight(height int) {
-	bodyH := max(0, height-railHeaderRows)
+	bodyH := railContentHeight(height)
 	if bodyH == r.lastBodyH {
 		return
 	}
@@ -378,7 +405,7 @@ func (r *RailModel) sync(store *Store, scrollToCursor bool) {
 			var matchingThreads []sdk.ID
 			if filtering {
 				for _, id := range ws.Threads {
-					if wsMatches || r.matchesFilter(ThreadDisplayTitle(store.Threads[id])) {
+					if wsMatches || r.matchesFilter(store.DisplayTitle(id)) {
 						matchingThreads = append(matchingThreads, id)
 					}
 				}
@@ -397,7 +424,7 @@ func (r *RailModel) sync(store *Store, scrollToCursor bool) {
 						kind:        railThreadRow,
 						workspaceID: ws.ID,
 						threadID:    id,
-						label:       ThreadDisplayTitle(store.Threads[id]),
+						label:       store.DisplayTitle(id),
 					})
 				}
 				continue
@@ -413,19 +440,18 @@ func (r *RailModel) sync(store *Store, scrollToCursor bool) {
 				}
 				shown, hidden := visibleThreadsForWorkspace(store, ws)
 				for _, id := range shown {
-					info := store.Threads[id]
 					items = append(items, railItem{
 						kind:        railThreadRow,
 						workspaceID: ws.ID,
 						threadID:    id,
-						label:       ThreadDisplayTitle(info),
+						label:       store.DisplayTitle(id),
 					})
 				}
 				if hidden > 0 {
 					items = append(items, railItem{
 						kind:        railMoreThreadsRow,
 						workspaceID: ws.ID,
-						label:       fmt.Sprintf("+%d more", hidden),
+						label:       fmt.Sprintf("older · %d", hidden),
 						hiddenCount: hidden,
 					})
 				} else if store.ShowAllThreadsWorkspace[ws.ID] && len(ws.Threads) > defaultVisibleThreads {
@@ -534,14 +560,15 @@ func (r *RailModel) sync(store *Store, scrollToCursor bool) {
 			items = append(items, railItem{kind: railEmptyHint, label: "no active agents"})
 		} else {
 			for _, a := range agents {
-				if filtering && !r.matchesFilter(a.Worker.Title+" "+a.WorkspaceName+" "+a.ThreadTitle) {
+				agentLabel := FormatAgentLabel(a.Worker)
+				if filtering && !r.matchesFilter(agentLabel+" "+a.Worker.Title+" "+a.WorkspaceName+" "+a.ThreadTitle) {
 					continue
 				}
 				items = append(items, railItem{
 					kind:     railAgentRow,
 					workerID: a.Worker.ID,
 					threadID: a.ThreadID,
-					label:    text.OneLine(a.Worker.Title),
+					label:    agentLabel,
 					running:  a.Worker.Active(),
 				})
 				sub := a.WorkspaceName
@@ -788,14 +815,14 @@ func (r *RailModel) HandleClick(x, y, width int, store *Store) tea.Cmd {
 }
 
 func (r *RailModel) handleClickIntent(x, y, width int, store *Store) tea.Msg {
-	if y < railHeaderRows {
+	if y < 0 {
 		return nil
 	}
 	idx := -1
 	if y < len(r.renderedRows) {
 		idx = r.renderedRows[y]
 	} else {
-		cand := y - railHeaderRows
+		cand := y
 		if cand >= 0 && cand < len(r.items) {
 			idx = cand
 		}
@@ -834,7 +861,7 @@ func (r *RailModel) activateIntent(it railItem, clickX, width int, isClick bool,
 				if ws != nil {
 					cwd = ws.CWD
 				}
-				return CreateThreadMsg{WorkspaceID: it.workspaceID, CWD: cwd}
+				return store.newThreadRequest(it.workspaceID, cwd)
 			}
 			// Clicking the "±N" badge on the focused expanded workspace opens /diff.
 			if it.workspaceID == store.FocusedWorkspaceID {
@@ -1060,7 +1087,7 @@ func (r RailModel) updateIntent(msg tea.Msg, store *Store) (RailModel, tea.Msg) 
 		return r, r.activateIntent(r.items[r.cursor], 0, 0, false, store)
 	case key.Matches(k, r.keys.NewThread):
 		if ws := r.SelectedWorkspace(store); ws != nil {
-			return r, CreateThreadMsg{WorkspaceID: ws.ID, CWD: ws.CWD}
+			return r, store.newThreadRequest(ws.ID, ws.CWD)
 		}
 		return r, nil
 	}
@@ -1223,17 +1250,17 @@ func (r *RailModel) buildCacheKey(store *Store, pal *theme.Palette, width, heigh
 	if pal != nil {
 		themeRev = pal.Revision
 	}
-	uptimeLabel := ""
-	if !drawer && store.Connected && !store.StartedAt.IsZero() && now.After(store.StartedAt) {
-		uptimeLabel = FormatShortElapsed(now.Sub(store.StartedAt))
-	}
 	plans := store.RailPlans()
 	liveAgents := store.LiveSubagentCount()
 	attIn, attRun, attUnread := store.AttentionCounts()
 	wsHasRun := store.WorkspaceHasRunning(store.WorkspaceByID(store.ExpandedWorkspaceID))
 	var runningSec int64
-	if attIn > 0 || attRun > 0 || wsHasRun || liveAgents > 0 {
+	spinFrame := 0
+	if attIn > 0 || attRun > 0 || wsHasRun || liveAgents > 0 || plans.RunningCount > 0 {
 		runningSec = now.Unix()
+		if attRun > 0 || wsHasRun || liveAgents > 0 || plans.RunningCount > 0 {
+			spinFrame = SpinnerFrame(now, r.disableSpinner)
+		}
 	}
 	return railCacheKey{
 		width:            width,
@@ -1256,8 +1283,6 @@ func (r *RailModel) buildCacheKey(store *Store, pal *theme.Palette, width, heigh
 		activeAgentID:    r.activeAgentID,
 		filterActive:     r.filterActive,
 		filterQuery:      r.filterQuery,
-		connected:        store.Connected,
-		uptimeLabel:      uptimeLabel,
 		activeThreadID:   store.ActiveThreadID,
 		expandedWS:       store.ExpandedWorkspaceID,
 		focusedWS:        store.FocusedWorkspaceID,
@@ -1275,19 +1300,36 @@ func (r *RailModel) buildCacheKey(store *Store, pal *theme.Palette, width, heigh
 		attRunning:       attRun,
 		attUnread:        attUnread,
 		runningNowSec:    runningSec,
+		spinnerFrame:     spinFrame,
 	}
 }
 
 // ViewLines renders the rail as exactly height single-line rows of width cells.
-// WORKSPACES (with pinned `open` at its bottom when non-empty), PLANS, and
+// WORKSPACES (with `open` pinned at the top when non-empty), PLANS, and
 // AGENTS headers are always visible; each section's body scrolls independently.
 func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height int, focused bool, drawer bool, now time.Time) []string {
 	if width <= 0 || height <= 0 {
 		return nil
 	}
 	ck := r.buildCacheKey(store, pal, width, height, focused, drawer, now)
-	if r.cacheValid && r.cacheKey == ck && len(r.cachedLines) == height {
-		return r.cachedLines
+	if r.cacheValid && len(r.cachedLines) == height {
+		prev := r.cacheKey
+		oldCursor := prev.cursor
+		prev.cursor = ck.cursor
+		if prev == ck {
+			// Moving within the visible rows only changes the old and new highlights.
+			if focused && oldCursor != ck.cursor {
+				lines := slices.Clone(r.cachedLines)
+				for y, idx := range r.renderedRows {
+					if idx >= 0 && (idx == oldCursor || idx == ck.cursor) {
+						lines[y] = r.renderRow(idx, r.items[idx], store, pal, width, focused, now)
+					}
+				}
+				r.cachedLines = lines
+			}
+			r.cacheKey = ck
+			return r.cachedLines
+		}
 	}
 
 	out := make([]string, 0, height)
@@ -1299,25 +1341,19 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 		}
 	}
 
-	appendRow(r.renderBrand(store, pal, width, drawer, now), -1)
-	if height == 1 {
-		r.renderedRows = rowMap
-		r.cachedLines = out
-		r.cacheKey = ck
-		r.cacheValid = true
-		return out
-	}
-
-	divider := pal.Ink(theme.RoleQuiet, strings.Repeat("─", width))
-	appendRow(divider, -1)
-	bodyHeight := height - railHeaderRows
+	blank := pal.PaintChrome(text.Spaces(width))
+	// Reserve the bottom padding row for rail hints or a drawer filter.
+	bodyHeight := railContentHeight(height)
 	r.lastBodyH = bodyHeight
 	if bodyHeight <= 0 {
+		for len(out) < height {
+			appendRow(blank, -1)
+		}
 		r.renderedRows = rowMap
-		r.cachedLines = out
+		r.cachedLines = out[:height]
 		r.cacheKey = ck
 		r.cacheValid = true
-		return out
+		return r.cachedLines
 	}
 
 	alloc := r.allocateSectionHeights(bodyHeight)
@@ -1331,10 +1367,33 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 	r.openStartY, r.openEndY = -1, -1
 	r.clampScrollAllocated()
 
+	// Compute exact rows needed by PLANS + AGENTS so they stay pinned cleanly
+	// at the bottom of the rail body (leaving bottomPad blank row above the hint bar).
+	bottomRows := 0
+	for secIdx := railSecPlans; secIdx < railSectionCount; secIdx++ {
+		s := &r.sections[secIdx]
+		if bodyHeight >= 5 {
+			bottomRows++ // section divider
+		}
+		if s.headerIdx >= 0 && s.headerIdx < len(r.items) {
+			bottomRows++
+		}
+		bodyLen := max(0, s.bodyEnd-s.bodyStart)
+		bottomRows += min(s.allocH, bodyLen)
+	}
+
 	for secIdx := range r.sections {
 		s := &r.sections[secIdx]
+		if secIdx == railSecPlans {
+			// Fill slack between WORKSPACES and pinned bottom PLANS/AGENTS sections.
+			for len(out)+bottomRows < bodyHeight {
+				appendRow(blank, -1)
+			}
+			r.wsScrollEndY = len(out)
+			r.sections[railSecWorkspaces].endY = len(out)
+		}
 		if secIdx > 0 && bodyHeight >= 5 {
-			appendRow(divider, -1)
+			appendRow(blank, -1)
 		}
 		s.startY = len(out)
 		if s.headerIdx >= 0 && s.headerIdx < len(r.items) {
@@ -1357,7 +1416,7 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 				}
 				r.openEndY = len(out)
 				if scrollLen > 0 && s.allocH >= 2 {
-					appendRow(divider, -1)
+					appendRow(blank, -1)
 				}
 			}
 
@@ -1387,9 +1446,22 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 		s.endY = len(out)
 	}
 
-	blank := text.Spaces(width)
 	for len(out) < height {
 		appendRow(blank, -1)
+	}
+	if drawer && (r.filterActive || r.filterQuery != "") {
+		out[height-1] = r.RenderBrand(store, pal, width, true, now)
+		rowMap[height-1] = -1
+	} else if focused && height >= 7 {
+		if pal != nil && r.lastThemeRev != pal.Revision {
+			r.lastThemeRev = pal.Revision
+			r.help.Styles = pal.HelpStyles()
+		}
+		r.help.ShowAll = false
+		r.help.SetWidth(max(1, width-2))
+		hintRow := pal.PaintChrome(text.Fit(" "+r.help.View(r.keys), width))
+		out[height-1] = hintRow
+		rowMap[height-1] = -1
 	}
 	r.renderedRows = rowMap
 	r.cachedLines = out[:height]
@@ -1499,7 +1571,9 @@ type railBrandCacheKey struct {
 	uptimeLabel  string
 }
 
-func (r *RailModel) renderBrand(store *Store, pal *theme.Palette, width int, drawer bool, now time.Time) string {
+// RenderBrand renders the left brand segment ("HUSH  ● up Nh" or "/ filter")
+// for the full-width top header band.
+func (r *RailModel) RenderBrand(store *Store, pal *theme.Palette, width int, drawer bool, now time.Time) string {
 	var themeRev uint64
 	if pal != nil {
 		themeRev = pal.Revision
@@ -1524,12 +1598,14 @@ func (r *RailModel) renderBrand(store *Store, pal *theme.Palette, width int, dra
 	st := pal.V2()
 	var line string
 	if r.filterActive || r.filterQuery != "" {
-		q := text.Truncate(text.OneLine(r.filterQuery), max(1, width-6))
-		left := " " + pal.Ink(theme.RoleAccent, "/") + " " + pal.Ink(theme.RoleStrong, q)
+		q := text.Truncate(text.OneLine(r.filterQuery), max(1, width-7))
+		left := "   " + pal.Ink(theme.RoleAccent, "/") + " " + pal.Ink(theme.RoleStrong, q)
 		right := pal.Ink(theme.RoleQuiet, "esc") + " "
 		line = joinLeftRight(left, right, width)
 	} else {
-		left := " " + st.BrandBadge.Render("HUSH")
+		// Align "HUSH" text at col 3 (2 leading spaces + 1 cell pill left padding)
+		// so it lines up with rail content ("WORKSPACES", "open", workspace names).
+		left := "  " + st.BrandBadge.Render("HUSH")
 		var right string
 		if drawer {
 			right = pal.Ink(theme.RoleQuiet, "esc close") + " "
@@ -1545,20 +1621,18 @@ func (r *RailModel) renderBrand(store *Store, pal *theme.Palette, width int, dra
 		}
 		line = joinLeftRight(left, right, width)
 	}
-	if st.HeaderBarInk != "" {
-		line = theme.Surface(line, st.HeaderBarInk)
-	}
+	line = pal.PaintChrome(line)
 	r.brandCacheKey = bk
 	r.brandCacheVal = line
 	r.brandCacheOK = true
 	return line
 }
 
-func renderOpenCollapsedSummary(store *Store, pal *theme.Palette) string {
+func renderOpenCollapsedSummary(store *Store, pal *theme.Palette, spin string) string {
 	input, running, unread := store.AttentionCounts()
 	var parts []string
 	if running > 0 {
-		parts = append(parts, pal.Ink(theme.RoleWarning, fmt.Sprintf("◐%d", running)))
+		parts = append(parts, pal.Ink(theme.RoleRunning, fmt.Sprintf("%s%d", spin, running)))
 	}
 	if input > 0 {
 		parts = append(parts, pal.Ink(theme.RoleWarning, fmt.Sprintf("⏎%d", input)))
@@ -1571,6 +1645,7 @@ func renderOpenCollapsedSummary(store *Store, pal *theme.Palette) string {
 
 func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Palette, width int, focused bool, now time.Time) string {
 	isSelected := focused && idx == r.cursor
+	spin := SpinnerGlyph(now, r.disableSpinner)
 
 	switch it.kind {
 	case railOpenHeader:
@@ -1582,19 +1657,19 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 		var right string
 		if expanded {
 			right = pal.Ink(theme.RoleQuiet, strconv.Itoa(it.hiddenCount)) + " "
-		} else if summary := renderOpenCollapsedSummary(store, pal); summary != "" {
+		} else if summary := renderOpenCollapsedSummary(store, pal, spin); summary != "" {
 			right = summary + " "
 		}
 		left := " " + pal.Ink(theme.RoleQuiet, arrow) + " " + pal.Ink(theme.RoleStrong, "open")
 		row := joinLeftRight(left, right, width)
 		if isSelected {
-			return pal.PaintSelectedRow(row, true)
+			return pal.PaintSelectedBarRow(row, true)
 		}
-		return pal.PaintRailSurface(row)
+		return pal.PaintHighlight(row)
 
 	case railOpenRow:
 		isActive := it.isCurrent && r.activePlanID == "" && !r.activeAgentID.Valid()
-		glyph := openRowGlyph(it.attention, pal)
+		glyph := openRowGlyph(it.attention, pal, spin)
 
 		var right string
 		switch it.attention {
@@ -1612,40 +1687,44 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 		}
 		rightW := text.Width(right)
 		labelRoom := max(1, width-6-rightW)
-		label := formatOpenLabel(it.workspaceName, it.label, isActive, labelRoom, pal)
+		wsPrefix := it.workspaceName
+		if it.workspaceID != "" && it.workspaceID == store.ActiveWorkspaceID() {
+			wsPrefix = "" // omit workspace: prefix for threads in the current workspace
+		}
+		label := formatOpenLabel(wsPrefix, it.label, isActive, labelRoom, pal)
 		row := joinLeftRight(prefix+glyph+" "+label, right, width)
 		switch {
 		case isSelected:
-			return pal.PaintSelectedRow(row, true)
-		case isActive:
-			return pal.PaintSelectedRow(row, false)
+			return pal.PaintSelectedBarRow(row, true)
+		case isActive && !focused:
+			return pal.PaintSelectedBarRow(row, true)
 		default:
-			return pal.PaintRailSurface(row)
+			return pal.PaintHighlight(row)
 		}
 
 	case railMoreOpenRow:
 		label := text.Truncate(it.label, max(1, width-5))
 		row := text.Fit("   "+pal.Ink(theme.RoleQuiet, label), width)
 		if isSelected {
-			return pal.PaintSelectedRow(row, true)
+			return pal.PaintSelectedBarRow(row, true)
 		}
-		return pal.PaintRailSurface(row)
+		return pal.PaintHighlight(row)
 
 	case railSubheader:
-		return text.Fit("   "+pal.Ink(theme.RoleQuiet, text.Truncate(it.label, max(1, width-4))), width)
+		return pal.PaintChrome(text.Fit("   "+pal.Ink(theme.RoleQuiet, text.Truncate(it.label, max(1, width-4))), width))
 
 	case railSectionHeader:
 		arrow := "▾"
 		if store.WorkspacesSectionCollapsed {
 			arrow = "▸"
 		}
-		left := " " + pal.Ink(theme.RoleQuiet, arrow) + " " + pal.Ink(theme.RoleStrong, it.label)
+		left := " " + pal.Ink(theme.RoleQuiet, arrow) + " " + pal.Ink(theme.RoleSecondary, it.label)
 		right := pal.Ink(theme.RoleQuiet, strconv.Itoa(len(store.Workspaces))) + " "
 		row := joinLeftRight(left, right, width)
 		if isSelected {
-			return pal.PaintSelectedRow(row, true)
+			return pal.PaintSelectedBarRow(row, true)
 		}
-		return row
+		return pal.PaintChrome(row)
 
 	case railWorkspaceRow:
 		expanded := it.workspaceID == store.ExpandedWorkspaceID
@@ -1684,19 +1763,19 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 		if expanded {
 			left = " " + pal.Ink(theme.RoleQuiet, "▾") + " " + pal.Ink(theme.RoleStrong, name) + dot
 		} else {
-			left = " " + pal.Ink(theme.RoleQuiet, "▸") + " " + pal.Ink(theme.RoleQuiet, name) + dot
+			left = " " + pal.Ink(theme.RoleQuiet, "▸") + " " + pal.Ink(theme.RoleSecondary, name) + dot
 		}
 		row := joinLeftRight(left, right, width)
 		if isSelected {
-			return pal.PaintSelectedRow(row, true)
+			return pal.PaintSelectedBarRow(row, true)
 		}
-		return row
+		return pal.PaintChrome(row)
 
 	case railThreadRow:
 		info := store.Threads[it.threadID]
 		isActive := it.threadID == store.ActiveThreadID && r.activePlanID == "" && !r.activeAgentID.Valid()
 		att := store.ThreadAttention(it.threadID)
-		glyph := threadAttentionGlyph(info, att, pal)
+		glyph := threadAttentionGlyphSpin(info, att, pal, spin)
 
 		var badge string
 		if att == AttentionRunning && !isActive {
@@ -1722,25 +1801,21 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 		case isSelected || att == AttentionUnread || att == AttentionInput:
 			title = pal.Ink(theme.RoleNormal, title)
 		default:
-			title = pal.Ink(theme.RoleQuiet, title)
+			title = pal.Ink(theme.RoleSecondary, title)
 		}
 		row := joinLeftRight(prefix+glyph+" "+title, badge, width)
-		switch {
-		case isSelected:
-			return pal.PaintSelectedRow(row, true)
-		case isActive:
-			return pal.PaintSelectedRow(row, false)
-		default:
-			return row
+		if isSelected {
+			return pal.PaintSelectedBarRow(row, true)
 		}
+		return pal.PaintChrome(row)
 
 	case railMoreThreadsRow:
 		label := text.Truncate(it.label, max(1, width-5))
 		row := text.Fit("   "+pal.Ink(theme.RoleQuiet, label), width)
 		if isSelected {
-			return pal.PaintSelectedRow(row, true)
+			return pal.PaintSelectedBarRow(row, true)
 		}
-		return row
+		return pal.PaintChrome(row)
 
 	case railPlansHeader:
 		arrow := "▸"
@@ -1751,28 +1826,28 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 		var right string
 		switch {
 		case plans.RunningCount > 0:
-			right = pal.Ink(theme.RoleWarning, fmt.Sprintf("◐ %d", plans.RunningCount)) +
+			right = pal.Ink(theme.RoleRunning, fmt.Sprintf("%s %d", spin, plans.RunningCount)) +
 				pal.Ink(theme.RoleQuiet, fmt.Sprintf(" · %d open", plans.OpenCount)) + " "
 		case plans.OpenCount > 0:
 			right = pal.Ink(theme.RoleQuiet, fmt.Sprintf("%d open", plans.OpenCount)) + " "
 		case plans.ClosedCount > 0:
 			right = pal.Ink(theme.RoleQuiet, fmt.Sprintf("%d closed", plans.ClosedCount)) + " "
 		}
-		left := " " + pal.Ink(theme.RoleQuiet, arrow) + " " + pal.Ink(theme.RoleStrong, it.label)
+		left := " " + pal.Ink(theme.RoleQuiet, arrow) + " " + pal.Ink(theme.RoleSecondary, it.label)
 		row := joinLeftRight(left, right, width)
 		if isSelected {
-			return pal.PaintSelectedRow(row, true)
+			return pal.PaintSelectedBarRow(row, true)
 		}
-		return row
+		return pal.PaintChrome(row)
 
 	case railPlanRow:
 		isOpened := r.activePlanID != "" && r.activePlanID == it.planID
 		glyph := pal.Ink(theme.RoleQuiet, "○")
 		rightRole := theme.RoleQuiet
 		if it.running {
-			glyph = pal.Ink(theme.RoleWarning, "◐")
+			glyph = pal.Ink(theme.RoleRunning, spin)
 			if strings.Contains(it.rightLabel, "/") {
-				rightRole = theme.RoleWarning
+				rightRole = theme.RoleRunning
 			}
 		}
 		right := pal.Ink(rightRole, text.Truncate(it.rightLabel, 10)) + " "
@@ -1782,36 +1857,34 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 		}
 		titleRoom := max(1, width-text.Width(right)-6)
 		title := text.Truncate(it.label, titleRoom)
-		if isOpened || isSelected || it.running {
+		if isOpened {
+			title = pal.Ink(theme.RoleStrong, title)
+		} else if isSelected || it.running {
 			title = pal.Ink(theme.RoleNormal, title)
 		} else {
-			title = pal.Ink(theme.RoleQuiet, title)
+			title = pal.Ink(theme.RoleSecondary, title)
 		}
 		row := joinLeftRight(prefix+glyph+" "+title, right, width)
-		switch {
-		case isSelected:
-			return pal.PaintSelectedRow(row, true)
-		case isOpened:
-			return pal.PaintSelectedRow(row, false)
-		default:
-			return row
+		if isSelected {
+			return pal.PaintSelectedBarRow(row, true)
 		}
+		return pal.PaintChrome(row)
 
 	case railPlanPendingRow:
 		label := text.Truncate(it.label, max(1, width-6))
 		row := text.Fit("     "+pal.Ink(theme.RoleQuiet, label), width)
 		if isSelected {
-			return pal.PaintSelectedRow(row, true)
+			return pal.PaintSelectedBarRow(row, true)
 		}
-		return row
+		return pal.PaintChrome(row)
 
 	case railPlanClosedRow:
 		label := text.Truncate(it.label, max(1, width-4))
 		row := text.Fit("   "+pal.Ink(theme.RoleQuiet, label), width)
 		if isSelected {
-			return pal.PaintSelectedRow(row, true)
+			return pal.PaintSelectedBarRow(row, true)
 		}
-		return row
+		return pal.PaintChrome(row)
 
 	case railAgentsHeader:
 		arrow := "▸"
@@ -1821,16 +1894,16 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 		liveCount := store.LiveSubagentCount()
 		var right string
 		if liveCount > 0 {
-			right = pal.Ink(theme.RoleWarning, fmt.Sprintf("◐ %d", liveCount)) + " "
+			right = pal.Ink(theme.RoleRunning, fmt.Sprintf("%s %d", spin, liveCount)) + " "
 		} else if len(store.Subagents) > 0 {
 			right = pal.Ink(theme.RoleQuiet, strconv.Itoa(len(store.Subagents))) + " "
 		}
-		left := " " + pal.Ink(theme.RoleQuiet, arrow) + " " + pal.Ink(theme.RoleStrong, it.label)
+		left := " " + pal.Ink(theme.RoleQuiet, arrow) + " " + pal.Ink(theme.RoleSecondary, it.label)
 		row := joinLeftRight(left, right, width)
 		if isSelected {
-			return pal.PaintSelectedRow(row, true)
+			return pal.PaintSelectedBarRow(row, true)
 		}
-		return row
+		return pal.PaintChrome(row)
 
 	case railAgentRow:
 		isOpened := r.activeAgentID.Valid() && r.activeAgentID == it.workerID
@@ -1839,7 +1912,7 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 		right := ""
 		switch {
 		case info.Worker.Active():
-			glyph = pal.Ink(theme.RoleWarning, "◐")
+			glyph = pal.Ink(theme.RoleRunning, spin)
 			if !info.StartedAt.IsZero() {
 				right = pal.Ink(theme.RoleQuiet, FormatShortElapsed(now.Sub(info.StartedAt))) + " "
 			}
@@ -1850,38 +1923,36 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 		}
 		titleRoom := max(1, width-text.Width(right)-4)
 		title := text.Truncate(it.label, titleRoom)
-		if isOpened || isSelected || info.Worker.Active() {
+		if isOpened {
+			title = pal.Ink(theme.RoleStrong, title)
+		} else if isSelected || info.Worker.Active() {
 			title = pal.Ink(theme.RoleNormal, title)
 		} else {
-			title = pal.Ink(theme.RoleQuiet, title)
+			title = pal.Ink(theme.RoleSecondary, title)
 		}
 		row := joinLeftRight(" "+glyph+" "+title, right, width)
-		switch {
-		case isSelected:
-			return pal.PaintSelectedRow(row, true)
-		case isOpened:
-			return pal.PaintSelectedRow(row, false)
-		default:
-			return row
+		if isSelected {
+			return pal.PaintSelectedBarRow(row, true)
 		}
+		return pal.PaintChrome(row)
 
 	case railAgentSubRow:
 		sub := text.Truncate(it.label, max(1, width-4))
-		return text.Fit("   "+pal.Ink(theme.RoleQuiet, sub), width)
+		return pal.PaintChrome(text.Fit("   "+pal.Ink(theme.RoleQuiet, sub), width))
 
 	case railEmptyHint:
 		hint := text.Truncate(it.label, max(1, width-4))
-		return text.Fit("   "+pal.Ink(theme.RoleQuiet, hint), width)
+		return pal.PaintChrome(text.Fit("   "+pal.Ink(theme.RoleQuiet, hint), width))
 	}
-	return text.Spaces(width)
+	return pal.PaintChrome(text.Spaces(width))
 }
 
-func openRowGlyph(att AttentionKind, pal *theme.Palette) string {
+func openRowGlyph(att AttentionKind, pal *theme.Palette, spin string) string {
 	switch att {
 	case AttentionInput:
 		return pal.Ink(theme.RoleWarning, "⏎")
 	case AttentionRunning:
-		return pal.Ink(theme.RoleWarning, "◐")
+		return pal.Ink(theme.RoleRunning, spin)
 	case AttentionUnread:
 		return pal.Ink(theme.RoleSuccess, "✓")
 	default:
@@ -1891,9 +1962,9 @@ func openRowGlyph(att AttentionKind, pal *theme.Palette) string {
 
 // formatOpenLabel formats "<workspace>:<thread>" within avail cells, styling
 // the workspace prefix in Dim (RoleQuiet) and thread title in Secondary
-// (RoleNormal) or Primary (RoleStrong) for the current thread.
+// (RoleSecondary) or Primary bold (RoleStrong) for the current thread.
 func formatOpenLabel(wsName, title string, isCurrent bool, avail int, pal *theme.Palette) string {
-	titleRole := theme.RoleNormal
+	titleRole := theme.RoleSecondary
 	if isCurrent {
 		titleRole = theme.RoleStrong
 	}
@@ -1920,6 +1991,10 @@ func formatOpenLabel(wsName, title string, isCurrent bool, avail int, pal *theme
 }
 
 func threadAttentionGlyph(info *ThreadInfo, att AttentionKind, pal *theme.Palette) string {
+	return threadAttentionGlyphSpin(info, att, pal, "◐")
+}
+
+func threadAttentionGlyphSpin(info *ThreadInfo, att AttentionKind, pal *theme.Palette, spin string) string {
 	switch att {
 	case AttentionInput:
 		if info != nil && info.Status == "failed" {
@@ -1927,7 +2002,7 @@ func threadAttentionGlyph(info *ThreadInfo, att AttentionKind, pal *theme.Palett
 		}
 		return pal.Ink(theme.RoleWarning, "⏎")
 	case AttentionRunning:
-		return pal.Ink(theme.RoleWarning, "◐")
+		return pal.Ink(theme.RoleRunning, spin)
 	case AttentionUnread:
 		return pal.Ink(theme.RoleSuccess, "✓")
 	}
@@ -1961,5 +2036,3 @@ func joinLeftRight(left, right string, width int) string {
 	gap := max(0, width-lw-rw)
 	return left + text.Spaces(gap) + right
 }
-
-var _ = slices.Contains[[]sdk.ID, sdk.ID]

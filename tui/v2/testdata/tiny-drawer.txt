@@ -1,20 +1,20 @@
-  HUSH                                  esc close 
-──────────────────────────────────────────────────
+ hush › code look                              ◐1 
  ▾ WORKSPACES                                   5 
  ▾ open                                         1 
- › ◐ hush:code look                            4m 
-──────────────────────────────────────────────────
+   ◐ code look                                 4m 
+                                                  
  ▾ hush ·                                    ±2 + 
- › ◐ code look                                    
+▎  ◐ code look                                    
    ✓ install runta-dev                            
  ▸ francix ·                                      
  ▸ tempo ·                                        
  ▸ canvas ·                                       
  ▸ scratch                                        
-──────────────────────────────────────────────────
- ▸ PLANS                             ◐ 2 · 9 open 
-──────────────────────────────────────────────────
- ▸ AGENTS                                     ◐ 1 
                                                   
-──────────────────────────────────────────────────
- ↑↓ move · ←→ fold · ↵ open · esc close · +/n new 
+                                                  
+                                                  
+                                                  
+ ▸ PLANS                             ◐ 2 · 9 open 
+                                                  
+ ▸ AGENTS                                     ◐ 1 
+ ↵ open · + new · x close · / filter · ? keys     

@@ -138,12 +138,12 @@ type OverlayModel struct {
 	settingsDefault bool // false = Thread scope, true = Default scope
 
 	// Diff viewer state
-	diffSummary    *sdk.GitDiffSummary
-	diffBaseline   string
-	diffLoading    bool
-	diffErr        string
-	diffPatch      *sdk.GitDiffPatch
-	diffFileIdx    int
+	diffSummary       *sdk.GitDiffSummary
+	diffBaseline      string
+	diffLoading       bool
+	diffErr           string
+	diffPatch         *sdk.GitDiffPatch
+	diffFileIdx       int
 	diffPatchRaw      []string
 	diffPatchFit      []string
 	diffPatchFitW     int
@@ -553,7 +553,7 @@ func (o OverlayModel) buildThreadTree(store *Store) []threadTreeRow {
 			if info == nil {
 				continue
 			}
-			if !filtering || wsMatch || strings.Contains(strings.ToLower(ThreadDisplayTitle(info)+" "+string(id)), q) {
+			if !filtering || wsMatch || strings.Contains(strings.ToLower(store.DisplayTitle(id)+" "+string(id)), q) {
 				matched = append(matched, info)
 			}
 		}
@@ -662,10 +662,10 @@ func (o OverlayModel) updateThreadSwitcher(k tea.KeyPressMsg, store *Store) (Ove
 				}
 				return o, nil
 			case threadTreeNewHere:
-				wsID, cwd := r.workspaceID, r.wsCWD
+				req := store.newThreadRequest(r.workspaceID, r.wsCWD)
 				return o, tea.Batch(
 					func() tea.Msg { return CloseOverlayMsg{} },
-					func() tea.Msg { return CreateThreadMsg{WorkspaceID: wsID, CWD: cwd} },
+					func() tea.Msg { return req },
 				)
 			case threadTreeThread:
 				id := r.thread.ID
@@ -1048,7 +1048,7 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 				info := r.thread
 				att := store.ThreadAttention(info.ID)
 				glyph := threadAttentionGlyph(info, att, pal)
-				label := ThreadDisplayTitle(info)
+				label := store.DisplayTitle(info.ID)
 				if info.ID == store.ActiveThreadID {
 					label += " · current"
 				}
