@@ -34,6 +34,7 @@ type Backend interface {
 	RunPlanInWorktree(context.Context, sdk.PlanWorktreeSource, sdk.PlanSelection) (sdk.PlanWorktreeRun, error)
 	WatchSubagents(context.Context, sdk.ID) <-chan sdk.SubagentUpdate
 	ModelCatalog(context.Context, sdk.ID) (sdk.ModelCatalog, error)
+	SearchModelCatalog(context.Context, sdk.ID, string) (sdk.ModelCatalog, error)
 	ConfigureCatalogThread(context.Context, sdk.ID, *sdk.Model, string) error
 	Settings(context.Context) (sdk.SettingsSnapshot, error)
 	ConfigureSettings(context.Context, sdk.SettingsChange) (sdk.SettingsSnapshot, error)
@@ -155,6 +156,9 @@ type planSubagentsMsg struct {
 type planSubagentsClosedMsg struct{ token uint64 }
 
 type catalogLoadedMsg struct {
+	token   uint64
+	query   string
+	remote  bool
 	catalog sdk.ModelCatalog
 	err     error
 }
@@ -272,6 +276,7 @@ type PlanToggleCloseMsg struct {
 }
 type CloseOverlayMsg struct{}
 type RunPaletteActionMsg struct{ ActionID string }
+type SearchModelCatalogMsg struct{ Query string }
 type ApplyModelMsg struct {
 	Model   sdk.Model
 	Level   string

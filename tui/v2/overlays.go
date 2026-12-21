@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -128,6 +130,8 @@ type OverlayModel struct {
 	catalog        *sdk.ModelCatalog
 	catalogLoading bool
 	catalogErr     string
+	catalogQuery   string
+	catalogRemote  bool
 
 	threadsThisWSOnly bool
 	threadsExpandedWS map[string]bool
@@ -238,8 +242,11 @@ func (o *OverlayModel) OpenModelPicker(defaultScope bool) {
 	o.Close()
 	o.kind = OverlayModelPicker
 	o.settingsDefault = defaultScope
+	o.catalog = nil
 	o.catalogLoading = true
 	o.catalogErr = ""
+	o.catalogQuery = ""
+	o.catalogRemote = false
 }
 
 func (o *OverlayModel) OpenThinkingPicker(curLevel string, defaultScope bool) {
@@ -289,7 +296,17 @@ func (o *OverlayModel) OpenThemePicker(active theme.NamedTheme, fills theme.Fill
 	}
 }
 
-func (o *OverlayModel) SetCatalog(cat sdk.ModelCatalog, err error) {
+func (o *OverlayModel) StartCatalogSearch(query string) {
+	o.catalog = nil
+	o.catalogLoading = true
+	o.catalogErr = ""
+	o.catalogQuery = strings.TrimSpace(query)
+	o.cursor = 0
+	o.scroll = 0
+	o.lastItemLen = 0
+}
+
+func (o *OverlayModel) SetCatalog(cat sdk.ModelCatalog, query string, remote bool, err error) {
 	o.catalogLoading = false
 	if err != nil {
 		o.catalogErr = text.OneLine(err.Error())
@@ -297,7 +314,11 @@ func (o *OverlayModel) SetCatalog(cat sdk.ModelCatalog, err error) {
 	}
 	cp := cat
 	o.catalog = &cp
+	o.catalogQuery = strings.TrimSpace(query)
+	o.catalogRemote = remote
 	o.catalogErr = ""
+	o.cursor = 0
+	o.scroll = 0
 }
 
 func (o *OverlayModel) SetSettings(snap sdk.SettingsSnapshot, err error) {
@@ -689,18 +710,55 @@ func (o OverlayModel) updateThreadSwitcher(k tea.KeyPressMsg, store *Store) (Ove
 	return o, nil
 }
 
+const modelCatalogQueryMaxBytes = 128
+
+func sanitizeCatalogQuery(v string) string {
+	var b strings.Builder
+	for i := 0; i < len(v); {
+		r, size := utf8.DecodeRuneInString(v[i:])
+		i += size
+		if r == utf8.RuneError && size == 1 {
+			continue
+		}
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
+			continue
+		}
+		if b.Len()+size > modelCatalogQueryMaxBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func fuzzyMatchModel(value, query string) bool {
+	query = strings.ToLower(strings.TrimSpace(query))
+	if query == "" {
+		return true
+	}
+	value = strings.ToLower(value)
+	for _, r := range query {
+		idx := strings.IndexRune(value, r)
+		if idx < 0 {
+			return false
+		}
+		value = value[idx+utf8.RuneLen(r):]
+	}
+	return true
+}
+
 func (o OverlayModel) filteredModels() []sdk.ModelCatalogRow {
 	if o.catalog == nil {
 		return nil
 	}
-	q := strings.ToLower(strings.TrimSpace(o.query))
-	if q == "" {
+	q := strings.TrimSpace(o.query)
+	if q == "" || (o.catalogRemote && o.catalogQuery == q) {
 		return o.catalog.Models
 	}
 	var out []sdk.ModelCatalogRow
 	for _, m := range o.catalog.Models {
-		hay := strings.ToLower(m.Provider + "/" + m.ModelID + " " + m.Label)
-		if strings.Contains(hay, q) {
+		hay := m.Provider + "/" + m.ModelID + " " + m.Label
+		if fuzzyMatchModel(hay, q) {
 			out = append(out, m)
 		}
 	}
@@ -737,7 +795,13 @@ func (o OverlayModel) updateModelPicker(k tea.KeyPressMsg, store *Store) (Overla
 		}
 		return o, nil
 	}
-	o.handleFilterKey(k)
+	prevTrimmed := strings.TrimSpace(o.query)
+	if o.handleFilterKey(k) {
+		o.query = sanitizeCatalogQuery(o.query)
+		if curTrimmed := strings.TrimSpace(o.query); curTrimmed != prevTrimmed {
+			return o, func() tea.Msg { return SearchModelCatalogMsg{Query: curTrimmed} }
+		}
+	}
 	return o, nil
 }
 
@@ -1077,16 +1141,32 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 		footer = "type to filter  ↑↓ move  ↵ select  esc close"
 		switch {
 		case o.catalogLoading && o.catalog == nil:
-			body = []string{"  " + pal.Ink(theme.RoleQuiet, "Loading model catalog…")}
+			msg := "Loading model catalog…"
+			if strings.TrimSpace(o.query) != "" {
+				msg = "Searching models…"
+			}
+			body = []string{"  " + pal.Ink(theme.RoleQuiet, msg)}
 		case o.catalogErr != "":
 			body = []string{"  " + pal.Ink(theme.RoleError, o.catalogErr)}
 		default:
 			items := o.filteredModels()
 			rightMeta = fmt.Sprintf("%d", len(items))
+			var activeModel *sdk.Model
+			if o.settingsDefault {
+				if o.settings != nil && o.settings.Model.ModelID != "" {
+					m := o.settings.Model
+					activeModel = &m
+				} else if o.catalog != nil && o.catalog.Default.ModelID != "" {
+					m := o.catalog.Default
+					activeModel = &m
+				}
+			} else if o.catalog != nil && o.catalog.Current != nil {
+				activeModel = o.catalog.Current
+			}
 			body = o.renderListBody(len(items), max(1, bodyH), innerW, pal, func(i int) (string, string) {
 				row := items[i]
 				mark := " "
-				if o.catalog != nil && o.catalog.Current != nil && *o.catalog.Current == row.Model {
+				if activeModel != nil && *activeModel == row.Model {
 					mark = pal.Ink(theme.RoleSuccess, "✓")
 				}
 				label := row.Label

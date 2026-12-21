@@ -132,21 +132,24 @@ type Model struct {
 	cKeys      ComposerKeys
 	rKeys      RailKeys
 
-	archivePending    sdk.ID
-	workspaceTrust    workspaceTrustProbe
-	showHelp          bool
-	leaderPending     string // "", "ctrl+x", or "ctrl+x i"
-	detailsOverridden bool   // true after explicit Ctrl+O so /config load does not reset it
-	useKittyImages    bool
-	nextKittyID       int
-	kittyResizeGen    uint64
-	tickGen           uint64
-	tickFast          bool
-	reducedMotion     bool
-	waveGen           uint64
-	waveFrame         uint64
-	waveRunning       bool
-	now               time.Time
+	archivePending      sdk.ID
+	workspaceTrust      workspaceTrustProbe
+	catalogSearchToken  uint64
+	catalogSearchCancel context.CancelFunc
+	catalogSearchFailed bool
+	showHelp            bool
+	leaderPending       string // "", "ctrl+x", or "ctrl+x i"
+	detailsOverridden   bool   // true after explicit Ctrl+O so /config load does not reset it
+	useKittyImages      bool
+	nextKittyID         int
+	kittyResizeGen      uint64
+	tickGen             uint64
+	tickFast            bool
+	reducedMotion       bool
+	waveGen             uint64
+	waveFrame           uint64
+	waveRunning         bool
+	now                 time.Time
 
 	// Progressive directory pagination accumulator for current dirSeq.
 	dirRetryCount  int
@@ -261,6 +264,7 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 
 func (m *Model) Close() {
 	m.stopAllWatches()
+	m.stopCatalogSearch()
 	if m.workspaceTrust.cancel != nil {
 		m.workspaceTrust.cancel()
 		m.workspaceTrust.cancel = nil
@@ -875,18 +879,88 @@ func (m *Model) togglePlanCloseCmd(planID string, closed bool) tea.Cmd {
 	}
 }
 
-func (m *Model) loadCatalogCmd() tea.Cmd {
+var catalogSearchDelay = 120 * time.Millisecond
+
+func (m *Model) stopCatalogSearch() {
+	if m.catalogSearchCancel != nil {
+		m.catalogSearchCancel()
+		m.catalogSearchCancel = nil
+	}
+	m.catalogSearchToken = 0
+}
+
+func (m *Model) canSearchModelCatalog() bool {
+	if m.catalogSearchFailed {
+		return false
+	}
+	if v, ok := m.store.Capabilities["modelCatalog"]; ok {
+		return v >= sdk.ModelCatalogSearchVersion
+	}
+	return true
+}
+
+func (m *Model) loadCatalogCmd(query string, delay time.Duration) tea.Cmd {
+	m.stopCatalogSearch()
 	b := m.backend
-	ctx := m.ctx
+	if b == nil {
+		return nil
+	}
+	tok := m.allocToken()
+	m.catalogSearchToken = tok
+	defaultScope := m.overlay.settingsDefault
 	threadID := m.store.ActiveThreadID
-	if b == nil || !threadID.Valid() {
+	capVer := m.store.Capabilities["modelCatalog"]
+	if defaultScope && (!threadID.Valid() || capVer == sdk.ModelCatalogDraftVersion) {
+		threadID = ""
+	}
+	if !defaultScope && !threadID.Valid() {
 		return func() tea.Msg {
-			return catalogLoadedMsg{err: errNoActiveThread}
+			return catalogLoadedMsg{token: tok, err: errNoActiveThread}
 		}
 	}
+	if threadID == "" && capVer != 0 && capVer != sdk.ModelCatalogDraftVersion {
+		return func() tea.Msg {
+			return catalogLoadedMsg{token: tok, err: errNoActiveThread}
+		}
+	}
+	useSearch := m.canSearchModelCatalog()
+	if threadID == "" && !useSearch {
+		return func() tea.Msg {
+			return catalogLoadedMsg{token: tok, err: errNoActiveThread}
+		}
+	}
+	ctx, cancel := context.WithCancel(m.ctx)
+	m.catalogSearchCancel = cancel
+	cleanQuery := strings.TrimSpace(sanitizeCatalogQuery(query))
 	return func() tea.Msg {
-		cat, err := b.ModelCatalog(ctx, threadID)
-		return catalogLoadedMsg{catalog: cat, err: err}
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-timer.C:
+			}
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		callCtx, callCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer callCancel()
+		if useSearch {
+			cat, err := b.SearchModelCatalog(callCtx, threadID, cleanQuery)
+			if ctx.Err() != nil {
+				return nil
+			}
+			if err == nil || !sdk.IsCode(err, "unsupported_capability") || !threadID.Valid() {
+				return catalogLoadedMsg{token: tok, query: cleanQuery, remote: true, catalog: cat, err: err}
+			}
+		}
+		cat, err := b.ModelCatalog(callCtx, threadID)
+		if ctx.Err() != nil {
+			return nil
+		}
+		return catalogLoadedMsg{token: tok, query: "", remote: false, catalog: cat, err: err}
 	}
 }
 
@@ -1115,6 +1189,7 @@ func (m *Model) copyToClipboard(content, emptyNotice, okNotice string) tea.Cmd {
 }
 
 func (m *Model) executeAction(id string) tea.Cmd {
+	m.stopCatalogSearch()
 	m.overlay.Close()
 	m.showHelp = false
 	m.leaderPending = ""
@@ -1136,9 +1211,9 @@ func (m *Model) executeAction(id string) tea.Cmd {
 		return tea.Batch(m.setFocus(FocusComposer), m.loadDiffSummaryCmd(sdk.GitDiffHead))
 	case "model":
 		m.overlay.OpenModelPicker(false)
-		return tea.Batch(m.setFocus(FocusComposer), m.loadCatalogCmd())
+		return tea.Batch(m.setFocus(FocusComposer), m.loadCatalogCmd("", 0))
 	case "load-catalog":
-		return m.loadCatalogCmd()
+		return m.loadCatalogCmd("", 0)
 	case "thinking":
 		m.overlay.OpenThinkingPicker(currentThinking(m.store, m.overlay.settings, false), false)
 		return m.setFocus(FocusComposer)
@@ -1989,8 +2064,22 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case catalogLoadedMsg:
-		m.overlay.SetCatalog(msg.catalog, msg.err)
+		if msg.token != m.catalogSearchToken || m.overlay.Kind() != OverlayModelPicker {
+			return m, nil
+		}
+		m.stopCatalogSearch()
+		if msg.err == nil && !msg.remote {
+			m.catalogSearchFailed = true
+		}
+		m.overlay.SetCatalog(msg.catalog, msg.query, msg.remote, msg.err)
 		return m, nil
+
+	case SearchModelCatalogMsg:
+		if m.overlay.Kind() != OverlayModelPicker || !m.canSearchModelCatalog() {
+			return m, nil
+		}
+		m.overlay.StartCatalogSearch(msg.Query)
+		return m, m.loadCatalogCmd(msg.Query, catalogSearchDelay)
 
 	case settingsLoadedMsg:
 		m.overlay.SetSettings(msg.settings, msg.err)
@@ -2011,6 +2100,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.store.Notice = msg.notice
 			m.store.NoticeRole = theme.RoleQuiet
 			if m.overlay.Kind() == OverlayModelPicker || m.overlay.Kind() == OverlayThinkingPicker {
+				m.stopCatalogSearch()
 				m.overlay.Close()
 			}
 		}
@@ -2025,12 +2115,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case CloseOverlayMsg:
+		m.stopCatalogSearch()
 		m.overlay.Close()
 		return m, m.syncWorkspaceTrust()
 
 	case RunPaletteActionMsg:
 		if msg.ActionID == "load-catalog" {
-			return m, m.loadCatalogCmd()
+			return m, m.loadCatalogCmd("", 0)
 		}
 		return m, m.executeAction(msg.ActionID)
 
@@ -2479,6 +2570,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, m.syncWorkspaceTrust()
 			}
 			if m.overlay.Active() {
+				m.stopCatalogSearch()
 				m.overlay.Close()
 				return m, m.syncWorkspaceTrust()
 			}

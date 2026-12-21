@@ -18,25 +18,28 @@ import (
 )
 
 type fakeBackend struct {
-	mu          sync.Mutex
-	threads     []sdk.ThreadDirectoryRow
-	workspaces  []*sdk.ThreadWorkspace
-	entries     map[sdk.ID][]sdk.Entry
-	states      map[sdk.ID]sdk.State
-	gitDiffs    map[sdk.ID]sdk.GitDiffSummary
-	intro       sdk.IntroReport
-	plans       []sdk.PlanSummary
-	planDetails map[string]sdk.Plan
-	planHistory map[string][]sdk.PlanRunRecord
-	subagents   map[sdk.ID][]sdk.Subagent
-	catalog     sdk.ModelCatalog
-	settings    sdk.SettingsSnapshot
-	diffPatches map[int]sdk.GitDiffPatch
-	configured  []string
-	submitted   []sdk.Input
-	aborted     []sdk.ID
-	createdCWDs []string
-	nextID      int
+	mu              sync.Mutex
+	threads         []sdk.ThreadDirectoryRow
+	workspaces      []*sdk.ThreadWorkspace
+	entries         map[sdk.ID][]sdk.Entry
+	states          map[sdk.ID]sdk.State
+	gitDiffs        map[sdk.ID]sdk.GitDiffSummary
+	intro           sdk.IntroReport
+	plans           []sdk.PlanSummary
+	planDetails     map[string]sdk.Plan
+	planHistory     map[string][]sdk.PlanRunRecord
+	subagents       map[sdk.ID][]sdk.Subagent
+	catalog         sdk.ModelCatalog
+	searchCatalogFn func(context.Context, sdk.ID, string) (sdk.ModelCatalog, error)
+	catalogQueries  []string
+	catalogThreads  []sdk.ID
+	settings        sdk.SettingsSnapshot
+	diffPatches     map[int]sdk.GitDiffPatch
+	configured      []string
+	submitted       []sdk.Input
+	aborted         []sdk.ID
+	createdCWDs     []string
+	nextID          int
 }
 
 func newFakeBackend() *fakeBackend {
@@ -173,6 +176,7 @@ func (f *fakeBackend) Hello(context.Context) (sdk.Hello, error) {
 		"gitDiff":         sdk.GitDiffLaunchVersion,
 		"gitDiffWatch":    sdk.GitDiffWatchVersion,
 		"intro":           sdk.IntroActionsVersion,
+		"modelCatalog":    sdk.ModelCatalogDraftVersion,
 	}}, nil
 }
 
@@ -371,11 +375,9 @@ func (f *fakeBackend) WatchSubagents(ctx context.Context, thread sdk.ID) <-chan 
 	return ch
 }
 
-func (f *fakeBackend) ModelCatalog(_ context.Context, _ sdk.ID) (sdk.ModelCatalog, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+func (f *fakeBackend) defaultCatalogLocked() sdk.ModelCatalog {
 	if len(f.catalog.Models) > 0 {
-		return f.catalog, nil
+		return f.catalog
 	}
 	cur := sdk.Model{Provider: "anthropic", ModelID: "claude-opus-4"}
 	return sdk.ModelCatalog{
@@ -385,7 +387,43 @@ func (f *fakeBackend) ModelCatalog(_ context.Context, _ sdk.ID) (sdk.ModelCatalo
 			{Model: cur, Label: "Claude Opus 4", Available: true, ThinkingLevels: allThinkingLevels},
 			{Model: sdk.Model{Provider: "openai", ModelID: "gpt-5"}, Label: "GPT-5", Available: true, ThinkingLevels: []string{"off", "low", "medium", "high"}},
 		},
-	}, nil
+	}
+}
+
+func (f *fakeBackend) ModelCatalog(_ context.Context, _ sdk.ID) (sdk.ModelCatalog, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cat := f.defaultCatalogLocked()
+	if len(cat.Models) > sdk.ModelCatalogLimit {
+		cat.Models = append([]sdk.ModelCatalogRow(nil), cat.Models[:sdk.ModelCatalogLimit]...)
+	}
+	return cat, nil
+}
+
+func (f *fakeBackend) SearchModelCatalog(ctx context.Context, thread sdk.ID, query string) (sdk.ModelCatalog, error) {
+	f.mu.Lock()
+	f.catalogQueries = append(f.catalogQueries, query)
+	f.catalogThreads = append(f.catalogThreads, thread)
+	fn := f.searchCatalogFn
+	cat := f.defaultCatalogLocked()
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, thread, query)
+	}
+	if thread == "" {
+		cat.Current = nil
+	}
+	var matched []sdk.ModelCatalogRow
+	for _, row := range cat.Models {
+		if fuzzyMatchModel(row.Provider+"/"+row.ModelID+" "+row.Label, query) {
+			matched = append(matched, row)
+			if len(matched) >= sdk.ModelCatalogLimit {
+				break
+			}
+		}
+	}
+	cat.Models = matched
+	return cat, nil
 }
 
 func (f *fakeBackend) ConfigureCatalogThread(_ context.Context, thread sdk.ID, model *sdk.Model, level string) error {
