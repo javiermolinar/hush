@@ -160,6 +160,7 @@ type Store struct {
 	PlansMore                bool
 	PlansErr                 error
 	ActivePlanID             string
+	ActivePlanWorkspace      string
 	ActivePlan               *sdk.Plan
 	ActivePlanErr            error
 	ActivePlanHistory        []sdk.PlanRunRecord
@@ -1362,6 +1363,9 @@ func (s *Store) ApplyPlanDetail(planID string, update sdk.PlanUpdate) {
 	}
 	cp := update.Snapshot.Plan
 	s.ActivePlan = &cp
+	if cp.Workspace != "" {
+		s.ActivePlanWorkspace = cp.Workspace
+	}
 	s.ActivePlanErr = nil
 }
 

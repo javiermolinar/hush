@@ -182,6 +182,7 @@ type PlanViewModel struct {
 	help help.Model
 
 	planID           string
+	workspace        string
 	stepCursor       int
 	stepScroll       int
 	selectedSteps    map[string]bool
@@ -217,8 +218,15 @@ func NewPlanViewModel(keys PlanKeys, pal *theme.Palette) PlanViewModel {
 	}
 }
 
-func (pv *PlanViewModel) Open(planID, fromRailKey string, plan *sdk.Plan) {
+func (pv *PlanViewModel) Open(planID, fromRailKey string, plan *sdk.Plan, workspace ...string) {
 	pv.planID = planID
+	pv.workspace = ""
+	if len(workspace) != 0 {
+		pv.workspace = workspace[0]
+	}
+	if pv.workspace == "" && plan != nil {
+		pv.workspace = plan.Workspace
+	}
 	pv.fromRailKey = fromRailKey
 	pv.stepCursor = 0
 	pv.stepScroll = 0
@@ -231,6 +239,14 @@ func (pv *PlanViewModel) Open(planID, fromRailKey string, plan *sdk.Plan) {
 }
 
 func (pv *PlanViewModel) FromRailKey() string { return pv.fromRailKey }
+func (pv *PlanViewModel) Workspace() string   { return pv.workspace }
+
+func (pv *PlanViewModel) planWorkspace(plan *sdk.Plan) string {
+	if plan != nil && plan.Workspace != "" {
+		return plan.Workspace
+	}
+	return pv.workspace
+}
 
 func (pv *PlanViewModel) focusRunningStep(plan *sdk.Plan) {
 	if plan == nil {
@@ -251,6 +267,9 @@ func (pv *PlanViewModel) focusRunningStep(plan *sdk.Plan) {
 }
 
 func (pv *PlanViewModel) SyncPlan(plan *sdk.Plan) {
+	if plan != nil && plan.Workspace != "" {
+		pv.workspace = plan.Workspace
+	}
 	if plan == nil || len(plan.Steps) == 0 {
 		pv.stepCursor = 0
 		clear(pv.selectedSteps)
@@ -350,15 +369,15 @@ func (pv PlanViewModel) Update(msg tea.Msg, store *Store) (PlanViewModel, tea.Cm
 		return pv, nil
 
 	case key.Matches(k, pv.keys.Refresh):
-		id := pv.planID
-		return pv, func() tea.Msg { return PlanRefreshMsg{PlanID: id} }
+		id, workspace := pv.planID, pv.planWorkspace(plan)
+		return pv, func() tea.Msg { return PlanRefreshMsg{PlanID: id, Workspace: workspace} }
 
 	case key.Matches(k, pv.keys.History):
 		pv.historyMode = !pv.historyMode
 		pv.historyCursor = 0
 		if pv.historyMode && pv.planID != "" {
-			id := pv.planID
-			return pv, func() tea.Msg { return PlanHistoryRequestMsg{PlanID: id} }
+			id, workspace := pv.planID, pv.planWorkspace(plan)
+			return pv, func() tea.Msg { return PlanHistoryRequestMsg{PlanID: id, Workspace: workspace} }
 		}
 		return pv, nil
 
@@ -428,9 +447,9 @@ func (pv PlanViewModel) Update(msg tea.Msg, store *Store) (PlanViewModel, tea.Cm
 		}
 		stepIDs := pv.targetStepIDs(plan)
 		if len(stepIDs) > 0 && store.PlanMatchesFocusedWorkspace(plan.Workspace) && !plan.Closed {
-			planID, rev := plan.ID, plan.Revision
+			planID, rev, workspace := plan.ID, plan.Revision, pv.planWorkspace(plan)
 			return pv, func() tea.Msg {
-				return PlanRunMsg{PlanID: planID, Revision: rev, StepIDs: stepIDs, Worktree: false}
+				return PlanRunMsg{PlanID: planID, Workspace: workspace, Revision: rev, StepIDs: stepIDs, Worktree: false}
 			}
 		}
 		pv.fullDetail = !pv.fullDetail
@@ -444,18 +463,18 @@ func (pv PlanViewModel) Update(msg tea.Msg, store *Store) (PlanViewModel, tea.Cm
 		if len(stepIDs) == 0 {
 			return pv, nil
 		}
-		planID, rev := plan.ID, plan.Revision
+		planID, rev, workspace := plan.ID, plan.Revision, pv.planWorkspace(plan)
 		return pv, func() tea.Msg {
-			return PlanRunMsg{PlanID: planID, Revision: rev, StepIDs: stepIDs, Worktree: true}
+			return PlanRunMsg{PlanID: planID, Workspace: workspace, Revision: rev, StepIDs: stepIDs, Worktree: true}
 		}
 
 	case key.Matches(k, pv.keys.Close):
 		if pv.historyMode || plan == nil || !store.PlanMatchesFocusedWorkspace(plan.Workspace) || len(plan.Runs) > 0 {
 			return pv, nil
 		}
-		planID, nextClosed := plan.ID, !plan.Closed
+		planID, nextClosed, workspace := plan.ID, !plan.Closed, pv.planWorkspace(plan)
 		return pv, func() tea.Msg {
-			return PlanToggleCloseMsg{PlanID: planID, Closed: nextClosed}
+			return PlanToggleCloseMsg{PlanID: planID, Workspace: workspace, Closed: nextClosed}
 		}
 	}
 
@@ -1084,11 +1103,12 @@ type PlansListModel struct {
 }
 
 type planListRow struct {
-	isHeader bool
-	wsName   string
-	wsCount  int
-	expanded bool
-	plan     sdk.PlanSummary
+	isHeader  bool
+	workspace string
+	wsName    string
+	wsCount   int
+	expanded  bool
+	plan      sdk.PlanSummary
 }
 
 func planStatusRank(p sdk.PlanSummary) int {
@@ -1118,16 +1138,15 @@ func (pl *PlansListModel) ensureDefaults(store *Store) {
 	// otherwise keep workspaces collapsed so every workspace is visible at once.
 	if len(store.Plans) <= 16 {
 		for _, p := range store.Plans {
-			label := store.PlanWorkspaceLabel(p.Workspace)
-			if label == "" {
-				label = "workspace"
-			}
-			pl.expandedWS[label] = true
+			pl.expandedWS[p.Workspace] = true
 		}
 		return
 	}
-	if name := store.ActiveWorkspaceName(); name != "" {
-		pl.expandedWS[name] = true
+	for _, p := range store.Plans {
+		if store.PlanMatchesFocusedWorkspace(p.Workspace) {
+			pl.expandedWS[p.Workspace] = true
+			break
+		}
 	}
 }
 
@@ -1137,21 +1156,22 @@ func (pl *PlansListModel) buildRows(store *Store) []planListRow {
 	}
 
 	type wsGroup struct {
+		workspace string
 		label     string
 		isFocused bool
 		openCount int
 		plans     []sdk.PlanSummary
 	}
-	groupsByLabel := make(map[string]*wsGroup)
+	groupsByWorkspace := make(map[string]*wsGroup)
 	for _, p := range store.Plans {
 		label := store.PlanWorkspaceLabel(p.Workspace)
 		if label == "" {
 			label = "workspace"
 		}
-		g := groupsByLabel[label]
+		g := groupsByWorkspace[p.Workspace]
 		if g == nil {
-			g = &wsGroup{label: label}
-			groupsByLabel[label] = g
+			g = &wsGroup{workspace: p.Workspace, label: label}
+			groupsByWorkspace[p.Workspace] = g
 		}
 		if store.PlanMatchesFocusedWorkspace(p.Workspace) {
 			g.isFocused = true
@@ -1161,8 +1181,8 @@ func (pl *PlansListModel) buildRows(store *Store) []planListRow {
 		}
 		g.plans = append(g.plans, p)
 	}
-	groups := make([]*wsGroup, 0, len(groupsByLabel))
-	for _, g := range groupsByLabel {
+	groups := make([]*wsGroup, 0, len(groupsByWorkspace))
+	for _, g := range groupsByWorkspace {
 		slices.SortFunc(g.plans, func(a, b sdk.PlanSummary) int {
 			if c := cmp.Compare(planStatusRank(a), planStatusRank(b)); c != 0 {
 				return c
@@ -1181,16 +1201,19 @@ func (pl *PlansListModel) buildRows(store *Store) []planListRow {
 		if a.openCount != b.openCount {
 			return cmp.Compare(b.openCount, a.openCount)
 		}
-		return cmp.Compare(strings.ToLower(a.label), strings.ToLower(b.label))
+		if c := cmp.Compare(strings.ToLower(a.label), strings.ToLower(b.label)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.workspace, b.workspace)
 	})
 
 	rows := make([]planListRow, 0, len(store.Plans)+len(groups))
 	for _, g := range groups {
-		exp := pl.expandedWS[g.label]
-		rows = append(rows, planListRow{isHeader: true, wsName: g.label, wsCount: len(g.plans), expanded: exp})
+		exp := pl.expandedWS[g.workspace]
+		rows = append(rows, planListRow{isHeader: true, workspace: g.workspace, wsName: g.label, wsCount: len(g.plans), expanded: exp})
 		if exp {
 			for _, p := range g.plans {
-				rows = append(rows, planListRow{wsName: g.label, plan: p})
+				rows = append(rows, planListRow{workspace: g.workspace, wsName: g.label, plan: p})
 			}
 		}
 	}
@@ -1267,16 +1290,16 @@ func (pl PlansListModel) Update(msg tea.Msg, store *Store) (PlansListModel, tea.
 		}
 	case "right":
 		if pl.cursor >= 0 && pl.cursor < len(rows) && rows[pl.cursor].isHeader {
-			pl.expandedWS[rows[pl.cursor].wsName] = true
+			pl.expandedWS[rows[pl.cursor].workspace] = true
 		}
 	case "left":
 		if pl.cursor >= 0 && pl.cursor < len(rows) {
 			r := rows[pl.cursor]
 			if r.isHeader {
-				delete(pl.expandedWS, r.wsName)
+				delete(pl.expandedWS, r.workspace)
 			} else {
 				for i := pl.cursor - 1; i >= 0; i-- {
-					if rows[i].isHeader && rows[i].wsName == r.wsName {
+					if rows[i].isHeader && rows[i].workspace == r.workspace {
 						pl.cursor = i
 						break
 					}
@@ -1287,16 +1310,16 @@ func (pl PlansListModel) Update(msg tea.Msg, store *Store) (PlansListModel, tea.
 		if pl.cursor >= 0 && pl.cursor < len(rows) {
 			r := rows[pl.cursor]
 			if r.isHeader {
-				if pl.expandedWS[r.wsName] {
-					delete(pl.expandedWS, r.wsName)
+				if pl.expandedWS[r.workspace] {
+					delete(pl.expandedWS, r.workspace)
 				} else {
-					pl.expandedWS[r.wsName] = true
+					pl.expandedWS[r.workspace] = true
 				}
 				return pl, nil
 			}
-			id := r.plan.ID
+			id, workspace := r.plan.ID, r.plan.Workspace
 			from := pl.fromRailKey
-			return pl, func() tea.Msg { return OpenPlanMsg{PlanID: id, FromRailKey: from} }
+			return pl, func() tea.Msg { return OpenPlanMsg{PlanID: id, Workspace: workspace, FromRailKey: from} }
 		}
 	}
 	return pl, nil

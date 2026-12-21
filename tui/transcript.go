@@ -63,8 +63,7 @@ type threadState struct {
 	activeRun, observed                                      bool
 	hasImages, attaching                                     bool
 	attachments                                              []draftImage
-	stopInputs                                               []localInput
-	stopEvicted                                              bool
+	stopEvicted                                              bool // V1-only warning for receipts beyond the Stop window
 	activity                                                 activityState
 	rexActivity                                              rexThreadActivity
 	expandEpoch                                              uint64

@@ -78,6 +78,7 @@ type railItem struct {
 	workspaceName string
 	threadID      sdk.ID
 	planID        string
+	planWorkspace string
 	workerID      sdk.ID
 	label         string
 	rightLabel    string
@@ -568,11 +569,12 @@ func (r *RailModel) sync(store *Store, scrollToCursor bool) {
 					continue
 				}
 				items = append(items, railItem{
-					kind:       railPlanRow,
-					planID:     p.ID,
-					label:      text.OneLine(p.Title),
-					rightLabel: fmt.Sprintf("%d/%d", p.Done, p.Total),
-					running:    true,
+					kind:          railPlanRow,
+					planID:        p.ID,
+					planWorkspace: p.Workspace,
+					label:         text.OneLine(p.Title),
+					rightLabel:    fmt.Sprintf("%d/%d", p.Done, p.Total),
+					running:       true,
 				})
 			}
 			for _, p := range plans.ThisPartial {
@@ -580,10 +582,11 @@ func (r *RailModel) sync(store *Store, scrollToCursor bool) {
 					continue
 				}
 				items = append(items, railItem{
-					kind:       railPlanRow,
-					planID:     p.ID,
-					label:      text.OneLine(p.Title),
-					rightLabel: fmt.Sprintf("%d/%d", p.Done, p.Total),
+					kind:          railPlanRow,
+					planID:        p.ID,
+					planWorkspace: p.Workspace,
+					label:         text.OneLine(p.Title),
+					rightLabel:    fmt.Sprintf("%d/%d", p.Done, p.Total),
 				})
 			}
 			if plans.ThisPending > 0 && !filtering {
@@ -604,11 +607,12 @@ func (r *RailModel) sync(store *Store, scrollToCursor bool) {
 					continue
 				}
 				items = append(items, railItem{
-					kind:       railPlanRow,
-					planID:     p.ID,
-					label:      text.OneLine(p.Title),
-					rightLabel: wsName,
-					running:    true,
+					kind:          railPlanRow,
+					planID:        p.ID,
+					planWorkspace: p.Workspace,
+					label:         text.OneLine(p.Title),
+					rightLabel:    wsName,
+					running:       true,
 				})
 			}
 		}
@@ -969,7 +973,7 @@ func (r *RailModel) activateIntent(it railItem, clickX, width int, isClick bool,
 	case railMoreThreadsRow:
 		return ToggleShowAllThreadsMsg{WorkspaceID: it.workspaceID}
 	case railPlanRow:
-		return OpenPlanMsg{PlanID: it.planID, FromRailKey: it.key()}
+		return OpenPlanMsg{PlanID: it.planID, Workspace: it.planWorkspace, FromRailKey: it.key()}
 	case railPlanPendingRow, railPlanClosedRow:
 		return OpenPlansListMsg{FromRailKey: it.key()}
 	case railAgentRow:

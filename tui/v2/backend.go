@@ -8,6 +8,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/javiermolinar/hush/sdk"
+	"github.com/javiermolinar/hush/tui/internal/admission"
 )
 
 // Backend is the minimal existing-protocol client surface used by tui/v2.
@@ -123,10 +124,11 @@ type planDetailMsg struct {
 type planDetailClosedMsg struct{ token uint64 }
 
 type planHistoryMsg struct {
-	planID string
-	before sdk.ID
-	page   sdk.PlanHistoryPage
-	err    error
+	planID    string
+	workspace string
+	before    sdk.ID
+	page      sdk.PlanHistoryPage
+	err       error
 }
 
 type planActivityMsg struct {
@@ -226,7 +228,7 @@ type submitResultMsg struct {
 
 type abortResultMsg struct {
 	threadID sdk.ID
-	inputs   []admittedSubmission
+	snapshot admission.StopSnapshot[submissionPayload]
 	result   sdk.StopResult
 	legacy   bool
 	err      error
@@ -268,6 +270,7 @@ type TogglePlansSectionMsg struct{}
 type ToggleAgentsSectionMsg struct{}
 type OpenPlanMsg struct {
 	PlanID      string
+	Workspace   string
 	FromRailKey string
 }
 type ClosePlanViewMsg struct{}
@@ -280,21 +283,27 @@ type OpenAgentLogMsg struct {
 	FromRailKey string
 }
 type CloseAgentLogMsg struct{}
-type PlanRefreshMsg struct{ PlanID string }
+type PlanRefreshMsg struct {
+	PlanID    string
+	Workspace string
+}
 type PlanHistoryRequestMsg struct {
-	PlanID string
-	Before sdk.ID
+	PlanID    string
+	Workspace string
+	Before    sdk.ID
 }
 type PlanRunMsg struct {
 	PlanID    string
+	Workspace string
 	Revision  uint64
 	StepIDs   []string
 	Worktree  bool
 	RequestID string
 }
 type PlanToggleCloseMsg struct {
-	PlanID string
-	Closed bool
+	PlanID    string
+	Workspace string
+	Closed    bool
 }
 type CloseOverlayMsg struct{}
 type RunPaletteActionMsg struct{ ActionID string }

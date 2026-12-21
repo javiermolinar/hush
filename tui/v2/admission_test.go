@@ -128,7 +128,7 @@ func TestSubmitIndeterminateFailureIsNotRestoredAndSameMessageRetriesSameKey(t *
 		t.Fatal("identical in-flight input scheduled a duplicate submit")
 	}
 	m.Update(cmd())
-	if !m.threadView.ComposerEmpty() || len(m.submissions) != 1 {
+	if !m.threadView.ComposerEmpty() || m.submissions.PendingCount() != 1 {
 		t.Fatal("indeterminate input was restored or its snapshot discarded")
 	}
 	if !strings.Contains(m.store.Notice, "not restored or replayed") {
@@ -143,7 +143,7 @@ func TestSubmitIndeterminateFailureIsNotRestoredAndSameMessageRetriesSameKey(t *
 	if len(b.submitted) != 2 || b.submitted[0].RequestID != b.submitted[1].RequestID {
 		t.Fatalf("indeterminate retry changed key: %+v", b.submitted)
 	}
-	if !m.threadView.ComposerEmpty() || len(m.submissions) != 0 {
+	if !m.threadView.ComposerEmpty() || m.submissions.PendingCount() != 0 {
 		t.Fatal("successful reconciliation changed the draft or left pending state")
 	}
 }
@@ -262,6 +262,181 @@ func TestFreshPlanRunPreservesDraftAndRetriesSameRequestWithoutRecreate(t *testi
 	}
 }
 
+func TestFreshPlanRunDefiniteFailureOpensAllocatedThread(t *testing.T) {
+	b := &admissionBackend{fakeBackend: newFakeBackend()}
+	calls := 0
+	var selections []sdk.PlanSelection
+	b.runPlanFn = func(_ context.Context, _ sdk.ID, sel sdk.PlanSelection) (sdk.ID, error) {
+		calls++
+		selections = append(selections, sel)
+		if calls == 1 {
+			return "", &sdk.ServerError{Code: "invalid_request", Message: "plan changed"}
+		}
+		return "800", nil
+	}
+	m := New(t.Context(), b, Options{CWD: "/workspace", NoSaveTheme: true, ReducedMotion: true})
+	defer m.Close()
+	model := sdk.Model{Provider: "openrouter", ModelID: "anthropic/claude-sonnet-4"}
+	m.store.DraftModel, m.store.DraftThinking = &model, "high"
+	m.threadView.composer.SetValue("keep this draft")
+	m.threadView.AddStagedImage("draft.png", sdk.Image{MIMEType: "image/png", Data: []byte("draft")})
+	req := PlanRunMsg{PlanID: "p", Workspace: "/workspace", Revision: 1, StepIDs: []string{"one"}}
+
+	failed := m.runPlanCmd(req)().(planActionMsg)
+	m.Update(failed)
+	if !failed.threadID.Valid() || m.store.ActiveThreadID != failed.threadID ||
+		m.threadView.composer.Value() != "keep this draft" || len(m.threadView.stagedImages) != 1 {
+		t.Fatalf("definite fresh failure lost allocated thread/draft: %+v", failed)
+	}
+	if len(m.planRuns) != 0 {
+		t.Fatal("definite failure retained its request")
+	}
+
+	m.Update(m.runPlanCmd(req)())
+	if len(b.createdCatalog) != 1 || len(selections) != 2 || selections[0].RequestID == selections[1].RequestID {
+		t.Fatalf("fresh failure retry recreated a thread or reused its key: catalog=%v selections=%+v", b.createdCatalog, selections)
+	}
+	if m.threadView.composer.Value() != "keep this draft" || len(m.threadView.stagedImages) != 1 {
+		t.Fatal("fresh failure retry lost the composer state")
+	}
+}
+
+type planWorkspaceBackend struct {
+	*fakeBackend
+	detailCWDs  []string
+	historyCWDs []string
+	closeCWDs   []string
+}
+
+func (b *planWorkspaceBackend) WatchPlan(ctx context.Context, cwd, planID string) <-chan sdk.PlanUpdate {
+	b.detailCWDs = append(b.detailCWDs, cwd)
+	return b.fakeBackend.WatchPlan(ctx, cwd, planID)
+}
+
+func (b *planWorkspaceBackend) PlanHistory(ctx context.Context, cwd, planID string, before sdk.ID) (sdk.PlanHistoryPage, error) {
+	b.historyCWDs = append(b.historyCWDs, cwd)
+	return b.fakeBackend.PlanHistory(ctx, cwd, planID, before)
+}
+
+func (b *planWorkspaceBackend) SetPlanClosed(_ context.Context, cwd, _ string, _ bool) error {
+	b.closeCWDs = append(b.closeCWDs, cwd)
+	return nil
+}
+
+func TestPlanBrowsingUsesCanonicalWorkspaceNotDisplayLabel(t *testing.T) {
+	b := &planWorkspaceBackend{fakeBackend: newFakeBackend()}
+	b.planDetails = map[string]sdk.Plan{
+		"p-a": {ID: "p-a", Workspace: "/work/a", Revision: 1, Steps: []sdk.PlanStep{{ID: "a", Status: "pending"}}},
+		"p-b": {ID: "p-b", Workspace: "/work/b", Revision: 1, Steps: []sdk.PlanStep{{ID: "b", Status: "pending"}}},
+	}
+	b.planHistory = map[string][]sdk.PlanRunRecord{"p-b": {{ID: "41", ThreadID: "3", State: "finished"}}}
+	m := New(t.Context(), b, Options{CWD: "/work/a", NoSaveTheme: true, ReducedMotion: true})
+	defer m.Close()
+	wsA := &Workspace{ID: "ws-a", Name: "same", CWD: "/work/a"}
+	wsB := &Workspace{ID: "ws-b", Name: "same", CWD: "/work/b"}
+	m.store.Workspaces = []*Workspace{wsA, wsB}
+	m.store.workspaceByID = map[string]*Workspace{wsA.ID: wsA, wsB.ID: wsB}
+	m.store.FocusedWorkspaceID = wsB.ID
+	m.store.ApplyPlans(sdk.PlanListUpdate{Plans: []sdk.PlanSummary{
+		{ID: "p-a", Title: "Plan A", Workspace: "/work/a", Revision: 1, Total: 1},
+		{ID: "p-b", Title: "Plan B", Workspace: "/work/b", Revision: 1, Total: 1},
+	}})
+
+	m.plansList.Open("")
+	m.plansList.syncRows(m.store)
+	rows := m.plansList.buildRows(m.store)
+	if len(rows) != 4 {
+		t.Fatalf("same-named workspaces merged: %+v", rows)
+	}
+	headers := 0
+	planBRow := -1
+	for i, row := range rows {
+		if row.isHeader {
+			headers++
+			if row.wsName != "same" || row.wsCount != 1 {
+				t.Fatalf("display grouping changed canonical identity: %+v", row)
+			}
+		}
+		if !row.isHeader && row.plan.ID == "p-b" {
+			planBRow = i
+			if row.workspace != "/work/b" || row.plan.Workspace != "/work/b" {
+				t.Fatalf("plan row lost canonical workspace: %+v", row)
+			}
+		}
+	}
+	if headers != 2 || planBRow < 0 {
+		t.Fatalf("same-named workspaces did not retain separate plan rows: %+v", rows)
+	}
+	m.plansList.cursor = planBRow
+	var openCmd tea.Cmd
+	m.plansList, openCmd = m.plansList.Update(tea.KeyPressMsg{Code: tea.KeyEnter}, m.store)
+	open := openCmd().(OpenPlanMsg)
+	if open.Workspace != "/work/b" {
+		t.Fatalf("OpenPlanMsg used a display label/focused workspace: %+v", open)
+	}
+	_, cmd := m.Update(open)
+	if m.store.ActivePlanWorkspace != "/work/b" || m.planView.Workspace() != "/work/b" {
+		t.Fatalf("plan view lost canonical workspace: store=%q view=%q", m.store.ActivePlanWorkspace, m.planView.Workspace())
+	}
+	if len(b.detailCWDs) != 1 || b.detailCWDs[0] != "/work/b" {
+		t.Fatalf("plan detail used focused workspace: %v", b.detailCWDs)
+	}
+
+	batch, ok := cmd().(tea.BatchMsg)
+	if !ok {
+		t.Fatal("OpenPlanMsg did not start detail/history commands")
+	}
+	for _, child := range batch {
+		switch msg := child().(type) {
+		case planDetailMsg:
+			m.Update(msg)
+		case planHistoryMsg:
+			if msg.workspace != "/work/b" {
+				t.Fatalf("history response lost workspace: %+v", msg)
+			}
+			m.Update(msg)
+		}
+	}
+	if len(b.historyCWDs) != 1 || b.historyCWDs[0] != "/work/b" || len(m.store.ActivePlanHistory) != 1 {
+		t.Fatalf("plan history did not use canonical workspace: RPCs=%v history=%+v", b.historyCWDs, m.store.ActivePlanHistory)
+	}
+	m.Update(planHistoryMsg{planID: "p-b", workspace: "/work/a", page: sdk.PlanHistoryPage{Runs: []sdk.PlanRunRecord{{ID: "42", ThreadID: "1"}}}})
+	if len(m.store.ActivePlanHistory) != 1 || m.store.ActivePlanHistory[0].ID != "41" {
+		t.Fatalf("late cross-workspace history replaced the viewed plan: %+v", m.store.ActivePlanHistory)
+	}
+
+	// Focus changes affect display and edit eligibility, not the viewed plan's
+	// canonical RPC scope. View-originated messages carry that scope explicitly.
+	m.store.FocusedWorkspaceID = wsA.ID
+	_, viewRefresh := m.planView.Update(tea.KeyPressMsg{Text: "r", Code: 'r'}, m.store)
+	refresh := viewRefresh().(PlanRefreshMsg)
+	if refresh.Workspace != "/work/b" {
+		t.Fatalf("refresh message lost canonical workspace: %+v", refresh)
+	}
+	m.Update(refresh)
+	if got := b.detailCWDs[len(b.detailCWDs)-1]; got != "/work/b" {
+		t.Fatalf("refresh used newly focused workspace %q", got)
+	}
+	_, viewHistory := m.planView.Update(tea.KeyPressMsg{Text: "h", Code: 'h'}, m.store)
+	historyRequest := viewHistory().(PlanHistoryRequestMsg)
+	_, historyCmd := m.Update(historyRequest)
+	if historyRequest.Workspace != "/work/b" || historyCmd == nil {
+		t.Fatalf("history request lost canonical workspace: %+v", historyRequest)
+	}
+	historyResult := historyCmd().(planHistoryMsg)
+	if historyResult.workspace != "/work/b" || b.historyCWDs[len(b.historyCWDs)-1] != "/work/b" {
+		t.Fatalf("history pagination used focused workspace: %+v RPCs=%v", historyResult, b.historyCWDs)
+	}
+	_, closeCmd := m.Update(PlanToggleCloseMsg{PlanID: "p-b", Closed: true})
+	if closeCmd == nil {
+		t.Fatal("canonical plan close was not started")
+	}
+	closeCmd()
+	if len(b.closeCWDs) != 1 || b.closeCWDs[0] != "/work/b" {
+		t.Fatalf("plan close used focused workspace: %v", b.closeCWDs)
+	}
+}
+
 func TestNativeStopRestoresOnlyReceiptBackedWithdrawnInput(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -290,7 +465,7 @@ func TestNativeStopRestoresOnlyReceiptBackedWithdrawnInput(t *testing.T) {
 			m.threadView.composer.SetValue("later draft")
 
 			m.Update(m.abortCmd("1")())
-			if len(m.admitted["1"]) != 1 || m.threadView.composer.Value() != "later draft" {
+			if m.submissions.ReceiptCount("1") != 1 || m.threadView.composer.Value() != "later draft" {
 				t.Fatal("failed Stop discarded receipt evidence or restored an unverified input")
 			}
 			m.Update(m.abortCmd("1")())

@@ -815,7 +815,7 @@ func TestWorkflowStopRestoresOnlyConfirmedInputAndImage(t *testing.T) {
 		{id: "3", images: []draftImage{{label: "withdrawn", image: sdk.Image{Data: []byte{2}}}}},
 		{id: "4", text: "unknown", images: []draftImage{{label: "unknown", image: sdk.Image{Data: []byte{3}}}}},
 	}
-	m.finishStop(m.route(m.active, coreID), inputs, false, stopResult{StopResult: sdk.StopResult{Stopped: true, Candidates: []sdk.StopCandidate{
+	m.finishStop(m.route(m.active, coreID), inputs[1:2], inputs[2:], false, stopResult{StopResult: sdk.StopResult{Stopped: true, Candidates: []sdk.StopCandidate{
 		{SubmissionID: "2", Outcome: sdk.NotWithdrawn}, {SubmissionID: "3", Outcome: sdk.Withdrawn}, {SubmissionID: "4", Outcome: sdk.StopUnknown},
 	}}}, nil)
 	images := m.threads[m.active].attachments

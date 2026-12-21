@@ -15,6 +15,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/javiermolinar/hush/sdk"
 	"github.com/javiermolinar/hush/tui/extension"
+	"github.com/javiermolinar/hush/tui/internal/admission"
 )
 
 // Backend is the native client surface used by the shell. A backend must be
@@ -718,7 +719,4 @@ func (m *Model) clientJob(r ownerRoute, operation extension.Operation) func(cont
 	}
 }
 
-func isIndeterminate(err error) bool {
-	var e *sdk.TransportError
-	return errors.As(err, &e) && e.Indeterminate
-}
+func isIndeterminate(err error) bool { return admission.IsIndeterminate(err) }

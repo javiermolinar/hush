@@ -16,6 +16,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/term"
 	"github.com/javiermolinar/hush/sdk"
+	"github.com/javiermolinar/hush/tui/internal/admission"
 	"github.com/javiermolinar/hush/tui/internal/imgrender"
 	"github.com/javiermolinar/hush/tui/internal/text"
 	"github.com/javiermolinar/hush/tui/internal/theme"
@@ -194,8 +195,7 @@ type Model struct {
 
 	// Admission snapshots and receipt evidence are owned by their originating
 	// thread, independently of whichever thread is currently selected.
-	submissions map[string]*pendingSubmission
-	admitted    map[sdk.ID][]admittedSubmission
+	submissions *admission.Ledger[submissionPayload]
 	planRuns    map[string]*pendingPlanRun
 }
 
@@ -265,8 +265,7 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 		nextKittyID:    1 + rand.IntN(0x7fffff),
 		reducedMotion:  reducedMotion,
 		now:            time.Now(),
-		submissions:    make(map[string]*pendingSubmission),
-		admitted:       make(map[sdk.ID][]admittedSubmission),
+		submissions:    admission.New[submissionPayload](),
 		planRuns:       make(map[string]*pendingPlanRun),
 	}
 	if strings.EqualFold(strings.TrimSpace(opts.ImageMode), "none") {
@@ -877,6 +876,7 @@ func (m *Model) closeSubViews() {
 	m.planFeed.stop()
 	m.planSubagentsFeed.stop()
 	m.store.ActivePlanID = ""
+	m.store.ActivePlanWorkspace = ""
 	m.store.ActivePlan = nil
 	m.store.ActivePlanErr = nil
 	m.store.setPlanSubagentOwner("")
@@ -987,8 +987,40 @@ func (m *Model) loadPlanHistoryCmd(cwd, planID string, before sdk.ID) tea.Cmd {
 	m.store.ActivePlanHistoryLoading = true
 	return func() tea.Msg {
 		page, err := b.PlanHistory(ctx, cwd, planID, before)
-		return planHistoryMsg{planID: planID, before: before, page: page, err: err}
+		return planHistoryMsg{planID: planID, workspace: cwd, before: before, page: page, err: err}
 	}
+}
+
+func (m *Model) canonicalPlanWorkspace(planID, workspace string) string {
+	if workspace != "" {
+		return workspace
+	}
+	if planID != "" && planID == m.store.ActivePlanID {
+		if m.store.ActivePlanWorkspace != "" {
+			return m.store.ActivePlanWorkspace
+		}
+		if m.store.ActivePlan != nil && m.store.ActivePlan.Workspace != "" {
+			return m.store.ActivePlan.Workspace
+		}
+	}
+	for _, plan := range m.store.Plans {
+		if plan.ID == planID && plan.Workspace != "" {
+			return plan.Workspace
+		}
+	}
+	if cwd := m.store.FocusedWorkspaceCWD(); cwd != "" {
+		return cwd
+	}
+	return m.opts.CWD
+}
+
+func (m *Model) planWorkspaceID(cwd string) string {
+	for _, ws := range m.store.Workspaces {
+		if ws != nil && ws.CWD != "" && cwd != "" && samePath(ws.CWD, cwd) {
+			return ws.ID
+		}
+	}
+	return ""
 }
 
 func (m *Model) runPlanCmd(req PlanRunMsg) tea.Cmd {
@@ -999,7 +1031,7 @@ func (m *Model) runPlanCmd(req PlanRunMsg) tea.Cmd {
 	originID := m.store.ActiveThreadID
 	p := m.matchingPlanRun(req, originID)
 	if p == nil {
-		cwd := m.store.FocusedWorkspaceCWD()
+		cwd := m.canonicalPlanWorkspace(req.PlanID, req.Workspace)
 		model, thinking := m.draftThreadConfig()
 		if model == nil && thinking != "" {
 			switch {
@@ -1072,10 +1104,12 @@ func (m *Model) runPlanCmd(req PlanRunMsg) tea.Cmd {
 	}
 }
 
-func (m *Model) togglePlanCloseCmd(planID string, closed bool) tea.Cmd {
+func (m *Model) togglePlanCloseCmd(cwd, planID string, closed bool) tea.Cmd {
 	b := m.backend
 	ctx := m.ctx
-	cwd := m.store.FocusedWorkspaceCWD()
+	if cwd == "" {
+		cwd = m.canonicalPlanWorkspace(planID, "")
+	}
 	if b == nil || cwd == "" {
 		return nil
 	}
@@ -1695,11 +1729,8 @@ func (m *Model) loadPastedImageCmd(threadID sdk.ID, path string) tea.Cmd {
 func (m *Model) abortCmd(threadID sdk.ID) tea.Cmd {
 	b := m.backend
 	ctx := m.ctx
-	inputs := append([]admittedSubmission(nil), m.admitted[threadID]...)
-	ids := make([]sdk.ID, len(inputs))
-	for i, input := range inputs {
-		ids[i] = input.id
-	}
+	snapshot := m.submissions.SnapshotStop(threadID)
+	ids := snapshot.IDs()
 	return func() tea.Msg {
 		if b == nil {
 			return nil
@@ -1709,11 +1740,11 @@ func (m *Model) abortCmd(threadID sdk.ID) tea.Cmd {
 		}); ok {
 			result, err := native.Stop(ctx, threadID, ids)
 			if !nativeStopUnsupported(err) {
-				return abortResultMsg{threadID: threadID, inputs: inputs, result: result, err: err}
+				return abortResultMsg{threadID: threadID, snapshot: snapshot, result: result, err: err}
 			}
 		}
 		err := b.Abort(ctx, threadID)
-		return abortResultMsg{threadID: threadID, inputs: inputs, result: sdk.StopResult{Stopped: err == nil}, legacy: true, err: err}
+		return abortResultMsg{threadID: threadID, snapshot: snapshot, result: sdk.StopResult{Stopped: err == nil}, legacy: true, err: err}
 	}
 }
 
@@ -2214,7 +2245,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case threadCreatedMsg:
 		current := msg.selectionSeq == m.store.selectionSeq
 		if msg.err != nil {
-			if p := m.submissions[msg.requestID]; p != nil {
+			if p := m.submissions.Pending(msg.requestID); p != nil {
 				m.failSubmission(p, msg.err, "New thread failed")
 			} else if current {
 				m.store.Notice = "New thread failed: " + text.OneLine(msg.err.Error())
@@ -2238,17 +2269,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.rail.SyncPreserveScroll(m.store)
 		}
-		if p := m.submissions[msg.requestID]; p != nil {
-			p.threadID, p.originID = msg.row.ID, msg.row.ID
-			p.prompt.ThreadID, p.prompt.originID = msg.row.ID, msg.row.ID
-			p.sending = false
+		if p := m.submissions.Pending(msg.requestID); p != nil {
+			p.ThreadID, p.OriginID = msg.row.ID, msg.row.ID
+			p.Payload.prompt.ThreadID, p.Payload.prompt.originID = msg.row.ID, msg.row.ID
 		}
 		if prompt := msg.autoSubmit; prompt != nil {
+			m.submissions.BindThread(msg.requestID, msg.row.ID)
 			next := *prompt
 			next.ThreadID, next.originID = msg.row.ID, msg.row.ID
 			cmds = append(cmds, m.admitPrompt(next, msg.row.ID))
 		} else if msg.configErr != nil {
-			if p := m.submissions[msg.requestID]; p != nil {
+			if p := m.submissions.Pending(msg.requestID); p != nil {
 				m.failSubmission(p, msg.configErr, "Thinking was not applied; prompt not submitted")
 			} else if current {
 				m.store.Notice = msg.notice
@@ -2321,6 +2352,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case planHistoryMsg:
+		if msg.planID != m.store.ActivePlanID || msg.workspace != "" && m.store.ActivePlanWorkspace != "" &&
+			!samePath(msg.workspace, m.store.ActivePlanWorkspace) {
+			return m, nil
+		}
 		if msg.err != nil {
 			m.store.ActivePlanHistoryLoading = false
 			m.store.Notice = "Plan history: " + text.OneLine(msg.err.Error())
@@ -2602,16 +2637,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case OpenPlanMsg:
-		cwd := m.store.FocusedWorkspaceCWD()
-		if cwd == "" {
-			cwd = m.opts.CWD
-		}
+		cwd := m.canonicalPlanWorkspace(msg.PlanID, msg.Workspace)
 		m.store.ActivePlanID = msg.PlanID
+		m.store.ActivePlanWorkspace = cwd
 		m.store.ActivePlan = nil
 		m.store.ActivePlanErr = nil
 		m.store.ActivePlanHistory = nil
 		m.mainMode = MainPlan
-		m.planView.Open(msg.PlanID, msg.FromRailKey, nil)
+		m.planView.Open(msg.PlanID, msg.FromRailKey, nil, cwd)
 		m.rail.SetActiveOverlay(msg.PlanID, "")
 		return m, tea.Batch(
 			m.setFocus(FocusComposer),
@@ -2659,27 +2692,22 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.setFocus(FocusComposer)
 
 	case PlanRefreshMsg:
-		cwd := m.store.FocusedWorkspaceCWD()
-		if cwd == "" {
-			cwd = m.opts.CWD
-		}
+		cwd := m.canonicalPlanWorkspace(msg.PlanID, msg.Workspace)
 		return m, tea.Batch(
 			m.startPlanDetailWatch(cwd, msg.PlanID),
 			m.loadPlanHistoryCmd(cwd, msg.PlanID, ""),
 		)
 
 	case PlanHistoryRequestMsg:
-		cwd := m.store.FocusedWorkspaceCWD()
-		if cwd == "" {
-			cwd = m.opts.CWD
-		}
+		cwd := m.canonicalPlanWorkspace(msg.PlanID, msg.Workspace)
 		return m, m.loadPlanHistoryCmd(cwd, msg.PlanID, msg.Before)
 
 	case PlanRunMsg:
 		return m, m.runPlanCmd(msg)
 
 	case PlanToggleCloseMsg:
-		return m, m.togglePlanCloseCmd(msg.PlanID, msg.Closed)
+		cwd := m.canonicalPlanWorkspace(msg.PlanID, msg.Workspace)
+		return m, m.togglePlanCloseCmd(cwd, msg.PlanID, msg.Closed)
 
 	case CreateThreadMsg:
 		if msg.selectionSeq == 0 || msg.selectionSeq == m.store.selectionSeq {
@@ -2703,15 +2731,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !msg.ThreadID.Valid() {
 			msg = normalizeSubmissionPrompt(msg, "")
 			p := m.rememberSubmission(msg, "")
-			if p.createUncertain {
+			if p == nil {
+				m.store.Notice = "Could not allocate a unique submission request"
+				m.store.NoticeRole = theme.RoleWarning
+				return m, nil
+			}
+			if p.Payload.createUncertain {
 				m.setSubmissionNotice(p, "Thread creation unconfirmed; inspect the thread list before retrying", theme.RoleWarning)
 				return m, nil
 			}
-			if p.sending {
+			snapshot, ok := m.submissions.Begin(p.Key)
+			if !ok {
 				return m, nil
 			}
-			p.sending = true
-			msg.requestID = p.requestID
+			msg = snapshot.Payload.prompt
 			return m, m.createThreadCmd(msg.newThread, &msg)
 		}
 		originID := msg.originID

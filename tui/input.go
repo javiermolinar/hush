@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/javiermolinar/hush/sdk"
 	"github.com/javiermolinar/hush/tui/extension"
+	"github.com/javiermolinar/hush/tui/internal/admission"
 )
 
 const maxPromptBytes = 32 << 10
@@ -767,13 +769,36 @@ type localInput struct {
 	skill  stagedSkill
 }
 
-func (t *threadState) rememberInput(input localInput) {
-	if len(t.stopInputs) == sdk.StopCandidateLimit {
-		copy(t.stopInputs, t.stopInputs[1:])
-		t.stopInputs = t.stopInputs[:len(t.stopInputs)-1]
-		t.stopEvicted = true
+// promptSubmission is V1's immutable shell payload. The shared ledger does not
+// interpret drafts, attachments, skills, or client environment facts.
+type promptSubmission struct {
+	draft       promptDraft
+	input       localInput
+	intent      sdk.BusyMode // explicit user intent used to identify retries
+	mode        sdk.BusyMode // original effective mode used for Submit and queue previews
+	environment sdk.ClientEnvironment
+}
+
+func samePromptSubmission(a, b promptSubmission) bool {
+	if a.input.text != b.input.text || a.intent != b.intent || a.input.skill.token != b.input.skill.token || a.environment != b.environment || len(a.input.images) != len(b.input.images) {
+		return false
 	}
-	t.stopInputs = append(t.stopInputs, input)
+	for i := range a.input.images {
+		aa, bb := a.input.images[i].image, b.input.images[i].image
+		if aa.MIMEType != bb.MIMEType || !bytes.Equal(aa.Data, bb.Data) {
+			return false
+		}
+	}
+	return true
+}
+
+func localStopInputs(receipts []admission.Receipt[promptSubmission]) []localInput {
+	inputs := make([]localInput, len(receipts))
+	for i, receipt := range receipts {
+		inputs[i] = receipt.Payload.input
+		inputs[i].id = receipt.SubmissionID
+	}
+	return inputs
 }
 
 type admissionExpired struct {
@@ -810,6 +835,7 @@ func (m *Model) sendPrompt(mode sdk.BusyMode) tea.Cmd {
 	if t.sending || t.aborting {
 		return m.notifyRoute(r, "Wait for the pending request", extension.Warning)
 	}
+	intent := mode
 	if mode == sdk.Steer && !threadBusy(t) {
 		mode = sdk.RejectBusy
 	}
@@ -818,6 +844,24 @@ func (m *Model) sendPrompt(mode sdk.BusyMode) tea.Cmd {
 	if skill.name != skillOf(text) {
 		skill = stagedSkill{}
 	}
+	sent := t.attachments
+	p := m.submissions.Remember(admission.Candidate[promptSubmission]{
+		Key: submissionKey(), OriginID: r.owner, ThreadID: r.owner,
+		Payload: promptSubmission{
+			draft: draft, input: localInput{text: text, images: sent, skill: skill}, intent: intent, mode: mode, environment: environment,
+		},
+	}, samePromptSubmission)
+	if p == nil {
+		return m.notifyRoute(r, "Could not allocate a unique submission request", extension.Warning)
+	}
+	snapshot, ok := m.submissions.Begin(p.Key)
+	if !ok {
+		return m.notifyRoute(r, "Wait for the pending request", extension.Warning)
+	}
+	// An identical retry uses the original immutable payload and request key.
+	draft, mode, environment = snapshot.Payload.draft, snapshot.Payload.mode, snapshot.Payload.environment
+	text, skill, sent = snapshot.Payload.input.text, snapshot.Payload.input.skill, snapshot.Payload.input.images
+	requestKey := snapshot.Key
 	model, thinking := t.info.Model, t.info.Thinking
 	before := t.info.LastEntryID
 	m.freezeIntro(t)
@@ -827,7 +871,6 @@ func (m *Model) sendPrompt(mode sdk.BusyMode) tea.Cmd {
 		pendingInput = sdk.QueueItem{Mode: string(mode), Text: text}
 		t.sendingInput = pendingInput
 	}
-	sent := t.attachments
 	t.attachments = nil
 	var images []sdk.Image
 	for _, item := range sent {
@@ -859,7 +902,7 @@ func (m *Model) sendPrompt(mode sdk.BusyMode) tea.Cmd {
 			return out, err
 		}
 		var err error
-		out.key = submissionKey()
+		out.key = requestKey
 		out.receipt, err = backend.Submit(ctx, sdk.Input{
 			ThreadID: out.id, RequestID: out.key, Text: text, WhenBusy: mode, Images: images, Environment: environment, SkillToken: skill.token,
 			PaneControl: true,
@@ -872,6 +915,23 @@ func (m *Model) sendPrompt(mode sdk.BusyMode) tea.Cmd {
 		t.sending = false
 		t.sendingInput = sdk.QueueItem{}
 		out, _ := v.(sendResult)
+		admissionTarget := out.id
+		if admissionTarget == "" {
+			admissionTarget = r.owner
+		}
+		kind := admission.DefiniteFailure
+		switch {
+		case err == nil:
+			kind = admission.Admitted
+		case isIndeterminate(err):
+			kind = admission.IndeterminateFailure
+		}
+		settled, ok := m.submissions.Settle(requestKey, admissionTarget, admission.Result{
+			Kind: kind, SubmissionID: out.receipt.SubmissionID, StopCandidate: mode != sdk.RejectBusy,
+		})
+		if !ok {
+			return nil
+		}
 		target := r.owner
 		var attach tea.Cmd
 		show := m.foreground(r)
@@ -887,8 +947,8 @@ func (m *Model) sendPrompt(mode sdk.BusyMode) tea.Cmd {
 			}
 		}
 		dst := m.threads[target]
-		if err == nil && mode != sdk.RejectBusy {
-			dst.rememberInput(localInput{id: out.receipt.SubmissionID, text: text, images: sent, skill: skill})
+		if err == nil && settled.Evicted {
+			dst.stopEvicted = true
 		}
 		if text != "" && err == nil {
 			if len(dst.history) == maxPromptHistory {
@@ -1004,11 +1064,8 @@ func (m *Model) stopKey() tea.Cmd {
 	}
 	r := m.route(m.active, coreID)
 	t.aborting = true
-	inputs, evicted, backend := t.stopInputs, t.stopEvicted, m.backend
-	ids := make([]sdk.ID, 0, len(inputs))
-	for _, input := range inputs {
-		ids = append(ids, input.id)
-	}
+	snapshot, evicted, backend := m.submissions.SnapshotStop(r.owner), t.stopEvicted, m.backend
+	ids := snapshot.IDs()
 	budget := maxEffects
 	return m.startWork(r, func(ctx context.Context) (any, error) {
 		call, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -1024,13 +1081,19 @@ func (m *Model) stopKey() tea.Cmd {
 		return stopResult{StopResult: sdk.StopResult{Stopped: err == nil}, legacy: true}, err
 	}, func(v any, err error, _ *int) tea.Cmd {
 		t.aborting = false
-		t.stopInputs, t.stopEvicted = nil, false
 		out, _ := v.(stopResult)
-		return m.finishStop(r, inputs, evicted, out, err)
+		settled := m.submissions.SettleStop(snapshot, out.StopResult, err == nil)
+		if err == nil {
+			t.stopEvicted = false
+		} else {
+			// Preserve V1's diagnostic without treating a failed Stop as evidence.
+			settled.Unknown = snapshot.Receipts
+		}
+		return m.finishStop(r, localStopInputs(settled.Withdrawn), localStopInputs(settled.Unknown), evicted, out, err)
 	}, &budget)
 }
 
-func (m *Model) finishStop(r ownerRoute, inputs []localInput, evicted bool, out stopResult, err error) tea.Cmd {
+func (m *Model) finishStop(r ownerRoute, withdrawn, unverified []localInput, evicted bool, out stopResult, err error) tea.Cmd {
 	t := m.threads[r.owner]
 	current := t.draft
 	if r.owner == m.active {
@@ -1038,21 +1101,12 @@ func (m *Model) finishStop(r ownerRoute, inputs []localInput, evicted bool, out 
 	}
 	left := maxPromptBytes - current.expandedBytes()
 	var texts, unknown []string
+	for _, input := range unverified {
+		unknown = append(unknown, "#"+string(input.id))
+	}
 	var firstSkill stagedSkill
 	restored, tooLarge := 0, 0
-	for i, input := range inputs {
-		if err != nil || i >= len(out.Candidates) || out.Candidates[i].SubmissionID != input.id {
-			unknown = append(unknown, "#"+string(input.id))
-			continue
-		}
-		switch out.Candidates[i].Outcome {
-		case sdk.NotWithdrawn:
-			continue
-		case sdk.Withdrawn:
-		default:
-			unknown = append(unknown, "#"+string(input.id))
-			continue
-		}
+	for _, input := range withdrawn {
 		cost := len(input.text)
 		if cost != 0 && (current.text != "" || len(texts) != 0) {
 			cost++

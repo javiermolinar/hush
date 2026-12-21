@@ -14,6 +14,7 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/javiermolinar/hush/sdk"
 	"github.com/javiermolinar/hush/tui/extension"
+	"github.com/javiermolinar/hush/tui/internal/admission"
 )
 
 // Options are copied during New. Hooks that do I/O must return promptly on
@@ -92,6 +93,7 @@ type Model struct {
 	taken                     interceptedKeys
 	connection                extension.Connection
 	pending                   map[uint64]pendingWork
+	submissions               *admission.Ledger[promptSubmission]
 	overlays                  []*dialog
 	sheet                     *dialog
 	editor                    promptEditor
@@ -181,6 +183,7 @@ func New(ctx context.Context, backend Backend, options Options) (*Model, error) 
 	m := &Model{
 		ctx: life, cancel: cancel, backend: backend, options: options, host: reg,
 		threads: make(map[sdk.ID]*threadState), pending: make(map[uint64]pendingWork),
+		submissions: admission.New[promptSubmission](),
 		active: options.ThreadID, connection: extension.Connecting,
 		focused: true, tabFeeds: make(map[sdk.ID]feedLease),
 		editor: newPrompt(), width: 80, height: 24, frame: &frameMemo{},
@@ -1164,6 +1167,7 @@ func (m *Model) copyTextWithFeedback(r ownerRoute, text string, budget *int, cop
 }
 
 func (m *Model) closeThread(id sdk.ID) tea.Cmd {
+	m.submissions.ForgetThread(id)
 	for token, w := range m.pending {
 		if w.route.owner == id {
 			w.cancel()
