@@ -158,6 +158,10 @@ type Palette struct {
 	SelectedInk      string
 	ActiveTab        string
 	DimSelectedInk   string
+
+	v2Rev   uint64
+	v2Valid bool
+	v2      *V2Styles
 }
 
 func RGB(hex uint32) color.NRGBA {

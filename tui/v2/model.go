@@ -144,6 +144,10 @@ type Model struct {
 	dimCacheRows []string
 	dimCacheOK   bool
 
+	// Mouse drag text selection inside the main pane.
+	selection     paneSelection
+	lastMainLines []string
+
 	nextToken         uint64
 	dirSeq            uint64
 	dirWatch          watchLease[sdk.ThreadDirectoryUpdate]
@@ -250,11 +254,22 @@ type compactDimCacheKey struct {
 	themeRev uint64
 }
 
-func v2EventFilter(_ tea.Model, msg tea.Msg) tea.Msg {
-	switch msg.(type) {
-	case tea.MouseMotionMsg, tea.MouseReleaseMsg:
-		// v2 handles clicks and wheel scrolling only; drop motion and release
-		// events before Update/View so idle pointer movement costs zero frames.
+func v2EventFilter(model tea.Model, msg tea.Msg) tea.Msg {
+	switch v := msg.(type) {
+	case tea.MouseMotionMsg:
+		if m, ok := model.(*Model); ok && m.selection.dragging {
+			p := v.Mouse()
+			next := m.selection.clamp(p.X-m.mainPaneOriginX(), p.Y)
+			if next == m.selection.to {
+				return nil
+			}
+			return msg
+		}
+		return nil
+	case tea.MouseReleaseMsg:
+		if m, ok := model.(*Model); ok && m.selection.dragging {
+			return msg
+		}
 		return nil
 	default:
 		return msg
@@ -902,18 +917,26 @@ func (m *Model) applyModelCmd(msg ApplyModelMsg) tea.Cmd {
 	b := m.backend
 	ctx := m.ctx
 	threadID := m.store.ActiveThreadID
+	level := msg.Level
+	if !msg.Default && level == "" {
+		level = currentThinking(m.store, m.overlay.settings, false)
+	}
 	return func() tea.Msg {
 		if b == nil {
 			return nil
 		}
 		if msg.Default {
-			snap, err := b.ConfigureSettings(ctx, sdk.SettingsChange{Model: &msg.Model})
+			change := sdk.SettingsChange{Model: &msg.Model}
+			if level != "" {
+				change.ThinkingLevel = level
+			}
+			snap, err := b.ConfigureSettings(ctx, change)
 			return configAppliedMsg{notice: "Default model: " + msg.Model.ModelID, settings: &snap, err: err}
 		}
 		if !threadID.Valid() {
 			return configAppliedMsg{err: errNoActiveThread}
 		}
-		err := b.ConfigureCatalogThread(ctx, threadID, &msg.Model, msg.Level)
+		err := b.ConfigureCatalogThread(ctx, threadID, &msg.Model, level)
 		return configAppliedMsg{notice: "Model: " + msg.Model.ModelID, err: err}
 	}
 }
@@ -1317,6 +1340,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
+		m.selection = paneSelection{}
 		m.overlay.archiveVisible = false
 		m.overlay.trust.grantVisible = false
 		m.width = msg.Width
@@ -2026,6 +2050,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	// Mouse routing: rail column scrolls & clicks independently of focus zone.
 	case tea.MouseWheelMsg:
+		m.selection = paneSelection{}
 		if m.overlay.Kind() == OverlayThreadArchive || m.overlay.Kind() == OverlayWorkspaceTrust {
 			return m, nil
 		}
@@ -2067,7 +2092,35 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, cmd
 
+	case tea.MouseMotionMsg:
+		if !m.selection.dragging {
+			return m, nil
+		}
+		mouse := msg.Mouse()
+		m.selection.to = m.selection.clamp(mouse.X-m.mainPaneOriginX(), mouse.Y)
+		return m, nil
+
+	case tea.MouseReleaseMsg:
+		if !m.selection.dragging {
+			return m, nil
+		}
+		mouse := msg.Mouse()
+		if mouse.Button != tea.MouseLeft {
+			m.selection.dragging = false
+			return m, nil
+		}
+		m.selection.dragging = false
+		m.selection.to = m.selection.clamp(mouse.X-m.mainPaneOriginX(), mouse.Y)
+		if m.selection.from != m.selection.to {
+			m.selection.selected = true
+			if picked := m.pickedSelection(); strings.TrimSpace(picked) != "" {
+				return m, m.copyToClipboard(picked, "", "Copied selection")
+			}
+		}
+		return m, nil
+
 	case tea.MouseClickMsg:
+		m.selection = paneSelection{}
 		mouse := msg.Mouse()
 		if mouse.Button != tea.MouseLeft || m.overlay.Kind() == OverlayThreadArchive || m.overlay.Kind() == OverlayWorkspaceTrust {
 			return m, nil
@@ -2084,16 +2137,26 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.focus == FocusRail {
 			return m, m.setFocus(FocusComposer)
 		}
-		localX := mouse.X
-		if m.layout == LayoutWide {
-			localX -= RailWidth + 1
-		}
+		localX := mouse.X - m.mainPaneOriginX()
 		if localX < 0 {
 			return m, nil
+		}
+		startDrag := func() {
+			if rect, ok := m.selectableRectAt(localX, mouse.Y); ok {
+				c := selCell{x: localX, y: mouse.Y}
+				m.selection = paneSelection{
+					from: c, to: c, dragging: true,
+					rect:     rect,
+					frameRev: m.threadView.FrameRev(),
+				}
+			}
 		}
 		if m.overlay.Active() {
 			var cmd tea.Cmd
 			m.overlay, cmd = m.overlay.HandleClick(mouse.Y, m.store, &m.palette)
+			if cmd == nil {
+				startDrag()
+			}
 			return m, cmd
 		}
 		if m.mainMode == MainPlansList {
@@ -2102,17 +2165,27 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		if m.mainMode == MainPlan {
+			prevCursor := m.planView.stepCursor
 			var cmd tea.Cmd
 			m.planView, cmd = m.planView.HandleClick(localX, mouse.Y, m.store)
+			if cmd == nil && m.planView.stepCursor == prevCursor {
+				startDrag()
+			}
 			return m, cmd
 		}
 		if m.mainMode == MainThread {
-			return m, m.threadView.HandleClick(localX, mouse.Y, m.store)
+			if cmd := m.threadView.HandleClick(localX, mouse.Y, m.store); cmd != nil {
+				return m, cmd
+			}
+			startDrag()
+			return m, nil
 		}
+		startDrag()
 		return m, nil
 
 	// Global keyboard handling before delegating to focused child.
 	case tea.KeyPressMsg:
+		m.selection = paneSelection{}
 		if key.Matches(msg, m.cKeys.Quit) {
 			// Match v1: close overlays/help or clear non-empty draft before quitting.
 			if m.showHelp {
@@ -2379,7 +2452,7 @@ func (m *Model) View() tea.View {
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
 	if m.width >= MinCols && m.height >= MinRows && m.focus == FocusComposer && m.mainMode == MainThread &&
-		(!m.overlay.Active() || m.overlay.Kind() == OverlayThreadArchive) && !m.showHelp {
+		!m.overlay.Active() && !m.showHelp {
 		offsetX := 0
 		if m.layout == LayoutWide {
 			offsetX = RailWidth + 1
@@ -2395,54 +2468,96 @@ func (m *Model) renderTooSmall() string {
 }
 
 func (m *Model) renderMainPane(width, height int, layout LayoutMode, focus FocusZone) []string {
-	if m.overlay.Kind() == OverlayThreadArchive {
-		return m.renderThreadArchive(width, height, layout)
-	}
-	if m.overlay.Kind() == OverlayWorkspaceTrust {
-		return m.renderWorkspaceTrust(width, height, layout)
-	}
-	if m.overlay.Active() {
-		return m.overlay.ViewLines(m.store, &m.palette, width, height)
-	}
-	switch m.mainMode {
-	case MainPlan:
-		return m.planView.ViewLines(m.store, &m.palette, width, height, m.now)
-	case MainPlansList:
-		return m.plansList.ViewLines(m.store, &m.palette, width, height)
-	case MainAgentLog:
-		return m.agentLog.ViewLines(m.store, &m.palette, width, height, m.now)
+	var lines []string
+	switch {
+	case m.overlay.Kind() == OverlayThreadArchive:
+		lines = m.renderThreadArchive(width, height, layout)
+	case m.overlay.Kind() == OverlayWorkspaceTrust:
+		lines = m.renderWorkspaceTrust(width, height, layout)
+	case m.overlay.Active():
+		lines = m.overlay.ViewLines(m.store, &m.palette, width, height)
+	case m.mainMode == MainPlan:
+		lines = m.planView.ViewLines(m.store, &m.palette, width, height, m.now)
+	case m.mainMode == MainPlansList:
+		lines = m.plansList.ViewLines(m.store, &m.palette, width, height)
+	case m.mainMode == MainAgentLog:
+		lines = m.agentLog.ViewLines(m.store, &m.palette, width, height, m.now)
 	default:
-		return m.threadView.ViewLines(m.store, &m.palette, focus, m.now, layout)
+		lines = m.threadView.ViewLines(m.store, &m.palette, focus, m.now, layout)
 	}
+	m.lastMainLines = lines
+	return lines
 }
 
 func (m *Model) renderWide() string {
 	railLines := m.rail.ViewLines(m.store, &m.palette, RailWidth, m.height, m.focus == FocusRail, false, m.now)
 	mainLines := m.renderMainPane(m.mainWidth(), m.height, LayoutWide, m.focus)
+	if m.selection.selected && m.mainMode == MainThread && !m.overlay.Active() && m.threadView.FrameRev() != m.selection.frameRev {
+		m.selection = paneSelection{}
+	}
+	if m.selection.active() {
+		mainLines = m.paintSelection(mainLines, m.mainWidth())
+	}
 	if m.showHelp {
 		mainLines = overlayBottom(mainLines, m.threadView.RenderFullHelp(&m.palette, m.focus, m.mainWidth()))
 	}
 
-	div := m.palette.Ink(theme.RoleQuiet, "│")
-	rows := make([]string, m.height)
-	for y := range m.height {
-		rl := text.Spaces(RailWidth)
-		if y < len(railLines) {
-			rl = railLines[y]
-		}
-		ml := text.Spaces(m.mainWidth())
-		if y < len(mainLines) {
-			ml = mainLines[y]
-		}
-		rows[y] = rl + div + ml
+	st := m.palette.V2()
+	div := st.MutedLeftGlyph
+	if m.focus == FocusRail {
+		div = st.FocusLeftGlyph
 	}
-	return strings.Join(rows, "\n")
+	railBlank := text.Spaces(RailWidth)
+	mainBlank := text.Spaces(m.mainWidth())
+	est := m.height * (len(div) + 1)
+	for y := range m.height {
+		if y < len(railLines) {
+			est += len(railLines[y])
+		} else {
+			est += len(railBlank)
+		}
+		if y < len(mainLines) {
+			est += len(mainLines[y])
+		} else {
+			est += len(mainBlank)
+		}
+	}
+	var b strings.Builder
+	b.Grow(est)
+	for y := range m.height {
+		if y > 0 {
+			b.WriteByte('\n')
+		}
+		if y < len(railLines) {
+			b.WriteString(railLines[y])
+		} else {
+			b.WriteString(railBlank)
+		}
+		b.WriteString(div)
+		if y < len(mainLines) {
+			b.WriteString(mainLines[y])
+		} else {
+			b.WriteString(mainBlank)
+		}
+	}
+	return b.String()
 }
 
 func (m *Model) renderCompact() string {
+	// Fast path when main thread pane owns the full compact screen cleanly.
+	if m.focus != FocusRail && !m.showHelp && m.mainMode == MainThread && !m.overlay.Active() && !m.selection.active() {
+		m.lastMainLines = m.threadView.ViewLines(m.store, &m.palette, m.focus, m.now, m.layout)
+		return m.threadView.joinedRenderedLines()
+	}
 	// Render underlying main pane at full terminal width so the Tab drawer
 	// truly overlays the left side while the remaining transcript is dimmed.
 	mainLines := m.renderMainPane(m.width, m.height, m.layout, m.focus)
+	if m.selection.selected && m.mainMode == MainThread && !m.overlay.Active() && m.threadView.FrameRev() != m.selection.frameRev {
+		m.selection = paneSelection{}
+	}
+	if m.selection.active() && m.focus != FocusRail {
+		mainLines = m.paintSelection(mainLines, m.width)
+	}
 	rows := mainLines
 	if m.focus == FocusRail {
 		drawerW := min(RailWidth, m.width)

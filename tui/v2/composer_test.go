@@ -55,8 +55,9 @@ func TestComposerPaste(t *testing.T) {
 			frame := m.View().Content
 			assertFrameGeometry(t, frame, 80, 24)
 			plain := ansi.Strip(frame)
+			lines := strings.Split(plain, "\n")
 			wantRow := " you › " + prefix + tc.marker
-			if row := plain[strings.LastIndexByte(plain, '\n')+1:]; !strings.HasPrefix(row, wantRow) {
+			if row := lines[len(lines)-2]; !strings.Contains(row, wantRow) {
 				t.Errorf("expected folded composer row %q, got %q", wantRow, strings.TrimRight(row, " "))
 			}
 
@@ -172,13 +173,18 @@ func TestFoldedComposerPasteAtWrapAndResize(t *testing.T) {
 		t.Helper()
 		view := m.View()
 		assertFrameGeometry(t, view.Content, width, height)
-		top := height - m.threadView.composer.Height()
+		outerH := m.threadView.composerOuterHeight()
+		top := height - outerH
 		rows := strings.Split(ansi.Strip(view.Content), "\n")[top:]
 		if !strings.Contains(strings.Join(strings.Fields(strings.Join(rows, " ")), " "), marker) {
 			t.Errorf("%dx%d: paste marker not visible in composer: %q", width, height, rows)
 		}
-		if c := view.Cursor; c == nil || c.X < 0 || c.X >= width || c.Y < top || c.Y >= height {
-			t.Errorf("%dx%d: cursor %+v outside composer rows %d–%d", width, height, c, top, height-1)
+		minY, maxY := top, height-1
+		if m.threadView.composerFramed() {
+			minY, maxY = top+1, height-2
+		}
+		if c := view.Cursor; c == nil || c.X < 0 || c.X >= width || c.Y < minY || c.Y > maxY {
+			t.Errorf("%dx%d: cursor %+v outside composer rows %d–%d", width, height, c, minY, maxY)
 		}
 	}
 	check(80, 24)

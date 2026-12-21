@@ -1,34 +1,34 @@
- HUSH             ● up 4m │ ◐ Apply review simplifications to workspace trust, plan tools and coding tools                         7/8 · r3 
+  HUSH            ● up 4m │  RUNNING  ◐ Apply review simplifications to workspace trust, plan tools and coding tools               7/8 · r3 
 ──────────────────────────│─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ▾ WORKSPACES           5 │ STEPS                               ▰▰▰▰▰▰▰▱ │ STEP 8 · RUNNING                        reviewer · claude-opus-4 
- ▾ open                 1 │                                              │                                                                  
-   ◐ hush:code look    4m │  ✓ Audit trust prompts                       │ Final review pass                                                
-──────────────────────────│  ✓ Merge duplicate plan tools                │ Check the diff against the plan before closing.                  
- ▾ hush ·            ±2 + │  ✓ Simplify review delegation                │                                                                  
-   ◐ code look         4m │  ✓ Drop unused coding flags                  │ ▸ read plan r3                                                   
-   ✓ install runta-dev    │  ✓ Update tool descriptions                  │ ▸ diff 16 files                                                  
- ▸ francix ·              │  ✓ Cover trust changes with tests            │ │ Comparing each hunk with its step...                           
- ▸ tempo ·                │  ✓ Run the full suite                        │                                                                  
- ▸ canvas ·               │› ◐ Final review pass                 running │                                                                  
- ▸ scratch                │   ↳ reviewer · 4m 00s                        │                                                                  
-──────────────────────────│                                              │                                                                  
- ▾ PLANS     ◐ 2 · 9 open │                                              │                                                                  
-   hush                   │                                              │                                                                  
- › ◐ Apply review si… 7/8 │                                              │                                                                  
-   ○ Improve Hush de… 4/5 │                                              │                                                                  
-   ○ Live activity d… 1/7 │                                              │                                                                  
-     +4 pending           │                                              │                                                                  
-   other · running        │                                              │                                                                  
-   ◐ Infinite Can… canvas │                                              │                                                                  
-     +1 other open        │                                              │                                                                  
-   17 closed · ctrl+p     │                                              │                                                                  
-──────────────────────────│                                              │                                                                  
- ▸ AGENTS             ◐ 1 │                                              │                                                                  
-                          │                                              │                                                                  
-                          │                                              │                                                                  
-                          │                                              │                                                                  
-                          │                                              │                                                                  
-                          │                                              │                                                                  
-                          │                                              │                                                                  
+ ▾ WORKSPACES           5 │╭─ STEPS ───────────────────────── ▰▰▰▰▰▰▰▱ ─╮ ╭─ STEP 8 · RUNNING ────────────────  reviewer · claude-opus-4  ─╮
+ ▾ open                 1 ││  ✓ Audit trust prompts                     │ │ Final review pass                                              │
+   ◐ hush:code look    4m ││  ✓ Merge duplicate plan tools              │ │ Check the diff against the plan before closing.                │
+──────────────────────────││  ✓ Simplify review delegation              │ │                                                                │
+ ▾ hush ·            ±2 + ││  ✓ Drop unused coding flags                │ │ ▸ read plan r3                                                 │
+   ◐ code look         4m ││  ✓ Update tool descriptions                │ │ ▸ diff 16 files                                                │
+   ✓ install runta-dev    ││  ✓ Cover trust changes with tests          │ │ │ Comparing each hunk with its step...                         │
+ ▸ francix ·              ││  ✓ Run the full suite                      │ │                                                                │
+ ▸ tempo ·                ││› ◐ Final review pass               running │ │                                                                │
+ ▸ canvas ·               ││   ↳ reviewer · 4m 00s                      │ │                                                                │
+ ▸ scratch                ││                                            │ │                                                                │
+──────────────────────────││                                            │ │                                                                │
+ ▾ PLANS     ◐ 2 · 9 open ││                                            │ │                                                                │
+   hush                   ││                                            │ │                                                                │
+ › ◐ Apply review si… 7/8 ││                                            │ │                                                                │
+   ○ Improve Hush de… 4/5 ││                                            │ │                                                                │
+   ○ Live activity d… 1/7 ││                                            │ │                                                                │
+     +4 pending           ││                                            │ │                                                                │
+   other · running        ││                                            │ │                                                                │
+   ◐ Infinite Can… canvas ││                                            │ │                                                                │
+     +1 other open        ││                                            │ │                                                                │
+   17 closed · ctrl+p     ││                                            │ │                                                                │
+──────────────────────────││                                            │ │                                                                │
+ ▸ AGENTS             ◐ 1 ││                                            │ │                                                                │
+                          ││                                            │ │                                                                │
+                          ││                                            │ │                                                                │
+                          ││                                            │ │                                                                │
+                          ││                                            │ │                                                                │
+                          ││                                            │ │                                                                │
+                          │╰────────────────────────────────────────────╯ ╰────────────────────────────────────────────────────────────────╯
                           │─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
                           │ ↵ open step  ↑↓ move  h history  r refresh  f full  esc back to thread                            ctx ▰▰▱▱▱ 31% 

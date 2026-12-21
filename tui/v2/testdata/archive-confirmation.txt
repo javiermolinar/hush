@@ -4,21 +4,21 @@
                                                                                 
   A configurable timeout                                                        
                                                                                 
-  NewClient() still uses 5 seconds.                                             
+  NewClient() sti╭───────────────────────────────────────────╮                  
+                 │                                           │                  
+  ── go ─ copy ──│           Archive thread?   #1            │                  
+    func NewClien│                                           │                  
+     return NewCl│              5-second timeout             │                  
+    }            │  Hide from lists; keep history and files  │                  
+  ───────────────│                                           │                  
+                 │       ↵ Archive thread      esc back      │                  
+                 │                                           │                  
+                 ╰───────────────────────────────────────────╯                  
                                                                                 
-  ── go ─ copy ─────────────────────────────────────                            
-    func NewClient() *http.Client {                                             
-     return NewClientWithTimeout(defaultTimeout)                                
-    }                                                                           
-  ──────────────────────────────────────────────────                            
                                                                                 
                                                                                 
                                                                                 
- Archive thread?                                                             #1 
-────────────────────────────────────────────────────────────────────────────────
-  5-second timeout                                                              
-  Hide from lists; keep history and files                                       
-────────────────────────────────────────────────────────────────────────────────
- ↵ Archive thread  esc back                                                     
-───────────────────────────────────────────────────────────── claude-opus-4 max 
- you › Message…                                                                 
+ IDLE                                                         claude-opus-4 max 
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ you › Message…                                                               │
+╰──────────────────────────────────────────────────────────────────────────────╯

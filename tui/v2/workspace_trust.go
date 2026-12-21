@@ -8,6 +8,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/javiermolinar/hush/tui/internal/text"
 	"github.com/javiermolinar/hush/tui/internal/theme"
@@ -278,6 +279,18 @@ func (m *Model) handleWorkspaceTrustKey(msg tea.KeyPressMsg) tea.Cmd {
 	}
 }
 
+type trustModalCacheKey struct {
+	width    int
+	avail    int
+	themeRev uint64
+	cwd      string
+	path     string
+	trusted  bool
+	canAct   bool
+	pending  bool
+	notice   string
+}
+
 func (m *Model) renderWorkspaceTrust(width, height int, layout LayoutMode) []string {
 	if m.mainMode != MainThread {
 		return m.overlay.ViewLines(m.store, &m.palette, width, height)
@@ -287,51 +300,128 @@ func (m *Model) renderWorkspaceTrust(width, height int, layout LayoutMode) []str
 	defer func() { tv.archiveDock = false }()
 	rows := tv.ViewLines(m.store, &m.palette, m.focus, m.now, layout)
 	available := min(tv.vpHeight, max(0, height-tv.vpStartY))
-	if available == 0 {
+	if available <= 0 {
 		m.overlay.trust.grantVisible = false
 		return rows
 	}
-	end := tv.vpStartY + available
-	panelH := m.overlay.workspaceTrustPanelHeight(width, available)
-	panel := m.overlay.ViewLines(m.store, &m.palette, width, panelH)
-	for i, line := range panel {
-		rows[end-len(panel)+i] = theme.Surface(line, m.palette.PanelInk)
-	}
-	return rows
+	modalBlock := m.overlay.renderWorkspaceTrustModal(&m.palette, width, available)
+	return m.overlay.compositeCachedModal(rows, modalBlock, tv.FrameRev(), tv.vpStartY, available, width, &m.palette)
 }
 
-func (o *OverlayModel) workspaceTrustPanelHeight(width, available int) int {
-	if available <= 0 {
-		return 0
-	}
-	innerW := max(1, width-2)
+func (o *OverlayModel) renderWorkspaceTrustModal(pal *theme.Palette, width, available int) string {
 	wt := &o.trust
-	desiredBody := 3
+	var themeRev uint64
+	if pal != nil {
+		themeRev = pal.Revision
+	}
+	ck := trustModalCacheKey{
+		width:    width,
+		avail:    available,
+		themeRev: themeRev,
+		cwd:      wt.cwd,
+		path:     wt.path,
+		trusted:  wt.trusted,
+		canAct:   wt.decide != nil,
+		pending:  wt.cancel != nil,
+		notice:   wt.notice,
+	}
+	if o.trustModalOK && o.trustModalKey == ck {
+		wt.grantVisible = o.trustModalVis
+		return o.trustModalStr
+	}
+
+	st := pal.V2()
+	wt.grantVisible = false
+	boxMaxW := max(24, min(width-4, 68))
+	innerW := max(14, boxMaxW-6) // border (2) + horizontal padding (4)
+
+	var title string
+	var bodyLines []string
+	var buttons string
+	wantGrant := false
+
 	switch {
 	case wt.cancel != nil:
-		desiredBody = 1
-	case wt.decide != nil || wt.trusted:
-		access := strings.Split(ansi.Wrap("Tools, file browsing, and Git (whole checkout)", innerW, ""), "\n")
-		pathLines := 1
+		title = "Workspace trust"
+		status := "Checking workspace trust…"
 		if wt.path != "" {
-			pathLines = len(strings.Split(ansi.Hardwrap(wt.path, innerW, true), "\n"))
+			status = "Saving workspace trust…"
 		}
-		desiredBody = len(access) + pathLines
+		bodyLines = []string{st.ModalMuted.Render(text.Truncate(status, innerW))}
+		buttons = st.ButtonSecondary.Render("esc back")
+
+	case wt.decide != nil || wt.trusted:
+		title = "Trusted workspace"
 		if !wt.trusted {
-			desiredBody += 2 // blank separator + consequence line
+			title = "Trust this workspace?"
 		}
+		for _, line := range strings.Split(ansi.Wrap("Tools, file browsing, and Git (whole checkout)", innerW, ""), "\n") {
+			bodyLines = append(bodyLines, st.ModalMuted.Render(line))
+		}
+		if wt.path != "" {
+			for _, line := range strings.Split(ansi.Hardwrap(wt.path, innerW, true), "\n") {
+				bodyLines = append(bodyLines, st.ModalBody.Render(line))
+			}
+		}
+		if wt.trusted {
+			buttons = st.ButtonSecondary.Render("esc back")
+		} else {
+			trustBtn := st.ButtonSuccess.Render("t trust")
+			notNowBtn := st.ButtonSecondary.Render("n not now")
+			backBtn := st.ButtonSecondary.Render("esc back")
+			fullBtns := trustBtn + " " + notNowBtn + " " + backBtn
+			consequence := st.ModalMuted.Render("Allow access to this checkout")
+			if wt.path != "" && text.Width(fullBtns) <= innerW && text.Width("Allow access to this checkout") <= innerW {
+				bodyLines = append(bodyLines, "", consequence)
+				buttons = fullBtns
+				wantGrant = true
+			} else {
+				bodyLines = append(bodyLines, st.ModalMuted.Render(text.Truncate("Enlarge terminal to trust", innerW)))
+				buttons = notNowBtn + " " + backBtn
+			}
+		}
+
 	default:
-		desiredBody = 4
+		title = "Workspace trust"
 		if wt.notice != "" {
-			desiredBody++
+			bodyLines = append(bodyLines, pal.Ink(theme.RoleWarning, text.Truncate(wt.notice, innerW)))
 		}
+		bodyLines = append(bodyLines, st.ModalMuted.Render(text.Truncate("On the backend host, run:", innerW)))
+		for _, line := range strings.Split(ansi.Wrap("hush trust grant --cwd PATH", innerW, ""), "\n") {
+			bodyLines = append(bodyLines, st.ModalBody.Render(line))
+		}
+		if wt.cwd != "" {
+			quoted := "PATH = " + strconv.QuoteToGraphic(wt.cwd)
+			bodyLines = append(bodyLines, st.ModalMuted.Render(text.Truncate(quoted, innerW)))
+		}
+		buttons = st.ButtonSecondary.Render("esc back")
 	}
-	// Overlay shell chrome uses 2 header rows + up to 2 footer rows.
-	desired := desiredBody + 4
-	if desired < 6 {
-		desired = 6
+
+	parts := make([]string, 0, len(bodyLines)+4)
+	parts = append(parts, st.ModalTitle.Render(title), "")
+	parts = append(parts, bodyLines...)
+	parts = append(parts, "", buttons)
+	rendered := paintModalSurface(st.ModalBox.Render(lipgloss.JoinVertical(lipgloss.Center, parts...)), pal)
+
+	if len(strings.Split(rendered, "\n")) > available || blockWidth(rendered) > width {
+		// Compact fallback if full centered modal does not fit vertically or horizontally.
+		wantGrant = false
+		rendered = paintModalSurface(st.ModalBox.Padding(0, 1).Render(
+			lipgloss.JoinVertical(
+				lipgloss.Center,
+				st.ModalTitle.Render(text.Truncate(title, max(8, width-6))),
+				st.ModalMuted.Render(text.Truncate("Full path does not fit · enlarge terminal", max(8, width-6))),
+				st.ModalMuted.Render("esc back"),
+			),
+		), pal)
 	}
-	return min(available, desired)
+	wt.grantVisible = wantGrant
+
+	o.trustModalKey = ck
+	o.trustModalStr = rendered
+	o.trustModalVis = wt.grantVisible
+	o.trustModalOK = true
+	return rendered
 }
 
 func (o *OverlayModel) workspaceTrustPanelContent(pal *theme.Palette, width, height int) (title, right, footer string, body []string) {

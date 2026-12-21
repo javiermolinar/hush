@@ -2,6 +2,7 @@ package v2
 
 import (
 	"context"
+	"image/color"
 	"slices"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/javiermolinar/hush/sdk"
+	"github.com/javiermolinar/hush/tui/internal/theme"
 )
 
 type archiveTestBackend struct {
@@ -104,7 +106,8 @@ func TestArchiveThreadCommand(t *testing.T) {
 			t.Errorf("missing %q in confirmation", want)
 		}
 	}
-	if row := plain[strings.LastIndexByte(plain, '\n')+1:]; !strings.Contains(row, "you › Message…") {
+	lines := strings.Split(plain, "\n")
+	if row := lines[len(lines)-2]; !strings.Contains(row, "you › Message…") {
 		t.Fatalf("confirmation covered composer: %q", row)
 	}
 	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
@@ -264,5 +267,50 @@ func TestArchiveBackendRejectionKeepsThreadVisible(t *testing.T) {
 	}
 	if frame := ansi.Strip(m.View().Content); !strings.Contains(frame, "Wait for the run or compaction") {
 		t.Fatalf("missing backend rejection notice:\n%s", frame)
+	}
+}
+
+func TestArchiveConfirmationWidthSweepAndModalSurface(t *testing.T) {
+	m, _ := newArchiveTestModel(t, false)
+	m.palette.TrueColor = true
+	m.palette.Background = color.NRGBA{R: 0x16, G: 0x18, B: 0x20, A: 0xff}
+	m.palette.Foreground = color.NRGBA{R: 0xe6, G: 0xe9, B: 0xf2, A: 0xff}
+	m.palette.Refresh(m.activeTheme, theme.FillOn)
+	openArchiveSlash(t, m)
+
+	const wantDetail = "Hide from lists; keep history and files"
+	const wantBtn = "↵ Archive thread"
+
+	for _, w := range []int{24, 36, 44, 45, 46, 47, 48, 49, 50, 60, 80, 140} {
+		for _, h := range []int{10, 14, 18, 24} {
+			m.Update(tea.WindowSizeMsg{Width: w, Height: h})
+			v := m.View()
+			assertFrameGeometry(t, v.Content, w, h)
+			if v.Cursor != nil {
+				t.Fatalf("%dx%d: hardware cursor must be hidden while archive modal is open", w, h)
+			}
+			plain := ansi.Strip(v.Content)
+			if m.overlay.archiveVisible {
+				if !strings.Contains(plain, wantDetail) || !strings.Contains(plain, wantBtn) {
+					t.Fatalf("%dx%d: archiveVisible=true while consequence or confirm button is truncated:\n%s", w, h, plain)
+				}
+			}
+		}
+	}
+
+	// Verify fill-on modal surface has no unpainted gaps after inner \x1b[m resets.
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	modal := m.overlay.renderArchiveModal(m.store, &m.palette, 80, 18)
+	ink := m.palette.V2().ModalBarInk
+	if ink == "" {
+		t.Fatal("expected non-empty ModalBarInk under FillOn truecolor")
+	}
+	for i, line := range strings.Split(modal, "\n") {
+		if !strings.HasPrefix(line, ink) {
+			t.Errorf("modal line %d missing ModalBarInk prefix", i)
+		}
+		if strings.Contains(line, "\x1b[m") && !strings.Contains(line, "\x1b[m"+ink) {
+			t.Errorf("modal line %d dropped background fill after reset: %q", i, line)
+		}
 	}
 }

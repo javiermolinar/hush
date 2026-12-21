@@ -1,4 +1,4 @@
- HUSH           esc close │                               ⏎1 ◐1 ✓1   tab ▸ rail 
+  HUSH          esc close │                               ⏎1 ◐1 ✓1   tab ▸ rail 
 ──────────────────────────│ions to workspace trust, plan tools and coding… 7/8  
  ▾ WORKSPACES          27 │─────────────────────────────────────────────────────
  ▾ open                 4 │ allocates extra slices on patch.                    
@@ -16,9 +16,9 @@
  ▸ beyla                  │                                                     
  ▸ pyroscope              │                                                     
  ▸ k6                     │                                                     
-──────────────────────────│                                                     
- ▸ PLANS     ◐ 2 · 9 open │                                                     
-──────────────────────────│────────────── claude-opus-4 max  ctx 31%  ±1 +12 -4 
- ▸ AGENTS                 │                                                     
+──────────────────────────│l+j next       ±1 +12 -4  ctx 31%  claude-opus-4 max 
+ ▸ PLANS     ◐ 2 · 9 open │────────────────────────────────────────────────────╮
+──────────────────────────│                                                    │
+ ▸ AGENTS                 │────────────────────────────────────────────────────╯
 ────────────────────────────────────────────────────────────────────────────────
  ↑↓ move · ←→ fold · ↵ open · esc close · +/n new · / filter · ? keys           

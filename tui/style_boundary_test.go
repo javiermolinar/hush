@@ -19,7 +19,7 @@ var rawPaint = regexp.MustCompile(`(?:#[[:xdigit:]]{6,8}\b|(?:\x1b\[|\x9b)[0-9;:
 func TestComponentStylesStayInTheme(t *testing.T) {
 	allowed := map[string]bool{
 		"color_roles.go": true, "theme.go": true, "theme_files.go": true, "theme_presets.go": true, "theme_intro.go": true,
-		"internal/theme/theme.go": true, "internal/theme/files.go": true, "internal/theme/presets.go": true, "internal/theme/styles.go": true, "internal/theme/terminal.go": true,
+		"internal/theme/theme.go": true, "internal/theme/files.go": true, "internal/theme/presets.go": true, "internal/theme/styles.go": true, "internal/theme/v2_styles.go": true, "internal/theme/terminal.go": true,
 		"internal/imgrender/imgrender.go": true, // image pixels, not UI theme styling
 		"image_pixels.go":                 true, // pixels and image IDs, not UI styling
 	}
@@ -44,11 +44,14 @@ func TestComponentStylesStayInTheme(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		isV2 := strings.HasPrefix(path, "v2/") || path == "v2"
 		stylePackage := map[string]bool{}
 		for _, spec := range file.Imports {
 			importPath, _ := strconv.Unquote(spec.Path.Value)
 			if styleImports[importPath] {
-				t.Errorf("%s: component imports raw style package %s", fset.Position(spec.Pos()), importPath)
+				if !(isV2 && importPath == "charm.land/lipgloss/v2") {
+					t.Errorf("%s: component imports raw style package %s", fset.Position(spec.Pos()), importPath)
+				}
 			}
 			if importPath == "github.com/charmbracelet/x/ansi" || importPath == "github.com/charmbracelet/ultraviolet" {
 				name := filepath.Base(importPath)

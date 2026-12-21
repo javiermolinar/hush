@@ -1,4 +1,4 @@
- HUSH                                   esc close 
+  HUSH                                  esc close 
 ──────────────────────────────────────────────────
  ▾ WORKSPACES                                   5 
  ▾ open                                         1 

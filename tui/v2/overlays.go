@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"charm.land/lipgloss/v2/table"
 	"github.com/javiermolinar/hush/sdk"
 	"github.com/javiermolinar/hush/tui/internal/text"
 	"github.com/javiermolinar/hush/tui/internal/theme"
@@ -142,15 +144,42 @@ type OverlayModel struct {
 	diffErr        string
 	diffPatch      *sdk.GitDiffPatch
 	diffFileIdx    int
-	diffPatchRaw   []string
-	diffPatchFit   []string
-	diffPatchFitW  int
-	diffPatchScrl  int
-	diffPatchViewH int
+	diffPatchRaw      []string
+	diffPatchFit      []string
+	diffPatchFitW     int
+	diffPatchFitFrame bool
+	diffPatchFitTheme uint64
+	diffPatchScrl     int
+	diffPatchViewH    int
 
-	// Track last rendered list geometry for exact mouse hit-testing.
-	lastBodyH   int
-	lastItemLen int
+	// Track last rendered list & selectable geometry for exact mouse hit-testing.
+	lastBodyStartY  int
+	lastBodyH       int
+	lastItemLen     int
+	selectableRects []selRect
+
+	// Memoized overlay chrome borders, diff file table & centered modal composites.
+	borderCacheKey   overlayBorderCacheKey
+	borderCacheTop   string
+	borderCacheBot   string
+	borderCacheBlank string
+	borderCacheOK    bool
+
+	diffTableKey  diffTableCacheKey
+	diffTableRows []string
+	diffTableOK   bool
+
+	archiveModalKey archiveModalCacheKey
+	archiveModalStr string
+	archiveModalVis bool
+	archiveModalOK  bool
+	trustModalKey   trustModalCacheKey
+	trustModalStr   string
+	trustModalVis   bool
+	trustModalOK    bool
+	modalCompKey    modalCompositeCacheKey
+	modalCompRows   []string
+	modalCompOK     bool
 
 	// Theme picker state
 	themeChoices  []theme.NamedTheme
@@ -360,13 +389,17 @@ func (o *OverlayModel) scrollDiffPatch(delta int) {
 
 // HandleClick selects and activates a clicked row inside the active list overlay.
 func (o OverlayModel) HandleClick(y int, store *Store, pal *theme.Palette) (OverlayModel, tea.Cmd) {
-	if !o.Active() || o.kind == OverlayThreadArchive || y < 2 {
+	startY := o.lastBodyStartY
+	if startY <= 0 {
+		startY = 1
+	}
+	if !o.Active() || o.kind == OverlayThreadArchive || o.kind == OverlayWorkspaceTrust || y < startY {
 		return o, nil
 	}
 	if o.kind == OverlayDiff && o.diffPatch != nil {
 		return o, nil
 	}
-	rowIdx := y - 2
+	rowIdx := y - startY
 	if o.lastBodyH > 0 && rowIdx >= o.lastBodyH {
 		return o, nil
 	}
@@ -402,7 +435,7 @@ func (o OverlayModel) Update(msg tea.Msg, store *Store, pal *theme.Palette) (Ove
 	case OverlayThreadSwitcher:
 		return o.updateThreadSwitcher(k, store)
 	case OverlayModelPicker:
-		return o.updateModelPicker(k)
+		return o.updateModelPicker(k, store)
 	case OverlayThinkingPicker:
 		return o.updateThinkingPicker(k, store)
 	case OverlaySettings:
@@ -674,7 +707,7 @@ func (o OverlayModel) filteredModels() []sdk.ModelCatalogRow {
 	return out
 }
 
-func (o OverlayModel) updateModelPicker(k tea.KeyPressMsg) (OverlayModel, tea.Cmd) {
+func (o OverlayModel) updateModelPicker(k tea.KeyPressMsg, store *Store) (OverlayModel, tea.Cmd) {
 	items := o.filteredModels()
 	switch k.String() {
 	case "esc":
@@ -696,8 +729,10 @@ func (o OverlayModel) updateModelPicker(k tea.KeyPressMsg) (OverlayModel, tea.Cm
 				return o, nil
 			}
 			isDef := o.settingsDefault
+			cur := currentThinking(store, o.settings, isDef)
+			lvl := compatibleThinking(row.ThinkingLevels, cur)
 			return o, func() tea.Msg {
-				return ApplyModelMsg{Model: row.Model, Default: isDef}
+				return ApplyModelMsg{Model: row.Model, Level: lvl, Default: isDef}
 			}
 		}
 		return o, nil
@@ -940,13 +975,28 @@ func (o OverlayModel) updateThemePicker(k tea.KeyPressMsg) (OverlayModel, tea.Cm
 	return o, nil
 }
 
-// ViewLines renders the active overlay docked cleanly inside the main pane.
+// ViewLines renders the active overlay in a rounded Lip Gloss panel inside the
+// main pane to exact width x height.
 func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height int) []string {
 	if !o.Active() || width <= 0 || height <= 0 {
 		return nil
 	}
 	o.lastItemLen = 0
 	o.lastBodyH = 0
+	o.lastBodyStartY = 1
+	o.selectableRects = o.selectableRects[:0]
+	st := pal.V2()
+	framed := width >= 12 && height >= 4
+	innerW := width
+	bodyH := max(0, height-2)
+	if framed {
+		innerW = width - 2
+		bodyH = max(0, height-2)
+	} else {
+		o.lastBodyStartY = 2
+		bodyH = max(0, height-4)
+	}
+
 	var title, rightMeta, footer string
 	var body []string
 
@@ -959,7 +1009,7 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 			title = "Commands · /" + text.OneLine(o.query)
 		}
 		footer = "type to filter  ↑↓ move  ↵ run  esc close"
-		body = o.renderListBody(len(items), max(1, height-4), width, pal, func(i int) (string, string) {
+		body = o.renderListBody(len(items), max(1, bodyH), innerW, pal, func(i int) (string, string) {
 			a := items[i]
 			return a.slash + "  " + pal.Ink(theme.RoleQuiet, a.title), pal.Ink(theme.RoleQuiet, a.keys)
 		})
@@ -983,7 +1033,7 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 			title = "Threads (" + scope + ") · " + text.OneLine(o.query)
 		}
 		footer = "type to filter  ←→ fold  tab scope  ↑↓ move  ↵ open  esc close"
-		body = o.renderListBody(len(rows), max(1, height-4), width, pal, func(i int) (string, string) {
+		body = o.renderListBody(len(rows), max(1, bodyH), innerW, pal, func(i int) (string, string) {
 			r := rows[i]
 			switch r.kind {
 			case threadTreeWS:
@@ -1033,7 +1083,7 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 		default:
 			items := o.filteredModels()
 			rightMeta = fmt.Sprintf("%d", len(items))
-			body = o.renderListBody(len(items), max(1, height-4), width, pal, func(i int) (string, string) {
+			body = o.renderListBody(len(items), max(1, bodyH), innerW, pal, func(i int) (string, string) {
 				row := items[i]
 				mark := " "
 				if o.catalog != nil && o.catalog.Current != nil && *o.catalog.Current == row.Model {
@@ -1056,7 +1106,7 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 		cur := currentThinking(store, o.settings, o.settingsDefault)
 		rightMeta = cur
 		footer = "↑↓ move  ↵ apply  esc close"
-		body = o.renderListBody(len(allThinkingLevels), max(1, height-4), width, pal, func(i int) (string, string) {
+		body = o.renderListBody(len(allThinkingLevels), max(1, bodyH), innerW, pal, func(i int) (string, string) {
 			lvl := allThinkingLevels[i]
 			mark := " "
 			if lvl == cur {
@@ -1090,7 +1140,7 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 			{"Thinking", thinkVal},
 			{"Reasoning display", reasonVal},
 		}
-		body = o.renderListBody(len(rows), max(1, height-4), width, pal, func(i int) (string, string) {
+		body = o.renderListBody(len(rows), max(1, bodyH), innerW, pal, func(i int) (string, string) {
 			return rows[i][0], pal.Ink(theme.RoleAccent, rows[i][1])
 		})
 
@@ -1100,19 +1150,37 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 			title = "Diff · " + f.Path
 			rightMeta = fmt.Sprintf("%d/%d", o.diffFileIdx+1, len(o.diffSummary.Files))
 			footer = "↑↓/pgup/pgdn scroll  n/p file  esc files"
-			vpH := max(1, height-4)
+			vpH := max(1, bodyH)
 			o.diffPatchViewH = vpH
-			if o.diffPatchFitW != width || len(o.diffPatchFit) != len(o.diffPatchRaw) {
+			var themeRev uint64
+			if pal != nil {
+				themeRev = pal.Revision
+			}
+			if o.diffPatchFitW != innerW || o.diffPatchFitFrame != framed || o.diffPatchFitTheme != themeRev || len(o.diffPatchFit) != len(o.diffPatchRaw) {
 				o.diffPatchFit = make([]string, len(o.diffPatchRaw))
-				for i, line := range o.diffPatchRaw {
-					o.diffPatchFit[i] = text.Fit(line, width)
+				if framed {
+					lGlyph, rGlyph := st.FocusLeftGlyph, st.FocusRightGlyph
+					for i, line := range o.diffPatchRaw {
+						o.diffPatchFit[i] = lGlyph + text.Fit(line, innerW) + rGlyph
+					}
+				} else {
+					for i, line := range o.diffPatchRaw {
+						o.diffPatchFit[i] = text.Fit(line, innerW)
+					}
 				}
-				o.diffPatchFitW = width
+				o.diffPatchFitW = innerW
+				o.diffPatchFitFrame = framed
+				o.diffPatchFitTheme = themeRev
 			}
 			maxScroll := max(0, len(o.diffPatchFit)-vpH)
 			o.diffPatchScrl = max(0, min(o.diffPatchScrl, maxScroll))
 			end := min(len(o.diffPatchFit), o.diffPatchScrl+vpH)
 			body = o.diffPatchFit[o.diffPatchScrl:end]
+			if framed && vpH > 0 {
+				o.selectableRects = append(o.selectableRects, selRect{minX: 1, maxX: width - 2, minY: 1, maxY: min(height-2, vpH)})
+			} else if vpH > 0 {
+				o.selectableRects = append(o.selectableRects, selRect{minX: 0, maxX: width - 1, minY: 2, maxY: min(height-1, 1+vpH)})
+			}
 		} else {
 			title = "Git diff · " + strings.ToUpper(o.diffBaseline)
 			footer = "↑↓ move  ↵ open patch  r refresh  esc close"
@@ -1128,35 +1196,24 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 				body = []string{"  " + pal.Ink(theme.RoleQuiet, "Working tree clean.")}
 			default:
 				rightMeta = fmt.Sprintf("%d files", len(o.diffSummary.Files))
-				body = o.renderListBody(len(o.diffSummary.Files), max(1, height-4), width, pal, func(i int) (string, string) {
-					f := o.diffSummary.Files[i]
-					stRole := theme.RoleWarning
-					if f.Status == "A" {
-						stRole = theme.RoleSuccess
-					} else if f.Status == "D" {
-						stRole = theme.RoleError
-					}
-					stats := ""
-					if f.Added != nil && f.Removed != nil {
-						stats = pal.Ink(theme.RoleSuccess, fmt.Sprintf("+%d", *f.Added)) + " " + pal.Ink(theme.RoleError, fmt.Sprintf("-%d", *f.Removed))
-					}
-					return pal.Ink(stRole, f.Status) + "  " + text.OneLine(f.Path), stats
-				})
+				body = o.renderDiffFileTable(o.diffSummary.Files, max(1, bodyH), innerW, pal, framed)
 			}
 		}
 
 	case OverlayThreadArchive:
-		title, rightMeta, footer, body = o.archivePanelContent(store, pal, width, height)
+		// Centered modal renders via renderArchiveModal; direct ViewLines never enables Enter.
+		o.archiveVisible = false
+		title, footer = "Enlarge to confirm", "esc back"
 
 	case OverlayWorkspaceTrust:
-		title, rightMeta, footer, body = o.workspaceTrustPanelContent(pal, width, height)
+		title, rightMeta, footer, body = o.workspaceTrustPanelContent(pal, innerW, height)
 
 	case OverlayThemePicker:
 		title = "Themes"
 		rightMeta = string(allFillModes[o.themeFillsIdx]) + " fills"
 		footer = "↑↓ preview  ←→ fills  ↵ apply  esc cancel"
 		total := len(o.themeChoices) + 1
-		body = o.renderListBody(total, max(1, height-4), width, pal, func(i int) (string, string) {
+		body = o.renderListBody(total, max(1, bodyH), innerW, pal, func(i int) (string, string) {
 			if i == len(o.themeChoices) {
 				return "Surface fills", pal.Ink(theme.RoleAccent, string(allFillModes[o.themeFillsIdx]))
 			}
@@ -1170,6 +1227,54 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 		})
 	}
 
+	if framed {
+		var themeRev uint64
+		if pal != nil {
+			themeRev = pal.Revision
+		}
+		bk := overlayBorderCacheKey{
+			width:     width,
+			themeRev:  themeRev,
+			title:     title,
+			rightMeta: rightMeta,
+			footer:    footer,
+		}
+		if !o.borderCacheOK || o.borderCacheKey != bk {
+			titleRendered := st.PanelTitle.Render(title)
+			metaRendered := ""
+			if rightMeta != "" {
+				metaRendered = st.BadgeCount.Render(rightMeta)
+			}
+			o.borderCacheTop = renderRoundedTopBorder(titleRendered, metaRendered, width, pal, true)
+			o.borderCacheBot = renderRoundedBottomBorder(pal.Ink(theme.RoleQuiet, footer), width, pal, true)
+			o.borderCacheBlank = st.FocusLeftGlyph + text.Spaces(innerW) + st.FocusRightGlyph
+			o.borderCacheKey = bk
+			o.borderCacheOK = true
+		}
+
+		out := make([]string, 0, height)
+		out = append(out, o.borderCacheTop)
+
+		preFramed := o.kind == OverlayDiff && o.diffPatch != nil && o.diffPatchFitW == innerW && o.diffPatchFitFrame
+		lGlyph, rGlyph := st.FocusLeftGlyph, st.FocusRightGlyph
+		for i := range bodyH {
+			if i < len(body) {
+				if preFramed {
+					out = append(out, body[i])
+				} else {
+					out = append(out, lGlyph+text.Fit(body[i], innerW)+rGlyph)
+				}
+			} else {
+				out = append(out, o.borderCacheBlank)
+			}
+		}
+		out = append(out, o.borderCacheBot)
+		for len(out) < height {
+			out = append(out, text.Spaces(width))
+		}
+		return out[:height]
+	}
+
 	out := make([]string, 0, height)
 	out = append(out, joinLeftRight(
 		" "+pal.Ink(theme.RoleStrong, text.Truncate(title, max(8, width-text.Width(rightMeta)-4))),
@@ -1179,10 +1284,10 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 	out = append(out, pal.Ink(theme.RoleQuiet, strings.Repeat("─", width)))
 
 	footerH := min(2, max(0, height-2))
-	bodyH := max(0, height-2-footerH)
+	unframedBodyH := max(0, height-2-footerH)
 	blank := text.Spaces(width)
 	preFitted := o.kind == OverlayDiff && o.diffPatch != nil && o.diffPatchFitW == width
-	for i := range bodyH {
+	for i := range unframedBodyH {
 		if i < len(body) {
 			if preFitted {
 				out = append(out, body[i])
@@ -1203,6 +1308,187 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 		out = append(out, blank)
 	}
 	return out[:height]
+}
+
+type diffTableCacheKey struct {
+	revision string
+	count    int
+	cursor   int
+	scroll   int
+	bodyH    int
+	width    int
+	framed   bool
+	themeRev uint64
+}
+
+func truncateLeftPath(p string, maxW int) string {
+	p = text.OneLine(p)
+	if maxW <= 0 {
+		return ""
+	}
+	if text.Width(p) <= maxW {
+		return p
+	}
+	if maxW == 1 {
+		return "…"
+	}
+	runes := []rune(p)
+	// Walk backwards from the end so the filename stays visible.
+	w := 1 // leading "…"
+	start := len(runes)
+	for start > 0 {
+		rw := text.Width(string(runes[start-1]))
+		if w+rw > maxW {
+			break
+		}
+		w += rw
+		start--
+	}
+	return "…" + string(runes[start:])
+}
+
+// renderDiffFileTable renders the git diff file list using Lip Gloss v2's
+// structured table component with status colors, right-aligned +/- stats,
+// cached output, and left-truncated paths that preserve filenames.
+func (o *OverlayModel) renderDiffFileTable(files []sdk.GitDiffFile, bodyH, width int, pal *theme.Palette, framed bool) []string {
+	count := len(files)
+	o.lastItemLen = count
+	// Table has 2 header rows (column headers + rule) when bodyH >= 4 and width >= 36.
+	if bodyH < 4 || width < 36 {
+		return o.renderListBody(count, bodyH, width, pal, func(i int) (string, string) {
+			f := files[i]
+			stRole := theme.RoleWarning
+			if f.Status == "A" {
+				stRole = theme.RoleSuccess
+			} else if f.Status == "D" {
+				stRole = theme.RoleError
+			}
+			stats := ""
+			if f.Added != nil && f.Removed != nil {
+				stats = pal.Ink(theme.RoleSuccess, fmt.Sprintf("+%d", *f.Added)) + " " + pal.Ink(theme.RoleError, fmt.Sprintf("-%d", *f.Removed))
+			}
+			return pal.Ink(stRole, f.Status) + "  " + truncateLeftPath(f.Path, max(8, width-16)), stats
+		})
+	}
+
+	visH := bodyH - 2
+	o.lastBodyH = visH
+	if framed {
+		o.lastBodyStartY = 3 // top border (1) + table header (1) + header rule (1)
+	} else {
+		o.lastBodyStartY = 4
+	}
+	if o.cursor >= count {
+		o.cursor = count - 1
+	}
+	if o.cursor < 0 {
+		o.cursor = 0
+	}
+	if o.cursor < o.scroll {
+		o.scroll = o.cursor
+	}
+	if o.cursor >= o.scroll+visH {
+		o.scroll = o.cursor - visH + 1
+	}
+
+	var themeRev uint64
+	if pal != nil {
+		themeRev = pal.Revision
+	}
+	rev := ""
+	if o.diffSummary != nil {
+		rev = o.diffSummary.Revision
+	}
+	tk := diffTableCacheKey{
+		revision: rev,
+		count:    count,
+		cursor:   o.cursor,
+		scroll:   o.scroll,
+		bodyH:    bodyH,
+		width:    width,
+		framed:   framed,
+		themeRev: themeRev,
+	}
+	if o.diffTableOK && o.diffTableKey == tk {
+		return o.diffTableRows
+	}
+
+	end := min(count, o.scroll+visH)
+	rows := make([][]string, 0, end-o.scroll)
+	pathRoom := max(12, width-28)
+	for i := o.scroll; i < end; i++ {
+		f := files[i]
+		mark := " "
+		if i == o.cursor {
+			mark = "›"
+		}
+		addStr, delStr := "", ""
+		if f.Added != nil {
+			addStr = fmt.Sprintf("+%d", *f.Added)
+		}
+		if f.Removed != nil {
+			delStr = fmt.Sprintf("-%d", *f.Removed)
+		}
+		rows = append(rows, []string{mark, f.Status, truncateLeftPath(f.Path, pathRoom), addStr, delStr})
+	}
+
+	st := pal.V2()
+	selectedRel := o.cursor - o.scroll
+	tbl := table.New().
+		Border(lipgloss.NormalBorder()).
+		BorderTop(false).
+		BorderBottom(false).
+		BorderLeft(false).
+		BorderRight(false).
+		BorderColumn(false).
+		BorderHeader(true).
+		BorderStyle(st.TableBorder).
+		Width(width).
+		Wrap(false).
+		Headers(" ", "ST", "FILE", "+ADD", "-DEL").
+		Rows(rows...).
+		StyleFunc(func(row, col int) lipgloss.Style {
+			if row == table.HeaderRow {
+				if col >= 3 {
+					return st.TableHeaderRight
+				}
+				return st.TableHeader
+			}
+			if row == selectedRel {
+				if col >= 3 {
+					return st.TableSelectedRight
+				}
+				return st.TableSelected
+			}
+			switch col {
+			case 0:
+				return st.TableCellMuted
+			case 1:
+				if row >= 0 && row < len(rows) {
+					switch rows[row][1] {
+					case "A":
+						return st.TableCellSuccess
+					case "D":
+						return st.TableCellError
+					default:
+						return st.TableCellWarning
+					}
+				}
+				return st.TableCellWarning
+			case 3:
+				return st.TableCellSuccessRight
+			case 4:
+				return st.TableCellErrorRight
+			default:
+				return st.TableCell
+			}
+		})
+
+	out := strings.Split(tbl.Render(), "\n")
+	o.diffTableKey = tk
+	o.diffTableRows = out
+	o.diffTableOK = true
+	return out
 }
 
 func (o *OverlayModel) renderListBody(count, bodyH, width int, pal *theme.Palette, rowFn func(i int) (string, string)) []string {
@@ -1242,6 +1528,24 @@ func (o *OverlayModel) renderListBody(count, bodyH, width int, pal *theme.Palett
 		out = append(out, row)
 	}
 	return out
+}
+
+func compatibleThinking(available []string, current string) string {
+	if slices.Contains(available, current) {
+		return current
+	}
+	for _, preferred := range []string{"medium", "high", "low", "off", "minimal", "xhigh", "max"} {
+		if slices.Contains(available, preferred) {
+			return preferred
+		}
+	}
+	if len(available) != 0 {
+		return available[0]
+	}
+	if current != "" {
+		return current
+	}
+	return "off"
 }
 
 func currentThinking(store *Store, settings *sdk.SettingsSnapshot, defaultScope bool) string {

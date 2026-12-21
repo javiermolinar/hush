@@ -76,8 +76,9 @@ func TestNewLaunchWorkspaceAddedToRailWhenOtherWorkspacesExist(t *testing.T) {
 	if !strings.Contains(view, "brand-new") || !strings.Contains(view, "no threads") {
 		t.Fatalf("expected brand-new workspace and 'no threads' in left rail:\n%s", view)
 	}
-	if !strings.Contains(view, "New thread · brand-new") {
-		t.Fatalf("expected header for New thread · brand-new:\n%s", view)
+	headerRow := strings.SplitN(view, "\n", 2)[0]
+	if !strings.Contains(headerRow, "New thread") || !strings.Contains(headerRow, "brand-new") {
+		t.Fatalf("expected header for New thread + brand-new:\n%s", view)
 	}
 
 	// Creating the first thread and refreshing with the backend's canonical git workspace ID

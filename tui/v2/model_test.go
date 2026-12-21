@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"image/color"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -388,6 +389,9 @@ func (f *fakeBackend) ModelCatalog(_ context.Context, _ sdk.ID) (sdk.ModelCatalo
 }
 
 func (f *fakeBackend) ConfigureCatalogThread(_ context.Context, thread sdk.ID, model *sdk.Model, level string) error {
+	if !thread.Valid() || !slices.Contains(allThinkingLevels, level) {
+		return sdk.ErrProtocol
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	tag := string(thread) + ":"
@@ -890,25 +894,25 @@ func TestFooterBarAndHeaderDeduplication(t *testing.T) {
 				if got := strings.Count(plainComposer, "tab ▸ rail"); got != 1 {
 					t.Errorf("expected 'tab ▸ rail' exactly once in narrow composer view, got %d:\n%s", got, plainComposer)
 				}
-				if !strings.Contains(composerLines[tc.h-2], "ctx 31%") {
-					t.Errorf("narrow status line should include ctx, got %q", composerLines[tc.h-2])
+				if !strings.Contains(composerLines[tc.h-4], "ctx 31%") {
+					t.Errorf("narrow status line should include ctx, got %q", composerLines[tc.h-4])
 				}
 			case LayoutTiny:
 				if strings.Contains(headerLine, "tab ▸ rail") {
 					t.Errorf("tiny header should show breadcrumb + counts only, got %q", headerLine)
 				}
-				if !strings.Contains(composerLines[tc.h-2], "ctx 31%") {
-					t.Errorf("tiny status line should include ctx, got %q", composerLines[tc.h-2])
+				if !strings.Contains(composerLines[tc.h-4], "ctx 31%") {
+					t.Errorf("tiny status line should include ctx, got %q", composerLines[tc.h-4])
 				}
 			}
 
-			statusLine := composerLines[tc.h-2]
-			if !strings.Contains(statusLine, "────") || !strings.Contains(statusLine, "claude-opus-4 max") {
-				t.Fatalf("expected status rule right above composer on row %d in %s mode, got %q", tc.h-2, tc.name, statusLine)
+			statusLine := composerLines[tc.h-4]
+			if !strings.Contains(statusLine, "IDLE") || !strings.Contains(statusLine, "claude-opus-4 max") {
+				t.Fatalf("expected status pill bar right above framed composer on row %d in %s mode, got %q", tc.h-4, tc.name, statusLine)
 			}
-			lastComposerLine := composerLines[tc.h-1]
-			if !strings.Contains(lastComposerLine, "you ›") {
-				t.Fatalf("expected composer prompt on bottom row %d in %s mode, got %q\nfull:\n%s", tc.h-1, tc.name, lastComposerLine, plainComposer)
+			composerPromptLine := composerLines[tc.h-2]
+			if !strings.Contains(composerPromptLine, "you ›") {
+				t.Fatalf("expected composer prompt inside framed box on row %d in %s mode, got %q\nfull:\n%s", tc.h-2, tc.name, composerPromptLine, plainComposer)
 			}
 			for _, forbidden := range []string{"ctrl+n new thread", "enter send", "? keys", "↑↓ move"} {
 				if strings.Contains(plainComposer, forbidden) {
@@ -916,14 +920,14 @@ func TestFooterBarAndHeaderDeduplication(t *testing.T) {
 				}
 			}
 
-			wantComposerVPH := tc.h - 4 // header(1) + headerRule(1) + status(1) + composer(1) + footer(0)
+			wantComposerVPH := tc.h - 6 // header(1) + headerRule(1) + status(1) + framedComposer(3) + footer(0)
 			if m.threadView.vpHeight != wantComposerVPH || m.threadView.vp.Height() != wantComposerVPH {
 				t.Fatalf("composer viewport height = (%d, vp=%d), want %d", m.threadView.vpHeight, m.threadView.vp.Height(), wantComposerVPH)
 			}
 
 			// 2. Rail focused (wide rail or narrow/tiny drawer): contextual rail footer + matching rule above it.
 			m.setFocus(FocusRail)
-			wantRailVPH := tc.h - 6 // header(1) + headerRule(1) + status(1) + composer(1) + footerRule(1) + footer(1)
+			wantRailVPH := tc.h - 8 // header(1) + headerRule(1) + status(1) + framedComposer(3) + footerRule(1) + footer(1)
 			if m.threadView.vpHeight != wantRailVPH || m.threadView.vp.Height() != wantRailVPH {
 				t.Fatalf("rail viewport height right after focus switch = (%d, vp=%d), want %d", m.threadView.vpHeight, m.threadView.vp.Height(), wantRailVPH)
 			}
@@ -944,8 +948,8 @@ func TestFooterBarAndHeaderDeduplication(t *testing.T) {
 					t.Errorf("expected rail footer hint %q on bottom row in %s mode, got %q", hint, tc.name, lastRailLine)
 				}
 			}
-			if tc.layout == LayoutWide && !strings.Contains(railLines[tc.h-3], "you ›") {
-				t.Errorf("expected composer above footer rule on row %d in wide mode, got %q", tc.h-3, railLines[tc.h-3])
+			if tc.layout == LayoutWide && !strings.Contains(railLines[tc.h-4], "you ›") {
+				t.Errorf("expected framed composer above footer rule on row %d in wide mode, got %q", tc.h-4, railLines[tc.h-4])
 			}
 			if tc.layout != LayoutWide && !strings.Contains(railLines[0], "esc close") {
 				t.Errorf("expected drawer header 'esc close' on row 0 in %s mode, got %q", tc.name, railLines[0])
@@ -959,8 +963,8 @@ func TestFooterBarAndHeaderDeduplication(t *testing.T) {
 			vBack := m.View()
 			assertFrameGeometry(t, vBack.Content, tc.w, tc.h)
 			backLines := strings.Split(ansi.Strip(vBack.Content), "\n")
-			if !strings.Contains(backLines[tc.h-1], "you ›") {
-				t.Errorf("expected composer on bottom row after returning focus in %s mode, got %q", tc.name, backLines[tc.h-1])
+			if !strings.Contains(backLines[tc.h-2], "you ›") {
+				t.Errorf("expected composer inside frame after returning focus in %s mode, got %q", tc.name, backLines[tc.h-2])
 			}
 
 			// 4. Help overlay keeps matching footer rule + contextual help footer and exact geometry.
@@ -978,23 +982,23 @@ func TestFooterBarAndHeaderDeduplication(t *testing.T) {
 		})
 	}
 
-	// Verify multi-line composer dynamically accounts for cRows + optional footerRows without overflow.
+	// Verify multi-line composer dynamically accounts for framed cRows + optional footerRows without overflow.
 	m.setFocus(FocusComposer)
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m.threadView.composer.SetValue("line one\nline two\nline three")
 	vMulti := m.View()
 	assertFrameGeometry(t, vMulti.Content, 80, 24)
-	if want := 24 - 3 - 3; m.threadView.vpHeight != want {
+	if want := 24 - 3 - 5; m.threadView.vpHeight != want {
 		t.Fatalf("multi-line composer vpHeight = %d, want %d", m.threadView.vpHeight, want)
 	}
 	multiLines := strings.Split(ansi.Strip(vMulti.Content), "\n")
-	if !strings.Contains(multiLines[24-3], "you ›") || !strings.Contains(multiLines[24-1], "line three") {
-		t.Fatalf("expected 3-line composer at bottom of frame, got rows %q / %q", multiLines[24-3], multiLines[24-1])
+	if !strings.Contains(multiLines[24-4], "you ›") || !strings.Contains(multiLines[24-2], "line three") {
+		t.Fatalf("expected 3-line framed composer at bottom of frame, got rows %q / %q", multiLines[24-4], multiLines[24-2])
 	}
 	m.setFocus(FocusRail)
 	vMultiRail := m.View()
 	assertFrameGeometry(t, vMultiRail.Content, 80, 24)
-	if want := 24 - 5 - 3; m.threadView.vpHeight != want {
+	if want := 24 - 5 - 5; m.threadView.vpHeight != want {
 		t.Fatalf("multi-line composer + rail vpHeight = %d, want %d", m.threadView.vpHeight, want)
 	}
 }
@@ -1182,14 +1186,14 @@ func TestAbortedTurnRendersSingleDimStoppedMarkerAndEmptyStatus(t *testing.T) {
 			t.Errorf("'■ stopped' should use quiet role %q: %q", quietInk, stoppedRaw)
 		}
 
-		// Status line above composer (row h-2) must have empty left side (no "Stopped").
+		// Status pill bar above framed composer (row h-4) must show IDLE (no "Stopped").
 		lines := strings.Split(plain, "\n")
-		statusLine := lines[24-2]
+		statusLine := lines[24-4]
 		if strings.Contains(statusLine, "Stopped") || strings.Contains(statusLine, "aborted") {
 			t.Errorf("status line must not show Stopped/aborted when stopped, got %q", statusLine)
 		}
-		if !strings.HasPrefix(statusLine, "────") {
-			t.Errorf("expected empty left side (rule) on idle/stopped status line, got %q", statusLine)
+		if !strings.Contains(statusLine, "IDLE") {
+			t.Errorf("expected IDLE pill on idle/stopped status line, got %q", statusLine)
 		}
 		if m.store.Threads["1"].Status == "failed" {
 			t.Errorf("aborted thread must not have status 'failed', got %q", m.store.Threads["1"].Status)

@@ -1,4 +1,4 @@
- HUSH           esc close │                                     ◐1   tab ▸ rail 
+  HUSH          esc close │                                     ◐1   tab ▸ rail 
 ──────────────────────────│ions to workspace trust, plan tools … 7/8  ↳ 1 agent 
  ▾ WORKSPACES           5 │─────────────────────────────────────────────────────
  ▾ open                 1 │simplifications touch workspace trust.               
@@ -16,9 +16,9 @@
    hush                   │                                                     
    ◐ Apply review si… 7/8 │                                                     
    ○ Improve Hush de… 4/5 │                                                     
-   ○ Live activity d… 1/7 │                                                     
-     +4 pending           │                                                     
-──────────────────────────│─────────── claude-opus-4 max  ctx 31%  ±2 +195 -126 
- ▸ AGENTS             ◐ 1 │                                                     
+   ○ Live activity d… 1/7 │            ±2 +195 -126  ctx 31%  claude-opus-4 max 
+     +4 pending           │────────────────────────────────────────────────────╮
+──────────────────────────│                                                    │
+ ▸ AGENTS             ◐ 1 │────────────────────────────────────────────────────╯
 ────────────────────────────────────────────────────────────────────────────────
  ↑↓ move · ←→ fold · ↵ open · esc close · +/n new · / filter · ? keys           

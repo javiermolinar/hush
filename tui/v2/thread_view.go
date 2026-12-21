@@ -63,6 +63,62 @@ type footerCacheKey struct {
 	themeRev uint64
 }
 
+type headerCacheKey struct {
+	width          int
+	layout         LayoutMode
+	themeRev       uint64
+	ws             string
+	title          string
+	branch         string
+	ctxKnown       bool
+	ctxEst         bool
+	ctxPct         int
+	spendTokens    uint64
+	spendCost      float64
+	attInput       int
+	attRunning     int
+	attUnread      int
+	stripPlanID    string
+	stripPlanTitle string
+	stripPlanDone  int
+	stripPlanTotal int
+	stripPlanRun   bool
+	liveAgents     int
+	railKey        string
+}
+
+type statusCacheKey struct {
+	width          int
+	layout         LayoutMode
+	themeRev       uint64
+	stopArmed      bool
+	isRunning      bool
+	phase          string
+	elapsedLabel   string
+	notice         string
+	noticeRole     theme.Role
+	connectErr     string
+	attInput       int
+	archived       bool
+	stagedSig      string
+	showReasoning  bool
+	model          string
+	ctxKnown       bool
+	ctxEst         bool
+	ctxPct         int
+	liveSubagents  int
+	diffFiles      int
+	diffAdded      int64
+	diffRemoved    int64
+	diffNeedsTrust bool
+}
+
+type composerFrameCacheKey struct {
+	width    int
+	focused  bool
+	themeRev uint64
+}
+
 type mainPaneCacheKey struct {
 	width           int
 	height          int
@@ -80,6 +136,7 @@ type mainPaneCacheKey struct {
 	composerRev     uint64
 	slashCursor     int
 	slashDismissed  bool
+	archiveDock     bool
 	stagedImgCount  int
 	notice          string
 	noticeRole      theme.Role
@@ -161,19 +218,37 @@ type ThreadViewModel struct {
 	historyIdx      int
 	historyScratch  composerDraft
 
-	// Memoized footer & full main-pane frame (skips main-pane render on rail nav).
-	footerCacheKey footerCacheKey
-	footerCacheVal string
-	footerCacheOK  bool
-	mainCacheKey   mainPaneCacheKey
-	mainCacheValid bool
-	mainFrameRev   uint64
+	// Memoized chrome & full main-pane frame (skips main-pane render on rail nav,
+	// and avoids rebuilding Lip Gloss pills/borders on typing & streaming).
+	footerCacheKey        footerCacheKey
+	footerCacheVal        string
+	footerCacheOK         bool
+	headerCacheKey        headerCacheKey
+	headerCacheLines      []string
+	headerCacheHits       []hitRegion
+	headerCacheOK         bool
+	statusCacheKey        statusCacheKey
+	statusCacheLine       string
+	statusCacheHits       []hitRegion
+	statusCacheDiffStartX int
+	statusCacheDiffEndX   int
+	statusCacheOK         bool
+	composerFrameKey      composerFrameCacheKey
+	composerFrameTop      string
+	composerFrameBot      string
+	composerFrameOK       bool
+	mainCacheKey          mainPaneCacheKey
+	mainCacheValid        bool
+	mainFrameRev          uint64
+	joinedRev             uint64
+	joinedVal             string
 
 	// Exact rendered hit-boxes & last rendered lines for mouse click hit-testing.
 	diffBadgeY      int
 	diffBadgeStartX int
 	diffBadgeEndX   int
 	hitRegions      []hitRegion
+	selectableRects []selRect
 	slashPopupY     int
 	slashPopupEndY  int
 	slashPopupIDs   []string
@@ -452,13 +527,28 @@ func (tv *ThreadViewModel) footerRows() int {
 	return 2
 }
 
+func (tv *ThreadViewModel) composerFramed() bool {
+	return tv.height >= 10 && tv.width >= 24
+}
+
+func (tv *ThreadViewModel) composerOuterHeight() int {
+	if tv.composerFramed() {
+		return tv.composer.Height() + 2
+	}
+	return tv.composer.Height()
+}
+
 func (tv *ThreadViewModel) resizeInternal() {
+	borderW := 0
+	if tv.composerFramed() {
+		borderW = 2 // left + right rounded border glyphs
+	}
 	promptW := text.Width("steer › ") + 1
-	tv.composer.resize(max(8, tv.width-promptW-1), max(1, min(6, tv.height/4)))
+	tv.composer.resize(max(8, tv.width-promptW-borderW-1), max(1, min(6, tv.height/4)))
 
 	hRows := max(1, tv.headerRows)
-	// Chrome rows: header, two rules, the composer and optional footer.
-	chrome := hRows + 2 + tv.composer.Height() + tv.footerRows()
+	// Chrome rows: header, top rule, status pill bar, composer (with optional frame) and optional footer.
+	chrome := hRows + 2 + tv.composerOuterHeight() + tv.footerRows()
 	vpH := max(0, tv.height-chrome)
 	tv.vpHeight = vpH
 	if tv.vp.Width() != tv.width {
@@ -1664,6 +1754,7 @@ func (tv *ThreadViewModel) buildMainCacheKey(store *Store, pal *theme.Palette, f
 		composerRev:     tv.composer.rev,
 		slashCursor:     tv.slashCursor,
 		slashDismissed:  tv.slashDismissed,
+		archiveDock:     tv.archiveDock,
 		stagedImgCount:  len(tv.stagedImages),
 		notice:          store.Notice,
 		noticeRole:      store.NoticeRole,
@@ -1712,10 +1803,19 @@ func (tv *ThreadViewModel) buildMainCacheKey(store *Store, pal *theme.Palette, f
 // FrameRev returns a monotonic counter bumped whenever renderedLines actually changed.
 func (tv *ThreadViewModel) FrameRev() uint64 { return tv.mainFrameRev }
 
+func (tv *ThreadViewModel) joinedRenderedLines() string {
+	if tv.joinedRev == tv.mainFrameRev && tv.mainFrameRev != 0 {
+		return tv.joinedVal
+	}
+	tv.joinedVal = strings.Join(tv.renderedLines, "\n")
+	tv.joinedRev = tv.mainFrameRev
+	return tv.joinedVal
+}
+
 // ViewLines renders the main pane as exactly height lines of exact width cells.
 func (tv *ThreadViewModel) ViewLines(store *Store, pal *theme.Palette, focus FocusZone, now time.Time, layout LayoutMode) []string {
 	tv.composerFocused = focus == FocusComposer
-	if !tv.archiveDock && tv.lastRenderedSig != "" {
+	if tv.lastRenderedSig != "" {
 		key := tv.buildMainCacheKey(store, pal, focus, now, layout)
 		if tv.mainCacheValid && tv.mainCacheKey == key && len(tv.renderedLines) == tv.height {
 			return tv.renderedLines
@@ -1740,7 +1840,12 @@ func (tv *ThreadViewModel) ViewLines(store *Store, pal *theme.Palette, focus Foc
 
 	// 2. Transcript viewport (with optional docked "/" slash completion popup at bottom).
 	tv.vpStartY = len(lines)
+	tv.selectableRects = tv.selectableRects[:0]
 	if tv.vpHeight > 0 {
+		tv.selectableRects = append(tv.selectableRects, selRect{
+			minX: 0, maxX: tv.width - 1,
+			minY: tv.vpStartY, maxY: tv.vpStartY + tv.vpHeight - 1,
+		})
 		popup := tv.renderSlashPopup(pal, tv.vpHeight)
 		if len(popup) > 0 {
 			renderedVP := make([]string, tv.vpHeight)
@@ -1778,12 +1883,8 @@ func (tv *ThreadViewModel) ViewLines(store *Store, pal *theme.Palette, focus Foc
 	}
 	tv.renderedLines = lines[:tv.height]
 	tv.mainFrameRev++
-	if !tv.archiveDock {
-		tv.mainCacheKey = tv.buildMainCacheKey(store, pal, focus, now, layout)
-		tv.mainCacheValid = true
-	} else {
-		tv.mainCacheValid = false
-	}
+	tv.mainCacheKey = tv.buildMainCacheKey(store, pal, focus, now, layout)
+	tv.mainCacheValid = true
 	return tv.renderedLines
 }
 
@@ -1846,14 +1947,66 @@ func (tv *ThreadViewModel) HandleClick(localX, y int, store *Store) tea.Cmd {
 }
 
 func (tv *ThreadViewModel) renderHeaderLines(store *Store, pal *theme.Palette, layout LayoutMode) []string {
+	var themeRev uint64
+	if pal != nil {
+		themeRev = pal.Revision
+	}
+	ctx := store.ContextUsage()
+	usage := store.SpendUsage()
+	attIn, attRun, attUnread := store.AttentionCounts()
+	plan, planRun := store.StripPlan()
+	var planID, planTitle string
+	var planDone, planTotal int
+	if plan != nil {
+		planID, planTitle, planDone, planTotal = plan.ID, plan.Title, plan.Done, plan.Total
+	}
+	railKey := tv.composerKeys.FocusRail.Help().Key
+	if railKey == "" {
+		railKey = "tab"
+	}
+	hk := headerCacheKey{
+		width:          tv.width,
+		layout:         layout,
+		themeRev:       themeRev,
+		ws:             store.ActiveWorkspaceName(),
+		title:          store.ActiveThreadTitle(),
+		branch:         store.ActiveBranchName(),
+		ctxKnown:       ctx.Known,
+		ctxEst:         ctx.Estimated,
+		ctxPct:         ctx.Percent,
+		spendTokens:    usage.TotalTokens,
+		spendCost:      usage.CostUSD,
+		attInput:       attIn,
+		attRunning:     attRun,
+		attUnread:      attUnread,
+		stripPlanID:    planID,
+		stripPlanTitle: planTitle,
+		stripPlanDone:  planDone,
+		stripPlanTotal: planTotal,
+		stripPlanRun:   planRun,
+		liveAgents:     store.LiveSubagentCount(),
+		railKey:        railKey,
+	}
+	if tv.headerCacheOK && tv.headerCacheKey == hk {
+		tv.hitRegions = append(tv.hitRegions, tv.headerCacheHits...)
+		return tv.headerCacheLines
+	}
+
+	hitsBefore := len(tv.hitRegions)
+	var lines []string
 	switch layout {
 	case LayoutNarrow:
-		return tv.renderNarrowStrip(store, pal)
+		lines = tv.renderNarrowStrip(store, pal)
 	case LayoutTiny:
-		return []string{tv.renderTinyHeader(store, pal)}
+		lines = []string{tv.renderTinyHeader(store, pal)}
 	default:
-		return []string{tv.renderWideHeader(store, pal)}
+		lines = []string{tv.renderWideHeader(store, pal)}
 	}
+	tv.headerCacheKey = hk
+	tv.headerCacheLines = lines
+	tv.headerCacheHits = append(tv.headerCacheHits[:0], tv.hitRegions[hitsBefore:]...)
+	tv.headerCacheOK = true
+	return lines
 }
 
 func renderAttentionCountsInline(store *Store, pal *theme.Palette) string {
@@ -1872,6 +2025,7 @@ func renderAttentionCountsInline(store *Store, pal *theme.Palette) string {
 }
 
 func (tv *ThreadViewModel) renderNarrowStrip(store *Store, pal *theme.Palette) []string {
+	st := pal.V2()
 	ws := store.ActiveWorkspaceName()
 	title := store.ActiveThreadTitle()
 
@@ -1880,13 +2034,14 @@ func (tv *ThreadViewModel) renderNarrowStrip(store *Store, pal *theme.Palette) [
 	if railKey == "" {
 		railKey = "tab"
 	}
+	railHint := pal.Ink(theme.RoleQuiet, railKey+" ▸ rail")
 	var rightParts []string
 	if counts := renderAttentionCountsInline(store, pal); counts != "" {
 		rightParts = append(rightParts, counts)
 	}
-	rightParts = append(rightParts, pal.Ink(theme.RoleQuiet, railKey+" ▸ rail"))
+	rightParts = append(rightParts, railHint)
 	right := strings.Join(rightParts, "   ") + " "
-	hintW := text.Width(railKey + " ▸ rail")
+	hintW := text.Width(railHint)
 	tv.hitRegions = append(tv.hitRegions, hitRegion{
 		y:      0,
 		startX: max(0, tv.width-1-hintW),
@@ -1899,7 +2054,10 @@ func (tv *ThreadViewModel) renderNarrowStrip(store *Store, pal *theme.Palette) [
 		crumb = ws + " › " + title
 	}
 	leftRoom := max(8, tv.width-text.Width(right)-2)
-	line1 := joinLeftRight(" "+pal.Ink(theme.RoleStrong, text.Truncate(crumb, leftRoom)), right, tv.width)
+	line1 := joinLeftRight(" "+st.HeaderTitle.Render(text.Truncate(crumb, leftRoom)), right, tv.width)
+	if st.HeaderBarInk != "" {
+		line1 = theme.Surface(line1, st.HeaderBarInk)
+	}
 
 	// Line 2 (only when a live plan / always-plan or live subagents exist):
 	// truncated plan name + "7/8" on left, "↳ N agents" on right.
@@ -1949,6 +2107,7 @@ func (tv *ThreadViewModel) renderNarrowStrip(store *Store, pal *theme.Palette) [
 }
 
 func (tv *ThreadViewModel) renderTinyHeader(store *Store, pal *theme.Palette) string {
+	st := pal.V2()
 	ws := store.ActiveWorkspaceName()
 	title := store.ActiveThreadTitle()
 	crumb := title
@@ -1960,15 +2119,20 @@ func (tv *ThreadViewModel) renderTinyHeader(store *Store, pal *theme.Palette) st
 		right = counts + " "
 	}
 	leftRoom := max(4, tv.width-text.Width(right)-2)
-	return joinLeftRight(" "+pal.Ink(theme.RoleStrong, text.Truncate(crumb, leftRoom)), right, tv.width)
+	line := joinLeftRight(" "+st.HeaderTitle.Render(text.Truncate(crumb, leftRoom)), right, tv.width)
+	if st.HeaderBarInk != "" {
+		line = theme.Surface(line, st.HeaderBarInk)
+	}
+	return line
 }
 
 func (tv *ThreadViewModel) renderWideHeader(store *Store, pal *theme.Palette) string {
+	st := pal.V2()
 	ws := store.ActiveWorkspaceName()
 	title := store.ActiveThreadTitle()
 	branch := store.ActiveBranchName()
 
-	// Right side: ctx meter + tokens/spend.
+	// Right side: ctx meter + tokens/spend directly on the uniform header bar.
 	var rightParts []string
 	ctx := store.ContextUsage()
 	if ctx.Known {
@@ -1997,8 +2161,6 @@ func (tv *ThreadViewModel) renderWideHeader(store *Store, pal *theme.Palette) st
 	}
 
 	leftRoom := max(8, tv.width-text.Width(right)-2)
-	// Give title priority, then workspace, then a bounded branch name so
-	// long managed worktree branch names never crush the thread title.
 	wsMeta := ""
 	if ws != "" {
 		wsMeta = " · " + text.Truncate(ws, min(20, max(6, leftRoom/3)))
@@ -2017,11 +2179,15 @@ func (tv *ThreadViewModel) renderWideHeader(store *Store, pal *theme.Palette) st
 		meta += branchMeta
 	}
 	titleRoom := max(8, leftRoom-text.Width(meta))
-	left := " " + pal.Ink(theme.RoleStrong, text.Truncate(title, titleRoom))
+	left := " " + st.HeaderTitle.Render(text.Truncate(title, titleRoom))
 	if meta != "" {
 		left += pal.Ink(theme.RoleQuiet, meta)
 	}
-	return joinLeftRight(left, right, tv.width)
+	line := joinLeftRight(left, right, tv.width)
+	if st.HeaderBarInk != "" {
+		line = theme.Surface(line, st.HeaderBarInk)
+	}
+	return line
 }
 
 func ctxBar(pct int, pal *theme.Palette) string {
@@ -2039,13 +2205,17 @@ func (tv *ThreadViewModel) renderStatusRule(store *Store, pal *theme.Palette, no
 	tv.diffBadgeY = -1
 	tv.diffBadgeStartX = 0
 	tv.diffBadgeEndX = 0
-	var left string
-	var leftAction string
-	switch {
-	case !tv.stopArmedAt.IsZero() && now.Sub(tv.stopArmedAt) <= stopConfirmSpan:
-		left = " " + pal.Ink(theme.RoleWarning, "Press Esc again to stop")
-	case store.IsRunning():
-		phase := "Thinking"
+
+	var themeRev uint64
+	if pal != nil {
+		themeRev = pal.Revision
+	}
+	stopArmed := !tv.stopArmedAt.IsZero() && now.Sub(tv.stopArmedAt) <= stopConfirmSpan
+	isRunning := store.IsRunning()
+	phase := ""
+	elapsedLabel := ""
+	if isRunning {
+		phase = "Thinking"
 		if store.ActiveState != nil {
 			for _, tl := range store.ActiveState.Tools {
 				if tl.Status == "running" {
@@ -2057,125 +2227,285 @@ func (tv *ThreadViewModel) renderStatusRule(store *Store, pal *theme.Palette, no
 				phase = "Compacting"
 			}
 		}
-		elapsed := ""
 		if !store.RunStartedAt.IsZero() {
-			elapsed = " · " + FormatElapsed(now.Sub(store.RunStartedAt))
-		}
-		left = " " + pal.Ink(theme.RoleAccent, "●") + " " + pal.Ink(theme.RoleLive, phase+elapsed)
-	case store.Notice != "":
-		left = " " + pal.Ink(store.NoticeRole, text.OneLine(store.Notice))
-	case store.ConnectErr != "":
-		left = " " + pal.Ink(theme.RoleError, "Disconnected: "+store.ConnectErr)
-	default:
-		if input, _, _ := store.AttentionCounts(); input > 0 {
-			left = " " + pal.Ink(theme.RoleWarning, fmt.Sprintf("⏎ %d waiting", input)) + " " + pal.Ink(theme.RoleQuiet, "· ctrl+j next")
-			leftAction = "next-input"
+			elapsedLabel = FormatElapsed(now.Sub(store.RunStartedAt))
 		}
 	}
+	attIn, _, _ := store.AttentionCounts()
+	stagedSig := ""
+	if len(tv.stagedImages) > 0 {
+		labels := make([]string, len(tv.stagedImages))
+		for i, s := range tv.stagedImages {
+			labels[i] = s.label
+		}
+		stagedSig = strings.Join(labels, "\x00")
+	}
+	ctx := store.ContextUsage()
+	diffFiles, diffAdded, diffRemoved := store.DiffLineTotals()
+	sk := statusCacheKey{
+		width:          tv.width,
+		layout:         layout,
+		themeRev:       themeRev,
+		stopArmed:      stopArmed,
+		isRunning:      isRunning,
+		phase:          phase,
+		elapsedLabel:   elapsedLabel,
+		notice:         store.Notice,
+		noticeRole:     store.NoticeRole,
+		connectErr:     store.ConnectErr,
+		attInput:       attIn,
+		archived:       store.ActiveThreadArchived(),
+		stagedSig:      stagedSig,
+		showReasoning:  tv.showReasoning,
+		model:          store.ActiveModelLabel(),
+		ctxKnown:       ctx.Known,
+		ctxEst:         ctx.Estimated,
+		ctxPct:         ctx.Percent,
+		liveSubagents:  store.LiveSubagentCount(),
+		diffFiles:      diffFiles,
+		diffAdded:      diffAdded,
+		diffRemoved:    diffRemoved,
+		diffNeedsTrust: sdk.GitDiffNeedsTrust(store.GitDiffErr),
+	}
+	if tv.statusCacheOK && tv.statusCacheKey == sk {
+		for _, hr := range tv.statusCacheHits {
+			hr.y = rowY
+			tv.hitRegions = append(tv.hitRegions, hr)
+		}
+		if tv.statusCacheDiffEndX > tv.statusCacheDiffStartX {
+			tv.diffBadgeY = rowY
+			tv.diffBadgeStartX = tv.statusCacheDiffStartX
+			tv.diffBadgeEndX = tv.statusCacheDiffEndX
+		}
+		return tv.statusCacheLine
+	}
 
-	type rightSegment struct {
+	st := pal.V2()
+	var statePill, midText, leftAction string
+	switch {
+	case stopArmed:
+		statePill = st.PillWarning.Render("STOP")
+		midText = " " + pal.Ink(theme.RoleWarning, "Press Esc again to stop")
+	case isRunning:
+		badge := "THINKING"
+		pillStyle := st.PillAccent
+		detail := ""
+		switch {
+		case phase == "Compacting":
+			badge = "COMPACTING"
+			pillStyle = st.PillWarning
+		case strings.HasPrefix(phase, "Running "):
+			badge = "RUNNING"
+			detail = strings.TrimPrefix(phase, "Running ")
+		}
+		statePill = pillStyle.Render(badge)
+		if elapsedLabel != "" {
+			if detail != "" {
+				detail += " · " + elapsedLabel
+			} else {
+				detail = elapsedLabel
+			}
+		}
+		if detail != "" {
+			midText = " " + pal.Ink(theme.RoleLive, detail)
+		}
+	case store.Notice != "":
+		pillStyle := st.PillMuted
+		switch store.NoticeRole {
+		case theme.RoleSuccess:
+			pillStyle = st.PillSuccess
+		case theme.RoleWarning:
+			pillStyle = st.PillWarning
+		case theme.RoleError:
+			pillStyle = st.PillError
+		case theme.RoleAccent:
+			pillStyle = st.PillAccent
+		}
+		statePill = pillStyle.Render("NOTICE")
+		midText = " " + pal.Ink(store.NoticeRole, text.OneLine(store.Notice))
+	case store.ConnectErr != "":
+		statePill = st.PillError.Render("OFFLINE")
+		midText = " " + pal.Ink(theme.RoleError, "Disconnected: "+store.ConnectErr)
+	case attIn > 0:
+		statePill = st.PillWarning.Render("WAITING")
+		midText = " " + pal.Ink(theme.RoleWarning, fmt.Sprintf("⏎ %d waiting", attIn)) + " " + pal.Ink(theme.RoleQuiet, "· ctrl+j next")
+		leftAction = "next-input"
+	default:
+		statePill = st.PillIdle.Render("IDLE")
+	}
+
+	type barSegment struct {
 		text   string
 		action string
 	}
-	var segs []rightSegment
-	if store.ActiveThreadArchived() {
-		segs = append(segs, rightSegment{text: pal.Ink(theme.RoleQuiet, "archived"), action: "archive"})
+	// Inline metadata rendered directly on the uniform status bar surface
+	// (no nested gray-on-gray boxes or white gaps).
+	var inlineSegs []barSegment
+	if sk.archived {
+		inlineSegs = append(inlineSegs, barSegment{text: pal.Ink(theme.RoleQuiet, "archived"), action: "archive"})
 	}
 	if len(tv.stagedImages) > 0 {
 		labels := make([]string, len(tv.stagedImages))
 		for i, s := range tv.stagedImages {
 			labels[i] = "▣ " + s.label
 		}
-		segs = append(segs, rightSegment{text: pal.Ink(theme.RoleAccent, strings.Join(labels, " "))})
+		inlineSegs = append(inlineSegs, barSegment{text: pal.Ink(theme.RoleAccent, strings.Join(labels, " "))})
 	}
-	if tv.showReasoning {
-		segs = append(segs, rightSegment{text: pal.Ink(theme.RoleAccent, "details"), action: "details"})
+	if sk.showReasoning {
+		inlineSegs = append(inlineSegs, barSegment{text: pal.Ink(theme.RoleAccent, "details"), action: "details"})
 	}
-	if model := store.ActiveModelLabel(); model != "" {
-		segs = append(segs, rightSegment{text: pal.Ink(theme.RoleQuiet, model), action: "model"})
+	if layout == LayoutWide && sk.liveSubagents > 0 {
+		inlineSegs = append(inlineSegs, barSegment{text: pal.Ink(theme.RoleQuiet, fmt.Sprintf("Subagents %d", sk.liveSubagents)), action: "agents"})
 	}
-	if layout != LayoutWide {
-		if ctx := store.ContextUsage(); ctx.Known {
-			prefix := ""
-			if ctx.Estimated {
-				prefix = "~"
-			}
-			segs = append(segs, rightSegment{text: pal.Ink(theme.RoleQuiet, fmt.Sprintf("ctx %s%d%%", prefix, ctx.Percent)), action: "usage"})
-		}
-	}
-	if layout == LayoutWide {
-		if n := store.LiveSubagentCount(); n > 0 {
-			segs = append(segs, rightSegment{text: pal.Ink(theme.RoleQuiet, fmt.Sprintf("Subagents %d", n)), action: "agents"})
-		}
-	}
-	if files, added, removed := store.DiffLineTotals(); files > 0 {
-		diff := pal.Ink(theme.RoleQuiet, fmt.Sprintf("± %d files", files))
+	if diffFiles > 0 {
+		diff := pal.Ink(theme.RoleQuiet, fmt.Sprintf("± %d files", diffFiles))
 		if layout != LayoutWide {
-			diff = pal.Ink(theme.RoleQuiet, fmt.Sprintf("±%d", files))
-		} else if files == 1 {
+			diff = pal.Ink(theme.RoleQuiet, fmt.Sprintf("±%d", diffFiles))
+		} else if diffFiles == 1 {
 			diff = pal.Ink(theme.RoleQuiet, "± 1 file")
 		}
-		if added > 0 || removed > 0 {
-			diff += " " + pal.Ink(theme.RoleSuccess, fmt.Sprintf("+%d", added)) + " " + pal.Ink(theme.RoleError, fmt.Sprintf("-%d", removed))
+		if diffAdded > 0 || diffRemoved > 0 {
+			diff += " " + pal.Ink(theme.RoleSuccess, fmt.Sprintf("+%d", diffAdded)) + " " + pal.Ink(theme.RoleError, fmt.Sprintf("-%d", diffRemoved))
 		}
-		segs = append(segs, rightSegment{text: diff, action: "diff"})
-	} else if sdk.GitDiffNeedsTrust(store.GitDiffErr) {
-		segs = append(segs, rightSegment{text: pal.Ink(theme.RoleWarning, "± needs trust"), action: "trust"})
+		inlineSegs = append(inlineSegs, barSegment{text: diff, action: "diff"})
+	} else if sk.diffNeedsTrust {
+		inlineSegs = append(inlineSegs, barSegment{text: pal.Ink(theme.RoleWarning, "± needs trust"), action: "trust"})
 	}
-	rightParts := make([]string, len(segs))
-	for i, s := range segs {
-		rightParts[i] = s.text
+
+	// Flush right-edge anchor pills (ctx on compact + model), zero unpainted gaps.
+	var anchorSegs []barSegment
+	if layout != LayoutWide && sk.ctxKnown {
+		prefix := ""
+		if sk.ctxEst {
+			prefix = "~"
+		}
+		anchorSegs = append(anchorSegs, barSegment{text: st.PillIdle.Render(fmt.Sprintf("ctx %s%d%%", prefix, sk.ctxPct)), action: "usage"})
 	}
+	if sk.model != "" {
+		anchorSegs = append(anchorSegs, barSegment{text: st.PillMeta.Render(sk.model), action: "model"})
+	}
+
+	leftW := text.Width(statePill)
 	right := ""
-	rightStartX := tv.width
-	if len(rightParts) > 0 {
-		right = strings.Join(rightParts, "  ") + " "
-		rw := text.Width(right)
-		rightStartX = max(0, tv.width-rw)
-		// Only register right-hand hit-regions when right fits within tv.width without clipping.
-		if rw <= tv.width {
-			cursorX := tv.width - 1
-			for i := len(segs) - 1; i >= 0; i-- {
-				sw := text.Width(segs[i].text)
-				startX := max(0, cursorX-sw)
-				if segs[i].action != "" {
-					tv.hitRegions = append(tv.hitRegions, hitRegion{
-						y:      rowY,
-						startX: startX,
-						endX:   cursorX,
-						action: segs[i].action,
-					})
-					if segs[i].action == "diff" {
-						tv.diffBadgeY = rowY
-						tv.diffBadgeStartX = startX
-						tv.diffBadgeEndX = cursorX
-					}
-				}
-				cursorX = startX - 2
+	var keptAnchors []barSegment
+	if len(anchorSegs) > 0 {
+		// Always preserve the left live state pill first; keep right anchors
+		// only while they fit without starving or clipping statePill.
+		budget := max(0, tv.width-leftW)
+		used := 0
+		for i := len(anchorSegs) - 1; i >= 0; i-- {
+			sw := text.Width(anchorSegs[i].text)
+			if used+sw > budget {
+				continue
 			}
+			keptAnchors = append([]barSegment{anchorSegs[i]}, keptAnchors...)
+			used += sw
+		}
+		var rb strings.Builder
+		for _, s := range keptAnchors {
+			rb.WriteString(s.text)
+		}
+		right = rb.String()
+	}
+	rw := text.Width(right)
+
+	// Fit inline metadata on the middle bar surface right before the right anchor pills.
+	midRight := ""
+	var keptInline []barSegment
+	if len(inlineSegs) > 0 {
+		remBudget := max(0, tv.width-leftW-rw-2) // keep 1 leading + 1 trailing space on strip
+		used := 0
+		for i := len(inlineSegs) - 1; i >= 0; i-- {
+			sw := text.Width(inlineSegs[i].text)
+			extra := sw
+			if len(keptInline) > 0 {
+				extra += 2 // "  " separator on the uniform strip
+			}
+			if used+extra > remBudget {
+				continue
+			}
+			keptInline = append([]barSegment{inlineSegs[i]}, keptInline...)
+			used += extra
+		}
+		if len(keptInline) > 0 {
+			parts := make([]string, len(keptInline))
+			for i, s := range keptInline {
+				parts[i] = s.text
+			}
+			midRight = " " + strings.Join(parts, "  ") + " "
 		}
 	}
-	if leftAction != "" && left != "" {
-		endX := min(text.Width(left), max(0, rightStartX-1))
-		if endX > 1 {
-			tv.hitRegions = append(tv.hitRegions, hitRegion{
-				y:      rowY,
-				startX: 1,
+
+	var hits []hitRegion
+	diffStartX, diffEndX := 0, 0
+	if right != "" && rw <= tv.width {
+		cursorX := tv.width
+		for i := len(keptAnchors) - 1; i >= 0; i-- {
+			sw := text.Width(keptAnchors[i].text)
+			startX := max(0, cursorX-sw)
+			if keptAnchors[i].action != "" {
+				hits = append(hits, hitRegion{
+					y:      0,
+					startX: startX,
+					endX:   cursorX,
+					action: keptAnchors[i].action,
+				})
+			}
+			cursorX = startX
+		}
+	}
+	if len(keptInline) > 0 {
+		cursorX := tv.width - rw - 1 // skip trailing space before anchor pills
+		for i := len(keptInline) - 1; i >= 0; i-- {
+			sw := text.Width(keptInline[i].text)
+			startX := max(0, cursorX-sw)
+			if keptInline[i].action != "" {
+				hits = append(hits, hitRegion{
+					y:      0,
+					startX: startX,
+					endX:   cursorX,
+					action: keptInline[i].action,
+				})
+				if keptInline[i].action == "diff" {
+					diffStartX = startX
+					diffEndX = cursorX
+				}
+			}
+			cursorX = startX - 2
+		}
+	}
+	rightEdgeX := max(0, tv.width-rw-text.Width(midRight))
+	if leftAction != "" {
+		endX := min(leftW+text.Width(midText), max(0, rightEdgeX-1))
+		if endX > 0 {
+			hits = append(hits, hitRegion{
+				y:      0,
+				startX: 0,
 				endX:   endX,
 				action: leftAction,
 			})
 		}
 	}
 
-	if left == "" && right == "" {
-		return pal.Ink(theme.RoleQuiet, strings.Repeat("─", tv.width))
+	line := renderPillBar(statePill, midText, midRight, right, tv.width, pal)
+
+	tv.statusCacheKey = sk
+	tv.statusCacheLine = line
+	tv.statusCacheHits = append(tv.statusCacheHits[:0], hits...)
+	tv.statusCacheDiffStartX = diffStartX
+	tv.statusCacheDiffEndX = diffEndX
+	tv.statusCacheOK = true
+
+	for _, hr := range hits {
+		hr.y = rowY
+		tv.hitRegions = append(tv.hitRegions, hr)
 	}
-	if left == "" {
-		rw := text.Width(right)
-		ruleW := max(0, tv.width-rw-1)
-		return pal.Ink(theme.RoleQuiet, strings.Repeat("─", ruleW)) + " " + right
+	if diffEndX > diffStartX {
+		tv.diffBadgeY = rowY
+		tv.diffBadgeStartX = diffStartX
+		tv.diffBadgeEndX = diffEndX
 	}
-	return joinLeftRightRule(left, right, tv.width, pal)
+	return line
 }
 
 func joinLeftRightRule(left, right string, width int, pal *theme.Palette) string {
@@ -2203,7 +2533,7 @@ func joinLeftRightRule(left, right string, width int, pal *theme.Palette) string
 }
 
 // ComposerCursor returns the terminal hardware cursor aligned with the
-// composer textarea (with Blink enabled), matching hush v1's cursor behavior.
+// composer textarea (with Blink enabled), accounting for the rounded border frame.
 func (tv *ThreadViewModel) ComposerCursor(store *Store, offsetX int) *tea.Cursor {
 	if !tv.composerFocused {
 		return nil
@@ -2212,8 +2542,13 @@ func (tv *ThreadViewModel) ComposerCursor(store *Store, offsetX int) *tea.Cursor
 	if c == nil {
 		return nil
 	}
-	prefixW := text.Width(" " + tv.composerPrompt(store.IsRunning()))
-	composerTopY := max(0, tv.height-tv.footerRows()-tv.composer.Height())
+	leftPad, topPad := 0, 0
+	if tv.composerFramed() {
+		leftPad = 1
+		topPad = 1
+	}
+	prefixW := leftPad + text.Width(" "+tv.composerPrompt(store.IsRunning()))
+	composerTopY := max(0, tv.height-tv.footerRows()-tv.composerOuterHeight()) + topPad
 	c.Position.X += offsetX + prefixW
 	c.Position.Y += composerTopY
 	c.Shape = tea.CursorBlock
@@ -2226,7 +2561,38 @@ func (tv *ThreadViewModel) renderComposer(store *Store, pal *theme.Palette) []st
 	padPrefix := text.Spaces(text.Width(prefix))
 	raw := tv.composer.cachedViewLines()
 	cRows := tv.composer.Height()
-	out := make([]string, 0, cRows)
+
+	if !tv.composerFramed() {
+		out := make([]string, 0, cRows)
+		for i := range cRows {
+			line := ""
+			if i < len(raw) {
+				line = raw[i]
+			}
+			p := padPrefix
+			if i == 0 {
+				p = prefix
+			}
+			out = append(out, text.Fit(p+line, tv.width))
+		}
+		return out
+	}
+
+	var themeRev uint64
+	if pal != nil {
+		themeRev = pal.Revision
+	}
+	fk := composerFrameCacheKey{width: tv.width, focused: tv.composerFocused, themeRev: themeRev}
+	if !tv.composerFrameOK || tv.composerFrameKey != fk {
+		tv.composerFrameTop = renderRoundedTopBorder("", "", tv.width, pal, tv.composerFocused)
+		tv.composerFrameBot = renderRoundedBottomBorder("", tv.width, pal, tv.composerFocused)
+		tv.composerFrameKey = fk
+		tv.composerFrameOK = true
+	}
+
+	innerW := max(1, tv.width-2)
+	out := make([]string, 0, cRows+2)
+	out = append(out, tv.composerFrameTop)
 	for i := range cRows {
 		line := ""
 		if i < len(raw) {
@@ -2236,8 +2602,9 @@ func (tv *ThreadViewModel) renderComposer(store *Store, pal *theme.Palette) []st
 		if i == 0 {
 			p = prefix
 		}
-		out = append(out, text.Fit(p+line, tv.width))
+		out = append(out, renderRoundedFrameRow(p+line, innerW, pal, tv.composerFocused))
 	}
+	out = append(out, tv.composerFrameBot)
 	return out
 }
 

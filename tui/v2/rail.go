@@ -192,6 +192,9 @@ type RailModel struct {
 	cursor           int
 	scroll           int // mirrors sections[railSecWorkspaces].scroll for WORKSPACES
 	lastBodyH        int
+	brandCacheKey    railBrandCacheKey
+	brandCacheVal    string
+	brandCacheOK     bool
 	plusSelectedOnly bool
 	activePlanID     string
 	activeAgentID    sdk.ID
@@ -1486,28 +1489,69 @@ func (r *RailModel) ensureVisible(bodyHeight int) {
 	r.clampScrollAllocated()
 }
 
+type railBrandCacheKey struct {
+	width        int
+	drawer       bool
+	themeRev     uint64
+	filterActive bool
+	filterQuery  string
+	connected    bool
+	uptimeLabel  string
+}
+
 func (r *RailModel) renderBrand(store *Store, pal *theme.Palette, width int, drawer bool, now time.Time) string {
+	var themeRev uint64
+	if pal != nil {
+		themeRev = pal.Revision
+	}
+	uptimeLabel := ""
+	if !drawer && store.Connected && !store.StartedAt.IsZero() && now.After(store.StartedAt) {
+		uptimeLabel = FormatShortElapsed(now.Sub(store.StartedAt))
+	}
+	bk := railBrandCacheKey{
+		width:        width,
+		drawer:       drawer,
+		themeRev:     themeRev,
+		filterActive: r.filterActive,
+		filterQuery:  r.filterQuery,
+		connected:    store.Connected,
+		uptimeLabel:  uptimeLabel,
+	}
+	if r.brandCacheOK && r.brandCacheKey == bk {
+		return r.brandCacheVal
+	}
+
+	st := pal.V2()
+	var line string
 	if r.filterActive || r.filterQuery != "" {
 		q := text.Truncate(text.OneLine(r.filterQuery), max(1, width-6))
 		left := " " + pal.Ink(theme.RoleAccent, "/") + " " + pal.Ink(theme.RoleStrong, q)
 		right := pal.Ink(theme.RoleQuiet, "esc") + " "
-		return joinLeftRight(left, right, width)
+		line = joinLeftRight(left, right, width)
+	} else {
+		left := " " + st.BrandBadge.Render("HUSH")
+		var right string
+		if drawer {
+			right = pal.Ink(theme.RoleQuiet, "esc close") + " "
+		} else {
+			switch {
+			case !store.Connected:
+				right = pal.Ink(theme.RoleQuiet, "○ offline") + " "
+			case uptimeLabel != "":
+				right = pal.Ink(theme.RoleAccent, "●") + " " + pal.Ink(theme.RoleQuiet, "up "+uptimeLabel) + " "
+			default:
+				right = pal.Ink(theme.RoleAccent, "●") + " " + pal.Ink(theme.RoleQuiet, "online") + " "
+			}
+		}
+		line = joinLeftRight(left, right, width)
 	}
-	left := " " + pal.Ink(theme.RoleStrong, "HUSH")
-	if drawer {
-		right := pal.Ink(theme.RoleQuiet, "esc close") + " "
-		return joinLeftRight(left, right, width)
+	if st.HeaderBarInk != "" {
+		line = theme.Surface(line, st.HeaderBarInk)
 	}
-	var right string
-	switch {
-	case !store.Connected:
-		right = pal.Ink(theme.RoleQuiet, "○ offline") + " "
-	case !store.StartedAt.IsZero() && now.After(store.StartedAt):
-		right = pal.Ink(theme.RoleAccent, "●") + " " + pal.Ink(theme.RoleQuiet, "up "+FormatShortElapsed(now.Sub(store.StartedAt))) + " "
-	default:
-		right = pal.Ink(theme.RoleAccent, "●") + " " + pal.Ink(theme.RoleQuiet, "online") + " "
-	}
-	return joinLeftRight(left, right, width)
+	r.brandCacheKey = bk
+	r.brandCacheVal = line
+	r.brandCacheOK = true
+	return line
 }
 
 func renderOpenCollapsedSummary(store *Store, pal *theme.Palette) string {

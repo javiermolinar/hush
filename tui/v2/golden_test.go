@@ -382,8 +382,11 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 		m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 		_, applyCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 		drainCmds(t, m, applyCmd, 3)
-		if len(fb.configured) == 0 || !strings.Contains(fb.configured[0], "gpt-5") {
-			t.Fatalf("expected ConfigureCatalogThread for gpt-5, got %#v", fb.configured)
+		if len(fb.configured) == 0 || fb.configured[0] != "3:openai/gpt-5@medium" {
+			t.Fatalf("expected ConfigureCatalogThread for gpt-5 with compatible thinking level, got %#v (notice=%q)", fb.configured, m.store.Notice)
+		}
+		if m.store.NoticeRole == theme.RoleError {
+			t.Fatalf("unexpected error notice after selecting model: %q", m.store.Notice)
 		}
 
 		// shift+tab opens thinking picker.
@@ -766,7 +769,7 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 		if vWide.Cursor == nil || !vWide.Cursor.Blink || vWide.Cursor.Shape != tea.CursorBlock {
 			t.Fatalf("expected blinking block cursor in composer, got %#v", vWide.Cursor)
 		}
-		if vWide.Cursor.Position.X < RailWidth+1 || vWide.Cursor.Position.Y != 33 {
+		if vWide.Cursor.Position.X < RailWidth+1 || vWide.Cursor.Position.Y != 32 {
 			t.Fatalf("unexpected wide composer cursor position: %+v", vWide.Cursor.Position)
 		}
 		m.setFocus(FocusRail)
@@ -973,10 +976,20 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 		if m.Overlay() != OverlayDiff {
 			t.Fatalf("expected clicking diff badge to open OverlayDiff, got %v", m.Overlay())
 		}
-		_ = m.View() // populate overlay list geometry
+		diffPlain := ansi.Strip(m.View().Content) // populate overlay list geometry
 
-		// 2. Clicking the first file row (Y = 2) inside OverlayDiff opens its patch.
-		_, patchCmd := m.Update(tea.MouseClickMsg{X: RailWidth + 10, Y: 2, Button: tea.MouseLeft})
+		// 2. Clicking the actual rendered first diff file row opens its patch.
+		fileRowY := -1
+		for y, line := range strings.Split(diffPlain, "\n") {
+			if strings.Contains(line, "policy.go") {
+				fileRowY = y
+				break
+			}
+		}
+		if fileRowY < 0 {
+			t.Fatalf("expected policy.go row in OverlayDiff:\n%s", diffPlain)
+		}
+		_, patchCmd := m.Update(tea.MouseClickMsg{X: RailWidth + 10, Y: fileRowY, Button: tea.MouseLeft})
 		drainCmds(t, m, patchCmd, 3)
 		if m.overlay.diffPatch == nil {
 			t.Fatal("expected clicking file row in OverlayDiff to load its patch")

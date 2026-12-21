@@ -1,34 +1,34 @@
- HUSH             ● up 4m │ Themes                                                                                                 on fills 
-──────────────────────────│─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
- ▾ WORKSPACES           5 │    terminal                                                                                             ● ✓ ◐ ✗ 
- ▾ open                 1 │› ✓ panther                                                                                              ● ✓ ◐ ✗ 
- › ◐ hush:code look    4m │    gruvbox                                                                                              ● ✓ ◐ ✗ 
-──────────────────────────│    rose-pine                                                                                            ● ✓ ◐ ✗ 
- ▾ hush ·            ±2 + │    rose-pine-moon                                                                                       ● ✓ ◐ ✗ 
- › ◐ code look            │    keanu                                                                                                ● ✓ ◐ ✗ 
-   ✓ install runta-dev    │    kitt                                                                                                 ● ✓ ◐ ✗ 
- ▸ francix ·              │  Surface fills                                                                                               on 
- ▸ tempo ·                │                                                                                                                 
- ▸ canvas ·               │                                                                                                                 
- ▸ scratch                │                                                                                                                 
-──────────────────────────│                                                                                                                 
- ▸ PLANS     ◐ 2 · 9 open │                                                                                                                 
-──────────────────────────│                                                                                                                 
- ▸ AGENTS             ◐ 1 │                                                                                                                 
-                          │                                                                                                                 
-                          │                                                                                                                 
-                          │                                                                                                                 
-                          │                                                                                                                 
-                          │                                                                                                                 
-                          │                                                                                                                 
-                          │                                                                                                                 
-                          │                                                                                                                 
-                          │                                                                                                                 
-                          │                                                                                                                 
-                          │                                                                                                                 
-                          │                                                                                                                 
-                          │                                                                                                                 
-                          │                                                                                                                 
-                          │                                                                                                                 
-                          │─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-                          │ ↑↓ preview  ←→ fills  ↵ apply  esc cancel                                                                       
+  HUSH            ● up 4m │╭─ Themes ─────────────────────────────────────────────────────────────────────────────────────────  on fills  ─╮
+──────────────────────────││    terminal                                                                                           ● ✓ ◐ ✗ │
+ ▾ WORKSPACES           5 ││› ✓ panther                                                                                            ● ✓ ◐ ✗ │
+ ▾ open                 1 ││    gruvbox                                                                                            ● ✓ ◐ ✗ │
+ › ◐ hush:code look    4m ││    rose-pine                                                                                          ● ✓ ◐ ✗ │
+──────────────────────────││    rose-pine-moon                                                                                     ● ✓ ◐ ✗ │
+ ▾ hush ·            ±2 + ││    keanu                                                                                              ● ✓ ◐ ✗ │
+ › ◐ code look            ││    kitt                                                                                               ● ✓ ◐ ✗ │
+   ✓ install runta-dev    ││  Surface fills                                                                                             on │
+ ▸ francix ·              ││                                                                                                               │
+ ▸ tempo ·                ││                                                                                                               │
+ ▸ canvas ·               ││                                                                                                               │
+ ▸ scratch                ││                                                                                                               │
+──────────────────────────││                                                                                                               │
+ ▸ PLANS     ◐ 2 · 9 open ││                                                                                                               │
+──────────────────────────││                                                                                                               │
+ ▸ AGENTS             ◐ 1 ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          ││                                                                                                               │
+                          │╰─ ↑↓ preview  ←→ fills  ↵ apply  esc cancel ───────────────────────────────────────────────────────────────────╯
