@@ -683,8 +683,15 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 		}
 		m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
 		scopedPlain := ansi.Strip(m.View().Content)
-		if strings.Contains(scopedPlain, "ask user") || !strings.Contains(scopedPlain, "Threads · hush") {
-			t.Fatalf("expected Tab scope toggle to filter to focused workspace only:\n%s", scopedPlain)
+		var mainLines []string
+		for _, line := range strings.Split(scopedPlain, "\n") {
+			if _, right, ok := strings.Cut(line, "│"); ok {
+				mainLines = append(mainLines, right)
+			}
+		}
+		mainScoped := strings.Join(mainLines, "\n")
+		if strings.Contains(mainScoped, "ask user") || !strings.Contains(mainScoped, "Threads · hush") {
+			t.Fatalf("expected Tab scope toggle to filter to focused workspace only:\n%s", mainScoped)
 		}
 		_, escThreads := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 		drainCmds(t, m, escThreads, 2)
@@ -921,14 +928,15 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 		}
 
 		// 2. Mouse wheel over WORKSPACES scrolls only WORKSPACES while PLANS & AGENTS stay pinned.
-		wsScrollBefore := m.rail.sections[0].scroll
-		m.Update(tea.MouseWheelMsg{X: 5, Y: 5, Button: tea.MouseWheelDown})
-		if m.rail.sections[0].scroll <= wsScrollBefore {
-			t.Fatalf("expected WORKSPACES section to scroll down independently, got %d -> %d", wsScrollBefore, m.rail.sections[0].scroll)
+		wsScrollBefore := m.rail.sections[railSecWorkspaces].scroll
+		wsY := m.rail.sections[railSecWorkspaces].startY + 1
+		m.Update(tea.MouseWheelMsg{X: 5, Y: wsY, Button: tea.MouseWheelDown})
+		if m.rail.sections[railSecWorkspaces].scroll <= wsScrollBefore {
+			t.Fatalf("expected WORKSPACES section to scroll down independently, got %d -> %d", wsScrollBefore, m.rail.sections[railSecWorkspaces].scroll)
 		}
 
 		// 3. Clicking the pinned PLANS header at its actual rendered Y toggles PLANS open.
-		plansY := m.rail.sections[1].startY
+		plansY := m.rail.sections[railSecPlans].startY
 		_, clickCmd := m.Update(tea.MouseClickMsg{X: 5, Y: plansY, Button: tea.MouseLeft})
 		drainCmds(t, m, clickCmd, 2)
 		if !m.store.PlansSectionExpanded {
@@ -974,10 +982,11 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 			t.Fatal("expected clicking file row in OverlayDiff to load its patch")
 		}
 
-		// 3. Close diff overlay, then click "±2" on expanded hush row (Y = 3, col 21) in the rail.
+		// 3. Close diff overlay, then click "±2" on expanded hush row in the rail.
 		m.overlay.Close()
 		_ = m.View()
-		_, railDiffCmd := m.Update(tea.MouseClickMsg{X: RailWidth - 4, Y: 3, Button: tea.MouseLeft})
+		hushY := m.rail.wsScrollStartY
+		_, railDiffCmd := m.Update(tea.MouseClickMsg{X: RailWidth - 4, Y: hushY, Button: tea.MouseLeft})
 		drainCmds(t, m, railDiffCmd, 4)
 		if m.Overlay() != OverlayDiff {
 			t.Fatalf("expected clicking ±N on rail workspace row to open OverlayDiff, got %v", m.Overlay())

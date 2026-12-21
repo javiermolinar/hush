@@ -39,6 +39,7 @@ const (
 )
 
 var (
+	ItalicInk        = RoleInk{Start: "\x1b[3m", End: "\x1b[23m"}
 	StrikeInk        = RoleInk{Start: "\x1b[9m", End: "\x1b[29m"}
 	LinkUnderline    = RoleInk{Start: "\x1b[4m", End: "\x1b[24m"}
 	PathUnderline    = RoleInk{Start: "\x1b[4:4m", End: "\x1b[24m"}
@@ -148,10 +149,12 @@ type Palette struct {
 	Revision         uint64
 	Roles            [RoleCount]ResolvedRole
 	Soft             color.Color
+	RailSurface      color.Color
 	Key              color.Color
 	Selected         color.Color
 	DimSelected      color.Color
 	SoftInk          string
+	RailSurfaceInk   string
 	SelectedInk      string
 	ActiveTab        string
 	DimSelectedInk   string
@@ -220,8 +223,8 @@ func (p *Palette) Refresh(active NamedTheme, fillMode FillMode) {
 	if p.SurfaceMode == SurfaceSolid && bg != nil {
 		p.PanelInk = ansi.NewStyle().BackgroundColor(bg).String()
 	}
-	p.Soft, p.Key, p.Selected, p.DimSelected = nil, nil, nil, nil
-	p.SoftInk, p.SelectedInk, p.ActiveTab, p.DimSelectedInk = "", "", "", ""
+	p.Soft, p.RailSurface, p.Key, p.Selected, p.DimSelected = nil, nil, nil, nil, nil
+	p.SoftInk, p.RailSurfaceInk, p.SelectedInk, p.ActiveTab, p.DimSelectedInk = "", "", "", "", ""
 	if !p.Fills {
 		return
 	}
@@ -251,11 +254,26 @@ func (p *Palette) Refresh(active NamedTheme, fillMode FillMode) {
 	if math.Abs(next-l) >= 0.015 && readable(soft) {
 		p.Soft = soft
 		p.SoftInk = ansi.NewStyle().BackgroundColor(soft).String()
+		p.RailSurface = soft
+		p.RailSurfaceInk = p.SoftInk
 		if active.Surface == SurfaceTinted && p.SurfaceMode == SurfaceTinted {
 			p.PanelInk = p.SoftInk
 		}
 		if key := FromLab(l+1.8*step, a, b); readable(key) {
 			p.Key = key
+		}
+	}
+	// On very dark backgrounds (e.g. #000000) where a small OKLab step stays
+	// near-black, fall back to the #151a22 rail-surface tint when readable.
+	if p.RailSurface == nil && !p.Light {
+		if darkSurf := RGB(0x151a22); readable(darkSurf) {
+			p.RailSurface = darkSurf
+			p.RailSurfaceInk = ansi.NewStyle().BackgroundColor(darkSurf).String()
+		}
+	} else if p.RailSurface == nil && p.Light {
+		if lightSurf := FromLab(max(0.85, l-0.04), a, b); readable(lightSurf) {
+			p.RailSurface = lightSurf
+			p.RailSurfaceInk = ansi.NewStyle().BackgroundColor(lightSurf).String()
 		}
 	}
 	if p.DimSelected == nil && p.Soft != nil {

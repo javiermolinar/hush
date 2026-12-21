@@ -116,10 +116,10 @@ type pendingToolCall struct {
 // blockIndexState maintains incremental burst-grouping and thought-folding
 // state across append-only transcript updates without allocating per-entry maps.
 type blockIndexState struct {
-	pending               map[string]pendingToolCall
-	curBurst              *collapsedBurst
-	pendingThoughtIdx     int
-	hasPendingThought     bool
+	pending           map[string]pendingToolCall
+	curBurst          *collapsedBurst
+	pendingThoughtIdx int
+	hasPendingThought bool
 }
 
 func (st *blockIndexState) appendEntries(blocks []transcriptBlock, entries []sdk.Entry, baseIdx int, showReasoning bool) []transcriptBlock {

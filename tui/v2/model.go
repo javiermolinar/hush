@@ -89,6 +89,7 @@ type Options struct {
 	StripPlanAlways           bool   // show an open plan on narrow strip line 2 even when none is running
 	ImageMode                 string // "auto" (default), "kitty", "blocks", or "none"
 	NoSaveTheme               bool   // skip writing ~/.hush/theme and ~/.hush/fills (used in tests)
+	WorkspaceTrust            *WorkspaceTrustOptions
 	CopyText                  func(string) error
 	OpenURL                   func(context.Context, string) error
 	OpenFile                  func(context.Context, string, int) error
@@ -123,6 +124,7 @@ type Model struct {
 	rKeys      RailKeys
 
 	archivePending    sdk.ID
+	workspaceTrust    workspaceTrustProbe
 	showHelp          bool
 	leaderPending     string // "", "ctrl+x", or "ctrl+x i"
 	detailsOverridden bool   // true after explicit Ctrl+O so /config load does not reset it
@@ -159,6 +161,10 @@ type Model struct {
 
 // New constructs a v2 root model connected to backend.
 func New(ctx context.Context, backend Backend, opts Options) *Model {
+	if opts.WorkspaceTrust != nil {
+		cp := *opts.WorkspaceTrust
+		opts.WorkspaceTrust = &cp
+	}
 	life, cancel := context.WithCancel(ctx)
 	activeTheme := theme.ResolveNamed(opts.ThemeName)
 	fills := theme.ResolveSavedFills(opts.Fills)
@@ -223,6 +229,11 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 
 func (m *Model) Close() {
 	m.stopAllWatches()
+	if m.workspaceTrust.cancel != nil {
+		m.workspaceTrust.cancel()
+		m.workspaceTrust.cancel = nil
+	}
+	m.overlay.cancelTrust()
 	if m.cancel != nil {
 		m.cancel()
 	}
@@ -349,6 +360,9 @@ func (m *Model) Init() tea.Cmd {
 	} else if m.opts.CWD != "" {
 		cmds = append(cmds, m.startGitDiffWatch("", m.opts.CWD))
 	}
+	if trustCmd := m.syncWorkspaceTrust(); trustCmd != nil {
+		cmds = append(cmds, trustCmd)
+	}
 	return tea.Batch(cmds...)
 }
 
@@ -356,7 +370,10 @@ func (m *Model) needsFastTick() bool {
 	if m.store.IsRunning() || m.store.LiveSubagentCount() > 0 {
 		return true
 	}
-	if _, running, _ := m.store.AttentionCounts(); running > 0 {
+	if in, running, _ := m.store.AttentionCounts(); in > 0 || running > 0 {
+		return true
+	}
+	if m.store.WorkspaceHasRunning(m.store.WorkspaceByID(m.store.ExpandedWorkspaceID)) {
 		return true
 	}
 	if !m.threadView.stopArmedAt.IsZero() && m.now.Sub(m.threadView.stopArmedAt) <= stopConfirmSpan {
@@ -509,6 +526,9 @@ func (m *Model) switchThread(id sdk.ID) tea.Cmd {
 	if !id.Valid() {
 		return nil
 	}
+	if !m.now.IsZero() {
+		m.store.lastNow = m.now
+	}
 	m.store.SetActiveThread(id)
 	m.store.Notice = ""
 	m.rail.Sync(m.store)
@@ -551,6 +571,9 @@ func (m *Model) switchThread(id sdk.ID) tea.Cmd {
 	}
 	// Switching to a thread always returns main pane to the thread view.
 	m.closeSubViews()
+	if trustCmd := m.syncWorkspaceTrust(); trustCmd != nil {
+		cmds = append(cmds, trustCmd)
+	}
 	return tea.Batch(cmds...)
 }
 
@@ -999,6 +1022,8 @@ func (m *Model) executeAction(id string) tea.Cmd {
 		m.store.Notice = summary
 		m.store.NoticeRole = theme.RoleQuiet
 		return nil
+	case "trust":
+		return m.openWorkspaceTrust()
 	case "new":
 		ws := m.rail.SelectedWorkspace(m.store)
 		wsID, cwd := "", m.opts.CWD
@@ -1030,8 +1055,8 @@ func (m *Model) executeAction(id string) tea.Cmd {
 		m.showHelp = true
 		m.store.Notice = ""
 		return nil
-	case "next-input":
-		return m.jumpAttentionInput(1)
+	case "next-input", "next-active", "next-open":
+		return m.jumpOpenThread(1)
 	case "quit":
 		return tea.Quit
 	}
@@ -1173,6 +1198,11 @@ func (m *Model) applySize() {
 	m.layout = LayoutForWidth(m.width)
 	mainW := m.mainWidth()
 	m.threadView.SetSize(mainW, m.height)
+	railH := m.height
+	if m.layout != LayoutWide {
+		railH = max(1, m.height-min(2, max(0, m.height-1)))
+	}
+	m.rail.SetHeight(railH)
 }
 
 func (m *Model) mainWidth() int {
@@ -1204,14 +1234,63 @@ func (m *Model) setFocus(zone FocusZone) tea.Cmd {
 	return m.threadView.SetFocused(true)
 }
 
-func (m *Model) jumpAttentionInput(delta int) tea.Cmd {
-	id := m.store.NextInputThread(delta)
+func (m *Model) jumpOpenThread(delta int) tea.Cmd {
+	id := m.store.NextOpenThread(delta)
 	if !id.Valid() {
-		m.store.Notice = "No threads need input"
+		m.store.Notice = "No open threads"
 		m.store.NoticeRole = theme.RoleQuiet
 		return nil
 	}
 	return tea.Batch(m.switchThread(id), m.setFocus(FocusComposer))
+}
+
+func (m *Model) jumpOpenIndex(idx int) tea.Cmd {
+	open := m.store.OpenThreads()
+	if len(open) == 0 {
+		m.store.Notice = "No open threads"
+		m.store.NoticeRole = theme.RoleQuiet
+		return nil
+	}
+	if idx < 0 || idx >= len(open) {
+		m.store.Notice = fmt.Sprintf("No open thread #%d (%d open)", idx+1, len(open))
+		m.store.NoticeRole = theme.RoleQuiet
+		return nil
+	}
+	return tea.Batch(m.switchThread(open[idx].ThreadID), m.setFocus(FocusComposer))
+}
+
+func (m *Model) dismissOpenThread(id sdk.ID) tea.Cmd {
+	if !id.Valid() {
+		m.store.Notice = "No open thread to dismiss"
+		m.store.NoticeRole = theme.RoleQuiet
+		return nil
+	}
+	nextKey := m.rail.NextKeyAfterDismissOpen(id)
+	if !m.store.DismissOpenThread(id) {
+		m.store.Notice = "Thread is not in open"
+		m.store.NoticeRole = theme.RoleQuiet
+		return nil
+	}
+	m.store.Notice = ""
+	m.rail.Sync(m.store)
+	if nextKey != "" {
+		m.rail.FocusByKey(nextKey)
+	}
+	if m.backend != nil {
+		return m.syncDirectoryWatch()
+	}
+	return nil
+}
+
+func openJumpIndex(msg tea.KeyPressMsg) int {
+	if msg.Code >= '1' && msg.Code <= '9' {
+		return int(msg.Code - '1')
+	}
+	s := msg.String()
+	if strings.HasPrefix(s, "alt+") && len(s) == 5 && s[4] >= '1' && s[4] <= '9' {
+		return int(s[4] - '1')
+	}
+	return -1
 }
 
 func (m *Model) jumpAdjacentWorkspace(delta int) tea.Cmd {
@@ -1239,6 +1318,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.overlay.archiveVisible = false
+		m.overlay.trust.grantVisible = false
 		m.width = msg.Width
 		m.height = msg.Height
 		m.applySize()
@@ -1294,9 +1374,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.store.ActiveThreadID.Valid() {
 			if id := m.store.DefaultThreadChoice(); id.Valid() {
 				cmds = append(cmds, m.switchThread(id))
+			} else {
+				cmds = append(cmds, m.syncDirectoryWatch())
 			}
 		} else {
 			cmds = append(cmds, m.syncDirectoryWatch())
+		}
+		if trustCmd := m.syncWorkspaceTrust(); trustCmd != nil {
+			cmds = append(cmds, trustCmd)
 		}
 		if msg.nextCursor != "" && msg.page > 0 && msg.page < 5 {
 			cmds = append(cmds, m.loadDirectoryPageCmd(msg.seq, msg.page+1, msg.nextCursor))
@@ -1353,6 +1438,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if imgCmd := m.fetchMissingImagesCmd(); imgCmd != nil {
 				cmds = append(cmds, imgCmd)
+			}
+			if trustCmd := m.syncWorkspaceTrust(); trustCmd != nil {
+				cmds = append(cmds, trustCmd)
 			}
 		}
 		cmds = append(cmds, nextFromChan(m.ctx, msg.token, m.threadFeed.ch,
@@ -1465,13 +1553,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.token != m.introFeed.token {
 			return m, nil
 		}
+		var cmds []tea.Cmd
 		if msg.update.Err == nil {
 			m.store.ApplyIntro(msg.update.Report)
+			m.rail.SyncPreserveScroll(m.store)
+			if tCmd := m.ensureFastTick(); tCmd != nil {
+				cmds = append(cmds, tCmd)
+			}
 		}
-		return m, nextFromChan(m.ctx, msg.token, m.introFeed.ch,
+		cmds = append(cmds, nextFromChan(m.ctx, msg.token, m.introFeed.ch,
 			func(t uint64, u sdk.IntroUpdate) tea.Msg { return introMsg{token: t, update: u} },
 			func(t uint64) tea.Msg { return introClosedMsg{token: t} },
-		)
+		))
+		return m, tea.Batch(cmds...)
 
 	case introClosedMsg:
 		if msg.token == m.introFeed.token {
@@ -1498,6 +1592,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case threadArchiveResultMsg:
 		return m, m.finishThreadArchive(msg)
+
+	case workspaceTrustMsg:
+		return m, m.receiveWorkspaceTrust(msg)
 
 	case submitResultMsg:
 		if msg.err != nil {
@@ -1674,7 +1771,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case CloseOverlayMsg:
 		m.overlay.Close()
-		return m, nil
+		return m, m.syncWorkspaceTrust()
 
 	case RunPaletteActionMsg:
 		if msg.ActionID == "load-catalog" {
@@ -1744,6 +1841,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.store.ShowAllThreadsWorkspace[msg.WorkspaceID] = !m.store.ShowAllThreadsWorkspace[msg.WorkspaceID]
 		m.rail.Sync(m.store)
 		return m, nil
+
+	case ToggleOpenRowMsg:
+		m.store.OpenRowExpanded = !m.store.OpenRowExpanded
+		m.rail.Sync(m.store)
+		return m, nil
+
+	case ToggleShowAllOpenMsg:
+		m.store.ShowAllOpen = !m.store.ShowAllOpen
+		m.rail.Sync(m.store)
+		return m, nil
+
+	case DismissOpenThreadMsg:
+		return m, m.dismissOpenThread(msg.ThreadID)
 
 	case ToggleWorkspacesSectionMsg:
 		m.store.WorkspacesSectionCollapsed = !m.store.WorkspacesSectionCollapsed
@@ -1882,6 +1992,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.executeAction("agents")
 		case "/usage":
 			return m, m.executeAction("usage")
+		case "/trust":
+			return m, m.executeAction("trust")
 		case "/details", "/reasoning":
 			return m, m.executeAction("details")
 		case "/copy":
@@ -1914,7 +2026,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	// Mouse routing: rail column scrolls & clicks independently of focus zone.
 	case tea.MouseWheelMsg:
-		if m.overlay.Kind() == OverlayThreadArchive {
+		if m.overlay.Kind() == OverlayThreadArchive || m.overlay.Kind() == OverlayWorkspaceTrust {
 			return m, nil
 		}
 		mouse := msg.Mouse()
@@ -1957,7 +2069,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.MouseClickMsg:
 		mouse := msg.Mouse()
-		if mouse.Button != tea.MouseLeft || m.overlay.Kind() == OverlayThreadArchive {
+		if mouse.Button != tea.MouseLeft || m.overlay.Kind() == OverlayThreadArchive || m.overlay.Kind() == OverlayWorkspaceTrust {
 			return m, nil
 		}
 		if m.showHelp {
@@ -2005,11 +2117,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Match v1: close overlays/help or clear non-empty draft before quitting.
 			if m.showHelp {
 				m.showHelp = false
-				return m, nil
+				return m, m.syncWorkspaceTrust()
 			}
 			if m.overlay.Active() {
 				m.overlay.Close()
-				return m, nil
+				return m, m.syncWorkspaceTrust()
 			}
 			if m.mainMode == MainThread && !m.threadView.ComposerEmpty() {
 				m.threadView.ClearComposer()
@@ -2019,16 +2131,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, tea.Quit
 		}
-		if msg.String() == "ctrl+d" && m.focus == FocusComposer && m.threadView.ComposerEmpty() && m.overlay.Kind() != OverlayThreadArchive {
+		if msg.String() == "ctrl+d" && m.focus == FocusComposer && m.threadView.ComposerEmpty() && m.overlay.Kind() != OverlayThreadArchive && m.overlay.Kind() != OverlayWorkspaceTrust {
 			return m, tea.Quit
 		}
 		if m.showHelp {
 			if msg.String() == "esc" || msg.String() == "?" {
 				m.showHelp = false
+				return m, m.syncWorkspaceTrust()
 			}
 			return m, nil
 		}
 		if m.overlay.Active() {
+			if m.overlay.Kind() == OverlayWorkspaceTrust {
+				return m, m.handleWorkspaceTrustKey(msg)
+			}
 			if m.overlay.Kind() == OverlayThreadArchive && msg.String() == "enter" {
 				return m, m.confirmThreadArchive()
 			}
@@ -2049,7 +2165,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				switch k {
 				case "i":
 					m.leaderPending = "ctrl+x i"
-					m.store.Notice = "ctrl+x i … (n plans, d diff, o config, h theme)"
+					m.store.Notice = "ctrl+x i … (n plans, d diff, o config, h theme, t trust)"
 					m.store.NoticeRole = theme.RoleQuiet
 					return m, nil
 				case "s", "shift+s":
@@ -2087,6 +2203,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, m.executeAction("agents")
 				case "u":
 					return m, m.executeAction("usage")
+				case "t":
+					return m, m.executeAction("trust")
 				}
 			}
 			m.store.Notice = ""
@@ -2126,11 +2244,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.store.NoticeRole = theme.RoleQuiet
 			return m, m.createThreadCmd(wsID, cwd, "")
 		}
-		if key.Matches(msg, m.cKeys.NextInput) {
-			return m, m.jumpAttentionInput(1)
+		if key.Matches(msg, m.cKeys.NextOpen) {
+			return m, m.jumpOpenThread(1)
 		}
-		if key.Matches(msg, m.cKeys.PrevInput) {
-			return m, m.jumpAttentionInput(-1)
+		if key.Matches(msg, m.cKeys.PrevOpen) {
+			return m, m.jumpOpenThread(-1)
+		}
+		if key.Matches(msg, m.cKeys.JumpOpen) {
+			if idx := openJumpIndex(msg); idx >= 0 {
+				return m, m.jumpOpenIndex(idx)
+			}
+			return m, nil
+		}
+		if key.Matches(msg, m.cKeys.DismissOpen) {
+			return m, m.dismissOpenThread(m.store.ActiveThreadID)
 		}
 		if m.focus == FocusComposer {
 			switch {
@@ -2221,6 +2348,9 @@ func (m *Model) dispatchRailIntent(intent tea.Msg) (tea.Model, tea.Cmd) {
 		ToggleHelpMsg,
 		ExpandWorkspaceMsg,
 		ToggleShowAllThreadsMsg,
+		ToggleOpenRowMsg,
+		ToggleShowAllOpenMsg,
+		DismissOpenThreadMsg,
 		ToggleWorkspacesSectionMsg,
 		TogglePlansSectionMsg,
 		ToggleAgentsSectionMsg,
@@ -2267,6 +2397,9 @@ func (m *Model) renderTooSmall() string {
 func (m *Model) renderMainPane(width, height int, layout LayoutMode, focus FocusZone) []string {
 	if m.overlay.Kind() == OverlayThreadArchive {
 		return m.renderThreadArchive(width, height, layout)
+	}
+	if m.overlay.Kind() == OverlayWorkspaceTrust {
+		return m.renderWorkspaceTrust(width, height, layout)
 	}
 	if m.overlay.Active() {
 		return m.overlay.ViewLines(m.store, &m.palette, width, height)

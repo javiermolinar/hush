@@ -15,9 +15,18 @@ import (
 )
 
 const (
-	RailWidth             = 26
-	defaultVisibleThreads = 5
-	railHeaderRows        = 2 // brand row + divider
+	RailWidth               = 26
+	defaultVisibleThreads   = 5
+	defaultVisibleOpen      = 8
+	minWorkspacesScrollRows = 6
+	railHeaderRows          = 2 // brand row + divider
+)
+
+const (
+	railSecWorkspaces = iota
+	railSecPlans
+	railSecAgents
+	railSectionCount
 )
 
 type railItemKind uint8
@@ -28,6 +37,9 @@ const (
 	railWorkspaceRow
 	railThreadRow
 	railMoreThreadsRow
+	railOpenHeader
+	railOpenRow
+	railMoreOpenRow
 	railEmptyHint
 	railPlansHeader
 	railPlanRow
@@ -39,15 +51,18 @@ const (
 )
 
 type railItem struct {
-	kind        railItemKind
-	workspaceID string
-	threadID    sdk.ID
-	planID      string
-	workerID    sdk.ID
-	label       string
-	rightLabel  string
-	hiddenCount int
-	running     bool
+	kind          railItemKind
+	workspaceID   string
+	workspaceName string
+	threadID      sdk.ID
+	planID        string
+	workerID      sdk.ID
+	label         string
+	rightLabel    string
+	hiddenCount   int
+	attention     AttentionKind
+	isCurrent     bool
+	running       bool
 }
 
 func (it railItem) selectable() bool {
@@ -56,6 +71,9 @@ func (it railItem) selectable() bool {
 		railWorkspaceRow,
 		railThreadRow,
 		railMoreThreadsRow,
+		railOpenHeader,
+		railOpenRow,
+		railMoreOpenRow,
 		railPlansHeader,
 		railPlanRow,
 		railPlanPendingRow,
@@ -78,6 +96,12 @@ func (it railItem) key() string {
 		return "th:" + string(it.threadID)
 	case railMoreThreadsRow:
 		return "more:" + it.workspaceID
+	case railOpenHeader:
+		return "ws:open"
+	case railOpenRow:
+		return "open:" + string(it.threadID)
+	case railMoreOpenRow:
+		return "more:open"
 	case railPlansHeader:
 		return "sec:plans"
 	case railPlanRow:
@@ -106,52 +130,67 @@ type railSection struct {
 }
 
 type railCacheKey struct {
-	width              int
-	height             int
-	focused            bool
-	drawer             bool
-	themeRev           uint64
-	syncRev            uint64
-	cursor             int
-	scroll0            int
-	scroll1            int
-	scroll2            int
-	plusSelectedOnly   bool
-	activePlanID       string
-	activeAgentID      sdk.ID
-	filterActive       bool
-	filterQuery        string
-	connected          bool
-	uptimeLabel        string
-	activeThreadID     sdk.ID
-	expandedWS         string
-	focusedWS          string
-	wsCollapsed        bool
-	plansExpanded      bool
-	agentsExpanded     bool
-	wsCount            int
-	changedFiles       int
-	plansOpen          int
-	plansRunning       int
-	plansClosed        int
-	liveAgents         int
-	subagentCount      int
-	attInput           int
-	attRunning         int
-	attUnread          int
-	runningNowSec      int64
+	width            int
+	height           int
+	focused          bool
+	drawer           bool
+	themeRev         uint64
+	syncRev          uint64
+	openRev          uint64
+	hasOpen          bool
+	openExpanded     bool
+	showAllOpen      bool
+	cursor           int
+	scrollWS         int
+	scrollOpen       int
+	scrollPlans      int
+	scrollAgents     int
+	plusSelectedOnly bool
+	activePlanID     string
+	activeAgentID    sdk.ID
+	filterActive     bool
+	filterQuery      string
+	connected        bool
+	uptimeLabel      string
+	activeThreadID   sdk.ID
+	expandedWS       string
+	focusedWS        string
+	wsCollapsed      bool
+	plansExpanded    bool
+	agentsExpanded   bool
+	wsCount          int
+	changedFiles     int
+	plansOpen        int
+	plansRunning     int
+	plansClosed      int
+	liveAgents       int
+	subagentCount    int
+	attInput         int
+	attRunning       int
+	attUnread        int
+	runningNowSec    int64
 }
 
-// RailModel owns the single flat-cursor left rail across WORKSPACES, PLANS, and AGENTS.
-// Each section has a pinned header and independent vertical viewport so a long list of
-// workspaces can never push PLANS or AGENTS off-screen.
+// RailModel owns the single flat-cursor left rail across WORKSPACES (including
+// the pinned virtual `open` workspace row), PLANS, and AGENTS. Each section has
+// a pinned header and independent vertical viewport so a long list of workspaces
+// can never push `open`, PLANS, or AGENTS off-screen.
 type RailModel struct {
 	keys             RailKeys
 	items            []railItem
-	sections         [3]railSection
+	sections         [railSectionCount]railSection
+	wsScrollStart    int // start index of scrolling real workspaces inside WORKSPACES body
+	openHeaderIdx    int // index of railOpenHeader (-1 when hidden)
+	openScroll       int // vertical scroll offset for `open` children when height-constrained
+	wsScrollAllocH   int
+	wsScrollStartY   int
+	wsScrollEndY     int
+	openAllocH       int
+	openStartY       int
+	openEndY         int
 	renderedRows     []int
 	cursor           int
-	scroll           int // mirrors sections[0].scroll for WORKSPACES
+	scroll           int // mirrors sections[railSecWorkspaces].scroll for WORKSPACES
 	lastBodyH        int
 	plusSelectedOnly bool
 	activePlanID     string
@@ -159,14 +198,24 @@ type RailModel struct {
 	filterActive     bool
 	filterQuery      string
 
-	syncRev        uint64
-	cacheKey       railCacheKey
-	cachedLines    []string
-	cacheValid     bool
+	syncRev     uint64
+	cacheKey    railCacheKey
+	cachedLines []string
+	cacheValid  bool
 }
 
 func NewRailModel(keys RailKeys) RailModel {
-	return RailModel{keys: keys}
+	return RailModel{keys: keys, openHeaderIdx: -1, wsScrollStartY: -1, wsScrollEndY: -1, openStartY: -1, openEndY: -1}
+}
+
+func (r *RailModel) SetHeight(height int) {
+	bodyH := max(0, height-railHeaderRows)
+	if bodyH == r.lastBodyH {
+		return
+	}
+	r.lastBodyH = bodyH
+	r.ensureVisible(bodyH)
+	r.cacheValid = false
 }
 
 func (r *RailModel) SetPlusSelectedOnly(v bool) {
@@ -244,19 +293,83 @@ func (r *RailModel) sync(store *Store, scrollToCursor bool) {
 		prevKey = r.items[r.cursor].key()
 	}
 
-	items := make([]railItem, 0, 8+len(store.Workspaces)*2+defaultVisibleThreads)
-
-	// 1. WORKSPACES section (always open by default).
+	items := make([]railItem, 0, 16+len(store.Workspaces)*2+defaultVisibleThreads+defaultVisibleOpen)
 	filtering := strings.TrimSpace(r.filterQuery) != ""
-	var sec [3]railSection
+
+	var sec [railSectionCount]railSection
 	for i := range sec {
+		sec[i].headerIdx = -1
+		sec[i].startY = -1
+		sec[i].endY = -1
 		sec[i].scroll = r.sections[i].scroll
 		sec[i].allocH = r.sections[i].allocH
 	}
-	sec[0].headerIdx = len(items)
+
+	// 0. WORKSPACES section (always open by default), with the virtual `open`
+	// workspace row pinned as the first item at the top of its viewport when non-empty.
+	sec[railSecWorkspaces].headerIdx = len(items)
 	items = append(items, railItem{kind: railSectionHeader, label: "WORKSPACES"})
-	sec[0].bodyStart = len(items)
+	sec[railSecWorkspaces].bodyStart = len(items)
+	wsScrollStart := len(items)
+	openHeaderIdx := -1
+
 	if !store.WorkspacesSectionCollapsed || filtering {
+		// Pinned virtual `open` workspace row (first item under WORKSPACES; hidden when zero children).
+		open := store.OpenThreads()
+		if len(open) <= defaultVisibleOpen {
+			store.ShowAllOpen = false
+		}
+		shownOpen := open
+		if filtering {
+			filtered := make([]OpenThread, 0, len(open))
+			for _, o := range open {
+				if r.matchesFilter("open") || r.matchesFilter(o.WorkspaceName+" "+o.Title) {
+					filtered = append(filtered, o)
+				}
+			}
+			shownOpen = filtered
+		}
+		if len(shownOpen) > 0 {
+			openHeaderIdx = len(items)
+			items = append(items, railItem{
+				kind:        railOpenHeader,
+				label:       "open",
+				hiddenCount: len(shownOpen),
+			})
+			if store.OpenRowExpanded || filtering {
+				hidden := 0
+				visible := shownOpen
+				if !filtering && !store.ShowAllOpen && len(visible) > defaultVisibleOpen {
+					hidden = len(visible) - defaultVisibleOpen
+					visible = visible[:defaultVisibleOpen]
+				}
+				for _, o := range visible {
+					items = append(items, railItem{
+						kind:          railOpenRow,
+						workspaceID:   o.WorkspaceID,
+						workspaceName: o.WorkspaceName,
+						threadID:      o.ThreadID,
+						label:         o.Title,
+						attention:     o.Attention,
+						isCurrent:     o.IsCurrent,
+					})
+				}
+				if hidden > 0 {
+					items = append(items, railItem{
+						kind:        railMoreOpenRow,
+						label:       fmt.Sprintf("+%d more", hidden),
+						hiddenCount: hidden,
+					})
+				} else if !filtering && store.ShowAllOpen && len(open) > defaultVisibleOpen {
+					items = append(items, railItem{
+						kind:  railMoreOpenRow,
+						label: "show fewer",
+					})
+				}
+			}
+		}
+		wsScrollStart = len(items)
+
 		for _, ws := range store.Workspaces {
 			wsMatches := r.matchesFilter(ws.Name)
 			var matchingThreads []sdk.ID
@@ -322,14 +435,13 @@ func (r *RailModel) sync(store *Store, scrollToCursor bool) {
 			}
 		}
 	}
+	sec[railSecWorkspaces].bodyEnd = len(items)
 
-	sec[0].bodyEnd = len(items)
-
-	// 2. PLANS section (collapsed by default).
+	// 1. PLANS section (collapsed by default).
 	plans := store.RailPlans()
-	sec[1].headerIdx = len(items)
+	sec[railSecPlans].headerIdx = len(items)
 	items = append(items, railItem{kind: railPlansHeader, label: "PLANS"})
-	sec[1].bodyStart = len(items)
+	sec[railSecPlans].bodyStart = len(items)
 	if store.PlansSectionExpanded || filtering {
 		hasThis := len(plans.ThisRunning) > 0 || len(plans.ThisPartial) > 0 || plans.ThisPending > 0
 		if hasThis {
@@ -337,7 +449,6 @@ func (r *RailModel) sync(store *Store, scrollToCursor bool) {
 			if wsLabel == "" {
 				wsLabel = "workspace"
 			}
-			thisStart := len(items)
 			if !filtering {
 				items = append(items, railItem{kind: railSubheader, label: wsLabel})
 			}
@@ -371,7 +482,6 @@ func (r *RailModel) sync(store *Store, scrollToCursor bool) {
 					hiddenCount: plans.ThisPending,
 				})
 			}
-			_ = thisStart
 		}
 		if len(plans.OtherRunning) > 0 {
 			if !filtering {
@@ -409,13 +519,12 @@ func (r *RailModel) sync(store *Store, scrollToCursor bool) {
 			})
 		}
 	}
+	sec[railSecPlans].bodyEnd = len(items)
 
-	sec[1].bodyEnd = len(items)
-
-	// 3. AGENTS section (collapsed by default).
-	sec[2].headerIdx = len(items)
+	// 2. AGENTS section (collapsed by default).
+	sec[railSecAgents].headerIdx = len(items)
 	items = append(items, railItem{kind: railAgentsHeader, label: "AGENTS"})
-	sec[2].bodyStart = len(items)
+	sec[railSecAgents].bodyStart = len(items)
 	if store.AgentsSectionExpanded || filtering {
 		agents := store.AllKnownSubagents()
 		if len(agents) == 0 && !filtering {
@@ -449,9 +558,15 @@ func (r *RailModel) sync(store *Store, scrollToCursor bool) {
 			}
 		}
 	}
+	sec[railSecAgents].bodyEnd = len(items)
 
-	sec[2].bodyEnd = len(items)
 	r.sections = sec
+	r.wsScrollStart = wsScrollStart
+	r.openHeaderIdx = openHeaderIdx
+	if openHeaderIdx < 0 {
+		r.openScroll = 0
+		r.openAllocH = 0
+	}
 	r.items = items
 	r.syncRev++
 	r.cacheValid = false
@@ -482,9 +597,45 @@ func (r *RailModel) sync(store *Store, scrollToCursor bool) {
 				return
 			}
 		}
+		for i, it := range r.items {
+			if it.kind == railOpenRow && it.threadID == store.ActiveThreadID {
+				r.cursor = i
+				finish()
+				return
+			}
+		}
 	}
 	r.cursor = r.firstSelectable()
 	finish()
+}
+
+// NextKeyAfterDismissOpen computes the neighbor row key to focus after removing
+// dismissedID from `open`, so repeated `x` presses stay inside `open`.
+func (r *RailModel) NextKeyAfterDismissOpen(dismissedID sdk.ID) string {
+	if r.cursor < 0 || r.cursor >= len(r.items) {
+		return ""
+	}
+	cur := r.items[r.cursor]
+	if cur.kind != railOpenRow || cur.threadID != dismissedID {
+		return ""
+	}
+	for i := r.cursor + 1; i < len(r.items); i++ {
+		if r.items[i].kind == railOpenRow {
+			return r.items[i].key()
+		}
+		if r.items[i].kind != railMoreOpenRow {
+			break
+		}
+	}
+	for i := r.cursor - 1; i >= 0; i-- {
+		if r.items[i].kind == railOpenRow {
+			return r.items[i].key()
+		}
+		if r.items[i].kind == railOpenHeader {
+			break
+		}
+	}
+	return ""
 }
 
 // FocusByKey places the rail cursor back onto the exact row key (e.g. after Esc from Plan view).
@@ -501,13 +652,21 @@ func (r *RailModel) FocusByKey(targetKey string) {
 	}
 }
 
-// FocusActiveThread moves the rail cursor onto the active thread if visible.
+// FocusActiveThread moves the rail cursor onto the active thread if visible
+// (preferring its WORKSPACES thread row when shown, else its `open` child row).
 func (r *RailModel) FocusActiveThread(id sdk.ID) {
 	if !id.Valid() {
 		return
 	}
 	for i, it := range r.items {
 		if it.kind == railThreadRow && it.threadID == id {
+			r.cursor = i
+			r.ensureVisible(r.lastBodyH)
+			return
+		}
+	}
+	for i, it := range r.items {
+		if it.kind == railOpenRow && it.threadID == id {
 			r.cursor = i
 			r.ensureVisible(r.lastBodyH)
 			return
@@ -535,13 +694,28 @@ func (r *RailModel) ScrollBy(delta int) {
 	r.ScrollByAt(delta, -1)
 }
 
-// ScrollByAt scrolls the section containing screen row mouseY (used for mouse wheel),
-// falling back to the section owning the cursor or WORKSPACES when mouseY < 0.
+// ScrollByAt scrolls the viewport region containing screen row mouseY (used for
+// mouse wheel), falling back to the region owning the cursor or WORKSPACES when mouseY < 0.
 func (r *RailModel) ScrollByAt(delta, mouseY int) {
+	// If wheel is over the pinned `open` block AND `open` itself is scrollable, scroll `open`.
+	// Otherwise fall through to scroll the WORKSPACES list below it.
+	if mouseY >= 0 && r.openHeaderIdx >= 0 && r.openStartY >= 0 && mouseY >= r.openStartY && mouseY < r.openEndY {
+		if r.openCanScroll() {
+			r.scrollOpenBy(delta)
+			return
+		}
+	}
+	if mouseY < 0 && r.openHeaderIdx >= 0 && r.cursor > r.openHeaderIdx && r.cursor < r.wsScrollStart {
+		if r.openCanScroll() {
+			r.scrollOpenBy(delta)
+			return
+		}
+	}
+
 	secIdx := -1
 	if mouseY >= 0 {
 		for i, s := range r.sections {
-			if mouseY >= s.startY && mouseY < s.endY {
+			if s.startY >= 0 && mouseY >= s.startY && mouseY < s.endY {
 				secIdx = i
 				break
 			}
@@ -551,18 +725,54 @@ func (r *RailModel) ScrollByAt(delta, mouseY int) {
 		secIdx = r.sectionForItem(r.cursor)
 	}
 	if secIdx < 0 {
-		secIdx = 0
+		secIdx = railSecWorkspaces
 	}
 	s := &r.sections[secIdx]
+	if secIdx == railSecWorkspaces {
+		bodyLen := max(0, s.bodyEnd-r.wsScrollStart)
+		if r.wsScrollAllocH <= 0 || bodyLen <= r.wsScrollAllocH {
+			s.scroll = 0
+			r.scroll = 0
+			return
+		}
+		maxScroll := max(0, bodyLen-r.wsScrollAllocH)
+		s.scroll = max(0, min(s.scroll+delta, maxScroll))
+		r.scroll = s.scroll
+		return
+	}
 	bodyLen := s.bodyEnd - s.bodyStart
 	if s.allocH <= 0 || bodyLen <= s.allocH {
 		s.scroll = 0
-		r.scroll = r.sections[0].scroll
+		r.scroll = r.sections[railSecWorkspaces].scroll
 		return
 	}
 	maxScroll := max(0, bodyLen-s.allocH)
 	s.scroll = max(0, min(s.scroll+delta, maxScroll))
-	r.scroll = r.sections[0].scroll
+	r.scroll = r.sections[railSecWorkspaces].scroll
+}
+
+func (r *RailModel) openCanScroll() bool {
+	if r.openHeaderIdx < 0 {
+		return false
+	}
+	bodyLen := max(0, r.wsScrollStart-(r.openHeaderIdx+1))
+	bodyAlloc := max(0, r.openAllocH-1)
+	return bodyAlloc > 0 && bodyLen > bodyAlloc
+}
+
+func (r *RailModel) scrollOpenBy(delta int) {
+	if r.openHeaderIdx < 0 {
+		r.openScroll = 0
+		return
+	}
+	bodyLen := max(0, r.wsScrollStart-(r.openHeaderIdx+1))
+	bodyAlloc := max(0, r.openAllocH-1)
+	if bodyAlloc <= 0 || bodyLen <= bodyAlloc {
+		r.openScroll = 0
+		return
+	}
+	maxScroll := max(0, bodyLen-bodyAlloc)
+	r.openScroll = max(0, min(r.openScroll+delta, maxScroll))
 }
 
 // HandleClick processes a left mouse click at (x, y) inside the rail column,
@@ -582,7 +792,6 @@ func (r *RailModel) handleClickIntent(x, y, width int, store *Store) tea.Msg {
 	if y < len(r.renderedRows) {
 		idx = r.renderedRows[y]
 	} else {
-		// Fallback before first ViewLines render.
 		cand := y - railHeaderRows
 		if cand >= 0 && cand < len(r.items) {
 			idx = cand
@@ -601,6 +810,12 @@ func (r *RailModel) handleClickIntent(x, y, width int, store *Store) tea.Msg {
 
 func (r *RailModel) activateIntent(it railItem, clickX, width int, isClick bool, store *Store) tea.Msg {
 	switch it.kind {
+	case railOpenHeader:
+		return ToggleOpenRowMsg{}
+	case railOpenRow:
+		return SwitchThreadMsg{ThreadID: it.threadID}
+	case railMoreOpenRow:
+		return ToggleShowAllOpenMsg{}
 	case railSectionHeader:
 		return ToggleWorkspacesSectionMsg{}
 	case railPlansHeader:
@@ -713,6 +928,11 @@ func (r RailModel) updateIntent(msg tea.Msg, store *Store) (RailModel, tea.Msg) 
 		return r, FocusComposerMsg{}
 	case key.Matches(k, r.keys.Help):
 		return r, ToggleHelpMsg{}
+	case key.Matches(k, r.keys.DismissOpen):
+		if r.cursor >= 0 && r.cursor < len(r.items) && r.items[r.cursor].kind == railOpenRow {
+			return r, DismissOpenThreadMsg{ThreadID: r.items[r.cursor].threadID}
+		}
+		return r, nil
 	case key.Matches(k, r.keys.Up):
 		r.move(-1)
 		return r, nil
@@ -742,6 +962,13 @@ func (r RailModel) updateIntent(msg tea.Msg, store *Store) (RailModel, tea.Msg) 
 		if r.cursor >= 0 && r.cursor < len(r.items) {
 			it := r.items[r.cursor]
 			switch it.kind {
+			case railOpenHeader:
+				if !store.OpenRowExpanded {
+					return r, ToggleOpenRowMsg{}
+				}
+				return r, nil
+			case railMoreOpenRow:
+				return r, ToggleShowAllOpenMsg{}
 			case railSectionHeader:
 				if store.WorkspacesSectionCollapsed {
 					return r, ToggleWorkspacesSectionMsg{}
@@ -771,6 +998,15 @@ func (r RailModel) updateIntent(msg tea.Msg, store *Store) (RailModel, tea.Msg) 
 		if r.cursor >= 0 && r.cursor < len(r.items) {
 			it := r.items[r.cursor]
 			switch it.kind {
+			case railOpenHeader:
+				if store.OpenRowExpanded {
+					return r, ToggleOpenRowMsg{}
+				}
+			case railOpenRow, railMoreOpenRow:
+				if r.openHeaderIdx >= 0 && r.openHeaderIdx < len(r.items) {
+					r.cursor = r.openHeaderIdx
+					r.ensureVisible(r.lastBodyH)
+				}
 			case railSectionHeader:
 				if !store.WorkspacesSectionCollapsed {
 					return r, ToggleWorkspacesSectionMsg{}
@@ -830,7 +1066,7 @@ func (r RailModel) updateIntent(msg tea.Msg, store *Store) (RailModel, tea.Msg) 
 
 func (r *RailModel) firstSelectable() int {
 	for i, it := range r.items {
-		if it.kind == railWorkspaceRow || it.kind == railThreadRow {
+		if it.kind == railWorkspaceRow || it.kind == railThreadRow || it.kind == railOpenHeader || it.kind == railOpenRow {
 			return i
 		}
 	}
@@ -885,46 +1121,56 @@ func (r *RailModel) sectionForItem(idx int) int {
 	return -1
 }
 
-// allocateSectionHeights reserves all 3 section headers + 2 dividers (5 rows)
-// and distributes the remaining rows across open section bodies so WORKSPACES,
-// PLANS, and AGENTS headers can never be pushed off-screen.
-func (r *RailModel) allocateSectionHeights(bodyHeight int) [3]int {
-	var alloc [3]int
+func (r *RailModel) openSepRows() int {
+	if r.openHeaderIdx >= 0 && r.sections[railSecWorkspaces].bodyEnd > r.wsScrollStart {
+		return 1
+	}
+	return 0
+}
+
+// allocateSectionHeights reserves all three pinned section headers and dividers
+// and distributes the remaining rows across open section bodies.
+func (r *RailModel) allocateSectionHeights(bodyHeight int) [railSectionCount]int {
+	var alloc [railSectionCount]int
 	const pinnedChrome = 5 // WORKSPACES hdr (1) + div & PLANS hdr (2) + div & AGENTS hdr (2)
 	budget := max(0, bodyHeight-pinnedChrome)
 	if budget == 0 {
 		return alloc
 	}
-	var want [3]int
+	var want [railSectionCount]int
 	totalWant := 0
 	for i, s := range r.sections {
 		want[i] = max(0, s.bodyEnd-s.bodyStart)
+		if i == railSecWorkspaces {
+			want[i] += r.openSepRows()
+		}
 		totalWant += want[i]
 	}
 	if totalWant <= budget {
 		return want
 	}
-	// Reserve at least 1 row for WORKSPACES when open, then cap AGENTS (25%)
-	// and PLANS (38%) without exceeding budget, and redistribute any surplus.
+
 	rem := budget
-	if want[0] > 0 && rem > 0 {
-		alloc[0] = 1
+	if want[railSecWorkspaces] > 0 && rem > 0 {
+		// Reserve minimum 1 row for WORKSPACES; surplus below gives WORKSPACES
+		// the full remainder after capped PLANS and AGENTS.
+		alloc[railSecWorkspaces] = 1
 		rem--
 	}
-	if want[2] > 0 && rem > 0 {
+	if want[railSecAgents] > 0 && rem > 0 {
 		capA := min(rem, max(1, min(2, budget*25/100)))
 		if budget*25/100 > capA {
 			capA = min(rem, budget*25/100)
 		}
-		alloc[2] = min(want[2], capA)
-		rem -= alloc[2]
+		alloc[railSecAgents] = min(want[railSecAgents], capA)
+		rem -= alloc[railSecAgents]
 	}
-	if want[1] > 0 && rem > 0 {
+	if want[railSecPlans] > 0 && rem > 0 {
 		capP := min(rem, max(1, budget*38/100))
-		alloc[1] = min(want[1], capP)
-		rem -= alloc[1]
+		alloc[railSecPlans] = min(want[railSecPlans], capP)
+		rem -= alloc[railSecPlans]
 	}
-	for _, i := range []int{0, 1, 2} {
+	for _, i := range []int{railSecWorkspaces, railSecPlans, railSecAgents} {
 		if rem <= 0 {
 			break
 		}
@@ -936,6 +1182,37 @@ func (r *RailModel) allocateSectionHeights(bodyHeight int) [3]int {
 		}
 	}
 	return alloc
+}
+
+// splitWorkspacesViewport splits the WORKSPACES body budget between the pinned
+// `open` virtual workspace row (at the top), its 1-row hairline separator, and
+// the scrolling real workspaces list below it. Real workspaces keep a minimum
+// of 6 rows while keeping the pinned `open` row visible whenever any budget exists.
+func (r *RailModel) splitWorkspacesViewport(wsAllocH int) (scrollAlloc, pinnedAlloc int) {
+	ws := r.sections[railSecWorkspaces]
+	pinnedWant := 0
+	if r.openHeaderIdx >= 0 && r.openHeaderIdx < r.wsScrollStart {
+		pinnedWant = r.wsScrollStart - r.openHeaderIdx
+	}
+	scrollWant := max(0, ws.bodyEnd-r.wsScrollStart)
+	if wsAllocH <= 0 {
+		return 0, 0
+	}
+	if pinnedWant == 0 {
+		return min(scrollWant, wsAllocH), 0
+	}
+	sepRows := 0
+	if scrollWant > 0 && wsAllocH >= 2 {
+		sepRows = 1
+	}
+	minScroll := min(scrollWant, minWorkspacesScrollRows)
+	if minScroll > wsAllocH-1-sepRows {
+		minScroll = max(0, wsAllocH-1-sepRows)
+	}
+	availPinned := wsAllocH - minScroll - sepRows
+	pinnedAlloc = min(pinnedWant, availPinned)
+	scrollAlloc = min(scrollWant, wsAllocH-pinnedAlloc-sepRows)
+	return scrollAlloc, pinnedAlloc
 }
 
 func (r *RailModel) buildCacheKey(store *Store, pal *theme.Palette, width, height int, focused, drawer bool, now time.Time) railCacheKey {
@@ -950,8 +1227,9 @@ func (r *RailModel) buildCacheKey(store *Store, pal *theme.Palette, width, heigh
 	plans := store.RailPlans()
 	liveAgents := store.LiveSubagentCount()
 	attIn, attRun, attUnread := store.AttentionCounts()
+	wsHasRun := store.WorkspaceHasRunning(store.WorkspaceByID(store.ExpandedWorkspaceID))
 	var runningSec int64
-	if attRun > 0 || liveAgents > 0 {
+	if attIn > 0 || attRun > 0 || wsHasRun || liveAgents > 0 {
 		runningSec = now.Unix()
 	}
 	return railCacheKey{
@@ -961,10 +1239,15 @@ func (r *RailModel) buildCacheKey(store *Store, pal *theme.Palette, width, heigh
 		drawer:           drawer,
 		themeRev:         themeRev,
 		syncRev:          r.syncRev,
+		openRev:          store.openRev,
+		hasOpen:          r.openHeaderIdx >= 0,
+		openExpanded:     store.OpenRowExpanded,
+		showAllOpen:      store.ShowAllOpen,
 		cursor:           r.cursor,
-		scroll0:          r.sections[0].scroll,
-		scroll1:          r.sections[1].scroll,
-		scroll2:          r.sections[2].scroll,
+		scrollWS:         r.sections[railSecWorkspaces].scroll,
+		scrollOpen:       r.openScroll,
+		scrollPlans:      r.sections[railSecPlans].scroll,
+		scrollAgents:     r.sections[railSecAgents].scroll,
 		plusSelectedOnly: r.plusSelectedOnly,
 		activePlanID:     r.activePlanID,
 		activeAgentID:    r.activeAgentID,
@@ -993,8 +1276,8 @@ func (r *RailModel) buildCacheKey(store *Store, pal *theme.Palette, width, heigh
 }
 
 // ViewLines renders the rail as exactly height single-line rows of width cells.
-// WORKSPACES, PLANS, and AGENTS headers are always visible; each section's body
-// scrolls independently within its allocated height budget.
+// WORKSPACES (with pinned `open` at its bottom when non-empty), PLANS, and
+// AGENTS headers are always visible; each section's body scrolls independently.
 func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height int, focused bool, drawer bool, now time.Time) []string {
 	if width <= 0 || height <= 0 {
 		return nil
@@ -1037,7 +1320,12 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 	alloc := r.allocateSectionHeights(bodyHeight)
 	for i := range r.sections {
 		r.sections[i].allocH = alloc[i]
+		r.sections[i].startY = -1
+		r.sections[i].endY = -1
 	}
+	r.wsScrollAllocH, r.openAllocH = r.splitWorkspacesViewport(alloc[railSecWorkspaces])
+	r.wsScrollStartY, r.wsScrollEndY = -1, -1
+	r.openStartY, r.openEndY = -1, -1
 	r.clampScrollAllocated()
 
 	for secIdx := range r.sections {
@@ -1049,6 +1337,41 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 		if s.headerIdx >= 0 && s.headerIdx < len(r.items) {
 			appendRow(r.renderRow(s.headerIdx, r.items[s.headerIdx], store, pal, width, focused, now), s.headerIdx)
 		}
+		if secIdx == railSecWorkspaces {
+			scrollLen := max(0, s.bodyEnd-r.wsScrollStart)
+			if r.openHeaderIdx >= 0 && r.openAllocH > 0 && r.openHeaderIdx < len(r.items) {
+				r.openStartY = len(out)
+				appendRow(r.renderRow(r.openHeaderIdx, r.items[r.openHeaderIdx], store, pal, width, focused, now), r.openHeaderIdx)
+				openBodyStart := r.openHeaderIdx + 1
+				openBodyLen := max(0, r.wsScrollStart-openBodyStart)
+				visOpen := min(max(0, r.openAllocH-1), openBodyLen)
+				for row := 0; row < visOpen; row++ {
+					idx := openBodyStart + r.openScroll + row
+					if idx >= r.wsScrollStart || idx >= len(r.items) {
+						break
+					}
+					appendRow(r.renderRow(idx, r.items[idx], store, pal, width, focused, now), idx)
+				}
+				r.openEndY = len(out)
+				if scrollLen > 0 && s.allocH >= 2 {
+					appendRow(divider, -1)
+				}
+			}
+
+			r.wsScrollStartY = len(out)
+			visScroll := min(r.wsScrollAllocH, scrollLen)
+			for row := 0; row < visScroll; row++ {
+				idx := r.wsScrollStart + s.scroll + row
+				if idx >= s.bodyEnd || idx >= len(r.items) {
+					break
+				}
+				appendRow(r.renderRow(idx, r.items[idx], store, pal, width, focused, now), idx)
+			}
+			r.wsScrollEndY = len(out)
+			s.endY = len(out)
+			continue
+		}
+
 		bodyLen := max(0, s.bodyEnd-s.bodyStart)
 		vis := min(s.allocH, bodyLen)
 		for row := 0; row < vis; row++ {
@@ -1078,12 +1401,36 @@ func (r *RailModel) clampScroll(bodyHeight int) {
 		for i := range r.sections {
 			r.sections[i].allocH = alloc[i]
 		}
+		r.wsScrollAllocH, r.openAllocH = r.splitWorkspacesViewport(alloc[railSecWorkspaces])
 	}
 	r.clampScrollAllocated()
 }
 
 func (r *RailModel) clampScrollAllocated() {
-	for i := range r.sections {
+	ws := &r.sections[railSecWorkspaces]
+	wsScrollLen := max(0, ws.bodyEnd-r.wsScrollStart)
+	if r.wsScrollAllocH <= 0 || wsScrollLen <= r.wsScrollAllocH {
+		ws.scroll = 0
+	} else {
+		maxScroll := max(0, wsScrollLen-r.wsScrollAllocH)
+		ws.scroll = max(0, min(ws.scroll, maxScroll))
+	}
+	r.scroll = ws.scroll
+
+	if r.openHeaderIdx >= 0 {
+		openBodyLen := max(0, r.wsScrollStart-(r.openHeaderIdx+1))
+		openBodyAlloc := max(0, r.openAllocH-1)
+		if openBodyAlloc <= 0 || openBodyLen <= openBodyAlloc {
+			r.openScroll = 0
+		} else {
+			maxScroll := max(0, openBodyLen-openBodyAlloc)
+			r.openScroll = max(0, min(r.openScroll, maxScroll))
+		}
+	} else {
+		r.openScroll = 0
+	}
+
+	for i := railSecPlans; i < railSectionCount; i++ {
 		s := &r.sections[i]
 		bodyLen := max(0, s.bodyEnd-s.bodyStart)
 		if s.allocH <= 0 || bodyLen <= s.allocH {
@@ -1093,7 +1440,6 @@ func (r *RailModel) clampScrollAllocated() {
 		maxScroll := max(0, bodyLen-s.allocH)
 		s.scroll = max(0, min(s.scroll, maxScroll))
 	}
-	r.scroll = r.sections[0].scroll
 }
 
 func (r *RailModel) ensureVisible(bodyHeight int) {
@@ -1102,10 +1448,32 @@ func (r *RailModel) ensureVisible(bodyHeight int) {
 		for i := range r.sections {
 			r.sections[i].allocH = alloc[i]
 		}
+		r.wsScrollAllocH, r.openAllocH = r.splitWorkspacesViewport(alloc[railSecWorkspaces])
 	}
 	if secIdx := r.sectionForItem(r.cursor); secIdx >= 0 {
 		s := &r.sections[secIdx]
-		if r.cursor >= s.bodyStart && r.cursor < s.bodyEnd && s.allocH > 0 {
+		if secIdx == railSecWorkspaces {
+			if r.cursor >= r.wsScrollStart && r.cursor < s.bodyEnd && r.wsScrollAllocH > 0 {
+				rel := r.cursor - r.wsScrollStart
+				if rel < s.scroll {
+					s.scroll = rel
+				}
+				if rel >= s.scroll+r.wsScrollAllocH {
+					s.scroll = rel - r.wsScrollAllocH + 1
+				}
+			} else if r.openHeaderIdx >= 0 && r.cursor > r.openHeaderIdx && r.cursor < r.wsScrollStart {
+				openBodyAlloc := max(0, r.openAllocH-1)
+				if openBodyAlloc > 0 {
+					rel := r.cursor - (r.openHeaderIdx + 1)
+					if rel < r.openScroll {
+						r.openScroll = rel
+					}
+					if rel >= r.openScroll+openBodyAlloc {
+						r.openScroll = rel - openBodyAlloc + 1
+					}
+				}
+			}
+		} else if r.cursor >= s.bodyStart && r.cursor < s.bodyEnd && s.allocH > 0 {
 			rel := r.cursor - s.bodyStart
 			if rel < s.scroll {
 				s.scroll = rel
@@ -1142,10 +1510,83 @@ func (r *RailModel) renderBrand(store *Store, pal *theme.Palette, width int, dra
 	return joinLeftRight(left, right, width)
 }
 
+func renderOpenCollapsedSummary(store *Store, pal *theme.Palette) string {
+	input, running, unread := store.AttentionCounts()
+	var parts []string
+	if running > 0 {
+		parts = append(parts, pal.Ink(theme.RoleWarning, fmt.Sprintf("◐%d", running)))
+	}
+	if input > 0 {
+		parts = append(parts, pal.Ink(theme.RoleWarning, fmt.Sprintf("⏎%d", input)))
+	}
+	if unread > 0 {
+		parts = append(parts, pal.Ink(theme.RoleSuccess, fmt.Sprintf("✓%d", unread)))
+	}
+	return strings.Join(parts, " ")
+}
+
 func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Palette, width int, focused bool, now time.Time) string {
 	isSelected := focused && idx == r.cursor
 
 	switch it.kind {
+	case railOpenHeader:
+		expanded := store.OpenRowExpanded || strings.TrimSpace(r.filterQuery) != ""
+		arrow := "▾"
+		if !expanded {
+			arrow = "▸"
+		}
+		var right string
+		if expanded {
+			right = pal.Ink(theme.RoleQuiet, strconv.Itoa(it.hiddenCount)) + " "
+		} else if summary := renderOpenCollapsedSummary(store, pal); summary != "" {
+			right = summary + " "
+		}
+		left := " " + pal.Ink(theme.RoleQuiet, arrow) + " " + pal.Ink(theme.RoleStrong, "open")
+		row := joinLeftRight(left, right, width)
+		if isSelected {
+			return pal.PaintSelectedRow(row, true)
+		}
+		return pal.PaintRailSurface(row)
+
+	case railOpenRow:
+		isActive := it.isCurrent && r.activePlanID == "" && !r.activeAgentID.Valid()
+		glyph := openRowGlyph(it.attention, pal)
+
+		var right string
+		switch it.attention {
+		case AttentionInput, AttentionRunning:
+			if d := store.ThreadAttentionElapsed(it.threadID, it.attention, now); d >= time.Second {
+				right = pal.Ink(theme.RoleQuiet, FormatShortElapsed(d)) + " "
+			}
+		case AttentionUnread:
+			right = pal.Ink(theme.RoleQuiet, "new") + " "
+		}
+
+		prefix := "   "
+		if isActive && !pal.Fills {
+			prefix = " " + pal.Ink(theme.RoleAccent, "›") + " "
+		}
+		rightW := text.Width(right)
+		labelRoom := max(1, width-6-rightW)
+		label := formatOpenLabel(it.workspaceName, it.label, isActive, labelRoom, pal)
+		row := joinLeftRight(prefix+glyph+" "+label, right, width)
+		switch {
+		case isSelected:
+			return pal.PaintSelectedRow(row, true)
+		case isActive:
+			return pal.PaintSelectedRow(row, false)
+		default:
+			return pal.PaintRailSurface(row)
+		}
+
+	case railMoreOpenRow:
+		label := text.Truncate(it.label, max(1, width-5))
+		row := text.Fit("   "+pal.Ink(theme.RoleQuiet, label), width)
+		if isSelected {
+			return pal.PaintSelectedRow(row, true)
+		}
+		return pal.PaintRailSurface(row)
+
 	case railSubheader:
 		return text.Fit("   "+pal.Ink(theme.RoleQuiet, text.Truncate(it.label, max(1, width-4))), width)
 
@@ -1163,7 +1604,6 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 		return row
 
 	case railWorkspaceRow:
-		ws := store.WorkspaceByID(it.workspaceID)
 		expanded := it.workspaceID == store.ExpandedWorkspaceID
 
 		var right string
@@ -1180,22 +1620,27 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 			if len(parts) > 0 {
 				right = strings.Join(parts, " ") + " "
 			}
-		} else {
-			if badge := workspaceAttentionBadge(store, ws, pal, now); badge != "" {
-				right = badge + " "
-			} else if isSelected && !r.plusSelectedOnly {
-				right = pal.Ink(theme.RoleAccent, "+") + " "
-			}
+		} else if isSelected && !r.plusSelectedOnly {
+			right = pal.Ink(theme.RoleAccent, "+") + " "
 		}
 
+		hasAttention := store.WorkspaceHasAttention(it.workspaceID)
+		dotReserve := 0
+		if hasAttention {
+			dotReserve = 2 // " ·"
+		}
 		rightW := text.Width(right)
-		nameRoom := max(1, width-rightW-4)
+		nameRoom := max(1, width-rightW-4-dotReserve)
 		name := text.Truncate(text.OneLine(it.label), nameRoom)
+		dot := ""
+		if hasAttention {
+			dot = " " + pal.Ink(theme.RoleQuiet, "·")
+		}
 		var left string
 		if expanded {
-			left = " " + pal.Ink(theme.RoleQuiet, "▾") + " " + pal.Ink(theme.RoleStrong, name)
+			left = " " + pal.Ink(theme.RoleQuiet, "▾") + " " + pal.Ink(theme.RoleStrong, name) + dot
 		} else {
-			left = " " + pal.Ink(theme.RoleQuiet, "▸") + " " + pal.Ink(theme.RoleQuiet, name)
+			left = " " + pal.Ink(theme.RoleQuiet, "▸") + " " + pal.Ink(theme.RoleQuiet, name) + dot
 		}
 		row := joinLeftRight(left, right, width)
 		if isSelected {
@@ -1387,21 +1832,47 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 	return text.Spaces(width)
 }
 
-func workspaceAttentionBadge(store *Store, ws *Workspace, pal *theme.Palette, now time.Time) string {
-	att, elapsed := store.WorkspaceAttention(ws, now)
+func openRowGlyph(att AttentionKind, pal *theme.Palette) string {
 	switch att {
 	case AttentionInput:
-		return pal.Ink(theme.RoleWarning, "⏎ input")
+		return pal.Ink(theme.RoleWarning, "⏎")
 	case AttentionRunning:
-		if elapsed >= time.Second {
-			return pal.Ink(theme.RoleWarning, "◐ "+FormatShortElapsed(elapsed))
-		}
 		return pal.Ink(theme.RoleWarning, "◐")
 	case AttentionUnread:
-		return pal.Ink(theme.RoleSuccess, "✓ new")
+		return pal.Ink(theme.RoleSuccess, "✓")
 	default:
-		return ""
+		return " " // no glyph if idle
 	}
+}
+
+// formatOpenLabel formats "<workspace>:<thread>" within avail cells, styling
+// the workspace prefix in Dim (RoleQuiet) and thread title in Secondary
+// (RoleNormal) or Primary (RoleStrong) for the current thread.
+func formatOpenLabel(wsName, title string, isCurrent bool, avail int, pal *theme.Palette) string {
+	titleRole := theme.RoleNormal
+	if isCurrent {
+		titleRole = theme.RoleStrong
+	}
+	ws := text.OneLine(wsName)
+	th := text.OneLine(title)
+	if ws == "" || avail <= 3 {
+		return pal.Ink(titleRole, text.Truncate(th, max(1, avail)))
+	}
+	wsW := text.Width(ws)
+	thW := text.Width(th)
+	if wsW+1+thW <= avail {
+		return pal.Ink(theme.RoleQuiet, ws+":") + pal.Ink(titleRole, th)
+	}
+	// Preserve at least half the width (up to 6+ cells) for the thread title.
+	minTitle := min(avail-2, max(6, avail/2))
+	maxWS := max(1, avail-1-minTitle)
+	if wsW > maxWS {
+		ws = text.Truncate(ws, maxWS)
+		wsW = text.Width(ws)
+	}
+	titleRoom := max(1, avail-wsW-1)
+	th = text.Truncate(th, titleRoom)
+	return pal.Ink(theme.RoleQuiet, ws+":") + pal.Ink(titleRole, th)
 }
 
 func threadAttentionGlyph(info *ThreadInfo, att AttentionKind, pal *theme.Palette) string {

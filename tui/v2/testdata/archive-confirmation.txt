@@ -1,4 +1,4 @@
- waypoint › 5-second timeout                                    ◐1   tab ▸ rail 
+ waypoint › 5-second timeout                                         tab ▸ rail 
 ────────────────────────────────────────────────────────────────────────────────
   │ Make the fetch timeout configurable without changing the default.           
                                                                                 

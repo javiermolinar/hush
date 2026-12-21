@@ -1,4 +1,4 @@
- hush › code look                        ⏎1 ◐2 ✓1 
+ hush › code look                              ◐1 
 ──────────────────────────────────────────────────
   │ Look at how the review simplifications touch  
   │ workspace trust.                              

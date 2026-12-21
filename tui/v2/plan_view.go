@@ -187,22 +187,22 @@ type PlanViewModel struct {
 	keys PlanKeys
 	help help.Model
 
-	planID          string
-	stepCursor      int
-	stepScroll      int
-	selectedSteps   map[string]bool
-	historyMode     bool
-	historyCursor   int
-	fullDetail      bool
-	detailScroll    int
-	lastThemeRev    uint64
-	fromRailKey     string
-	stepRowMap      []int // maps body-relative Y -> step index (or -1)
-	lastLeftW       int
-	lastBodyH       int
-	tailCache       workerTailCache
-	footerCacheKey  planFooterCacheKey
-	footerCacheVal  string
+	planID           string
+	stepCursor       int
+	stepScroll       int
+	selectedSteps    map[string]bool
+	historyMode      bool
+	historyCursor    int
+	fullDetail       bool
+	detailScroll     int
+	lastThemeRev     uint64
+	fromRailKey      string
+	stepRowMap       []int // maps body-relative Y -> step index (or -1)
+	lastLeftW        int
+	lastBodyH        int
+	tailCache        workerTailCache
+	footerCacheKey   planFooterCacheKey
+	footerCacheVal   string
 	footerCacheValid bool
 }
 

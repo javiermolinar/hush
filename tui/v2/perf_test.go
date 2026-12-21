@@ -431,9 +431,10 @@ func TestRailWheelScrollNotSnappedByStreamingToken(t *testing.T) {
 	m.View()
 
 	// Scroll the WORKSPACES rail down with the mouse wheel while cursor stays near top.
-	m.Update(tea.MouseWheelMsg(tea.Mouse{X: 5, Y: 5, Button: tea.MouseWheelDown}))
-	m.Update(tea.MouseWheelMsg(tea.Mouse{X: 5, Y: 5, Button: tea.MouseWheelDown}))
-	scrolled := m.rail.sections[0].scroll
+	wsY := m.rail.wsScrollStartY
+	m.Update(tea.MouseWheelMsg(tea.Mouse{X: 5, Y: wsY, Button: tea.MouseWheelDown}))
+	m.Update(tea.MouseWheelMsg(tea.Mouse{X: 5, Y: wsY, Button: tea.MouseWheelDown}))
+	scrolled := m.rail.sections[railSecWorkspaces].scroll
 	if scrolled == 0 {
 		t.Fatal("expected mouse wheel to scroll WORKSPACES down")
 	}
@@ -463,8 +464,8 @@ func TestRailWheelScrollNotSnappedByStreamingToken(t *testing.T) {
 		},
 	})
 
-	if m.rail.sections[0].scroll != scrolled {
-		t.Fatalf("expected rail wheel scroll %d preserved across background updates, got %d", scrolled, m.rail.sections[0].scroll)
+	if m.rail.sections[railSecWorkspaces].scroll != scrolled {
+		t.Fatalf("expected rail wheel scroll %d preserved across background updates, got %d", scrolled, m.rail.sections[railSecWorkspaces].scroll)
 	}
 }
 

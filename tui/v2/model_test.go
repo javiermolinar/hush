@@ -570,7 +570,7 @@ func TestLayoutModesAndFrameGeometry(t *testing.T) {
 			w:      50,
 			h:      20,
 			layout: LayoutTiny,
-			want:   []string{"waypoint › 5-second timeout", "◐1", "ctx 31%"},
+			want:   []string{"waypoint › 5-second timeout", "ctx 31%"},
 		},
 	}
 
@@ -793,7 +793,7 @@ func TestRailCapsThreadsStaysCollapsedAndScrollsWithMouse(t *testing.T) {
 	m := New(context.Background(), fb, Options{CWD: "/work/waypoint"})
 	defer m.Close()
 
-	m.Update(tea.WindowSizeMsg{Width: 140, Height: 16})
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 18})
 	m.Update(dirLoadedMsg{seq: m.dirSeq, threads: fb.threads, workspaces: fb.workspaces})
 	m.store.SetActiveThread("10")
 	m.rail.Sync(m.store)
@@ -811,8 +811,8 @@ func TestRailCapsThreadsStaysCollapsedAndScrollsWithMouse(t *testing.T) {
 		t.Fatalf("expected full thread title in header despite long branch:\n%s", plain)
 	}
 
-	// Clicking the expanded waypoint row (row index 3: brand=0, rule=1, WORKSPACES=2, waypoint=3) collapses it.
-	_, cmd := m.Update(tea.MouseClickMsg{X: 4, Y: 3, Button: tea.MouseLeft})
+	// Clicking the expanded waypoint row collapses it.
+	_, cmd := m.Update(tea.MouseClickMsg{X: 4, Y: m.rail.wsScrollStartY, Button: tea.MouseLeft})
 	drainCmds(t, m, cmd, 2)
 	if m.store.ExpandedWorkspaceID != "" {
 		t.Fatalf("expected waypoint collapsed on click, got %q", m.store.ExpandedWorkspaceID)
@@ -1448,7 +1448,21 @@ func TestPhase3AttentionStatesCtrlJKAndConfigOptions(t *testing.T) {
 		m.store.SetActiveThread("1")
 		m.rail.Sync(m.store)
 
-		// Advance clock 4 minutes and transition tempo job from running -> done (finished-unread).
+		// Unselected threads must NOT appear in `open` or strip counts, but their workspaces show dim dots.
+		if in, run, unread := m.store.AttentionCounts(); in != 0 || run != 0 || unread != 0 {
+			t.Fatalf("expected (0, 0, 0) open counts before selecting other threads, got (%d, %d, %d)", in, run, unread)
+		}
+		for _, wsID := range []string{"git:/work/francix/.git", "git:/work/ops/.git", "git:/work/canvas/.git", "git:/work/tempo/.git"} {
+			if !m.store.WorkspaceHasAttention(wsID) {
+				t.Errorf("expected dim dot for unselected workspace with attention: %s", wsID)
+			}
+		}
+
+		// Select threads into this session's `open` working set, then return to "1".
+		for _, id := range []sdk.ID{"3", "7", "5", "4", "1"} {
+			m.store.SetActiveThread(id)
+		}
+		// Advance clock 4 minutes and transition tempo job ("4") from running -> done after user left it.
 		m.now = t0.Add(4 * time.Minute)
 		m.store.ApplyDirectoryWatch(sdk.ThreadDirectoryReport{
 			Revision: 2,
@@ -1465,17 +1479,18 @@ func TestPhase3AttentionStatesCtrlJKAndConfigOptions(t *testing.T) {
 
 		plain := ansi.Strip(m.View().Content)
 		assertFrameGeometry(t, m.View().Content, 140, 30)
-		for _, want := range []string{"⏎ input", "✓ new", "◐ 4m", "⏎ 2 waiting · ctrl+j next"} {
+		// Virtual `open` workspace row shows selected threads with current state glyphs (idle has no glyph).
+		for _, want := range []string{"▾ open", "⏎ francix:ask user", "⏎ ops:failed deploy", "◐ canvas:canvas run", "✓ tempo:tempo job", "hush:code look", "⏎ 2 waiting · ctrl+j next"} {
 			if !strings.Contains(plain, want) {
 				t.Errorf("expected %q in view:\n%s", want, plain)
 			}
 		}
-		// Idle workspace "scratch" must not show any attention badge.
+		// Workspace rows must not show workspace-level attention glyphs or elapsed time (only dim dot).
 		for _, line := range strings.Split(plain, "\n") {
-			if strings.Contains(line, "▸ scratch") {
-				railPart := strings.Split(line, "│")[0]
-				if strings.Contains(railPart, "input") || strings.Contains(railPart, "new") || strings.Contains(railPart, "◐") {
-					t.Errorf("idle workspace should be quiet, got %q", railPart)
+			railPart := strings.Split(line, "│")[0]
+			if strings.Contains(railPart, "▸ francix") || strings.Contains(railPart, "▸ tempo") || strings.Contains(railPart, "▸ canvas") || strings.Contains(railPart, "▸ scratch") {
+				if strings.Contains(railPart, "input") || strings.Contains(railPart, "new") || strings.Contains(railPart, "◐") || strings.Contains(railPart, "⏎") || strings.Contains(railPart, "✓") {
+					t.Errorf("workspace row must not show attention glyph/badge, got %q", railPart)
 				}
 			}
 		}
@@ -1483,8 +1498,8 @@ func TestPhase3AttentionStatesCtrlJKAndConfigOptions(t *testing.T) {
 		// Switching to tempo thread "4" clears its unread state.
 		m.store.SetActiveThread("4")
 		m.rail.Sync(m.store)
-		if m.store.ThreadAttention("4") != AttentionIdle {
-			t.Fatalf("expected viewing unread thread 4 to clear unread state, got %v", m.store.ThreadAttention("4"))
+		if m.store.ThreadOpenAttention("4") != AttentionIdle {
+			t.Fatalf("expected viewing unread thread 4 to clear unread state, got %v", m.store.ThreadOpenAttention("4"))
 		}
 	})
 
@@ -1497,15 +1512,19 @@ func TestPhase3AttentionStatesCtrlJKAndConfigOptions(t *testing.T) {
 		m.now = t0
 		m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
 		m.Update(dirLoadedMsg{seq: m.dirSeq, threads: rows, workspaces: ws})
+		// Open 1, 3, 7 in order, then return to 1.
+		m.store.SetActiveThread("1")
+		m.store.SetActiveThread("3")
+		m.store.SetActiveThread("7")
 		m.store.SetActiveThread("1")
 		m.rail.Sync(m.store)
 
-		// ctrl+j jumps to first input thread ("3" in francix).
+		// ctrl+j cycles through `open` in insertion order: 1 -> 3 -> 7 -> 1.
 		m.Update(tea.KeyPressMsg{Code: 'j', Mod: tea.ModCtrl})
 		if m.store.ActiveThreadID != "3" {
 			t.Fatalf("expected ctrl+j to jump to thread 3, got %q", m.store.ActiveThreadID)
 		}
-		// Second ctrl+j jumps to second input thread ("7" in ops).
+		// Second ctrl+j jumps to next `open` row ("7" in ops).
 		m.Update(tea.KeyPressMsg{Code: 'j', Mod: tea.ModCtrl})
 		if m.store.ActiveThreadID != "7" {
 			t.Fatalf("expected second ctrl+j to jump to thread 7, got %q", m.store.ActiveThreadID)
@@ -1836,6 +1855,9 @@ func TestPhase5NarrowStripDrawerAndTinyMode(t *testing.T) {
 		m := New(context.Background(), fb, opts)
 		m.now = t0
 		m.Update(dirLoadedMsg{seq: m.dirSeq, threads: fb.threads, workspaces: fb.workspaces})
+		// Open 4 (parked), 5 (will finish after user leaves), and 3 (running, current) in this session.
+		m.store.SetActiveThread("4")
+		m.store.SetActiveThread("5")
 		m.store.SetActiveThread("3")
 		m.store.MarkUnread("5")
 		st := fb.states["3"]

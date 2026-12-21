@@ -1,4 +1,4 @@
- hush › code look                                         ⏎1 ◐2 ✓1   tab ▸ rail 
+ hush › code look                                               ◐1   tab ▸ rail 
  ◐ Apply review simplifications to workspace trust, plan tools … 7/8  ↳ 1 agent 
 ────────────────────────────────────────────────────────────────────────────────
   │ Look at how the review simplifications touch workspace trust.               

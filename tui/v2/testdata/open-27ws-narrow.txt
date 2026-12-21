@@ -1,0 +1,24 @@
+ sdk-go › replica apply                                   ⏎1 ◐1 ✓1   tab ▸ rail 
+ ◐ Apply review simplifications to workspace trust, plan tools and coding… 7/8  
+────────────────────────────────────────────────────────────────────────────────
+  │ Check why replica apply allocates extra slices on patch.                    
+                                                                                
+  The slice reallocation happens when ApplyPatch grows entries without pre-     
+  sizing.                                                                       
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+ ⏎ 1 waiting · ctrl+j next ────────────── claude-opus-4 max  ctx 31%  ±1 +12 -4 
+ you › Message…                                                                 

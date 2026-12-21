@@ -1,20 +1,20 @@
  HUSH             ● up 4m │ code look · hush · ⌥ main                                                    ctx ▰▰▱▱▱ 31% · 38.3M tok / $25.12 
 ──────────────────────────│─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
  ▾ WORKSPACES           5 │  │ Look at how the review simplifications touch workspace trust.                                                
- ▾ hush              ±2 + │                                                                                                                 
- › ◐ code look            │  Waiting on the reviewer before changing anything.                                                              
-   ✓ install runta-dev    │                                                                                                                 
- ▸ francix        ⏎ input │  ── go ─ copy ───────────────────────────                                                                       
- ▸ tempo            ✓ new │    func VerifyGrant(cwd string) bool {                                                                          
- ▸ canvas            ◐ 4m │     return cwd != ""                                                                                            
- ▸ scratch                │    }                                                                                                            
-──────────────────────────│  ────────────────────────────────────────                                                                       
+ ▾ open                 1 │                                                                                                                 
+ › ◐ hush:code look    4m │  Waiting on the reviewer before changing anything.                                                              
+──────────────────────────│                                                                                                                 
+ ▾ hush ·            ±2 + │  ── go ─ copy ───────────────────────────                                                                       
+ › ◐ code look            │    func VerifyGrant(cwd string) bool {                                                                          
+   ✓ install runta-dev    │     return cwd != ""                                                                                            
+ ▸ francix ·              │    }                                                                                                            
+ ▸ tempo ·                │  ────────────────────────────────────────                                                                       
+ ▸ canvas ·               │                                                                                                                 
+ ▸ scratch                │                                                                                                                 
+──────────────────────────│                                                                                                                 
  ▸ PLANS     ◐ 2 · 9 open │                                                                                                                 
 ──────────────────────────│                                                                                                                 
  ▸ AGENTS             ◐ 1 │                                                                                                                 
-                          │                                                                                                                 
-                          │                                                                                                                 
-                          │                                                                                                                 
                           │                                                                                                                 
                           │                                                                                                                 
                           │                                                                                                                 

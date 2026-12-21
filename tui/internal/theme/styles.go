@@ -25,6 +25,15 @@ func (p *Palette) PaintSelectedRow(row string, focused bool) string {
 	return row
 }
 
+// PaintRailSurface paints a full-width rail group row on the rail-surface
+// tint (one step lighter on dark themes, subtle tinted equivalent on light).
+func (p *Palette) PaintRailSurface(row string) string {
+	if p == nil || p.RailSurfaceInk == "" {
+		return row
+	}
+	return Surface(row, p.RailSurfaceInk)
+}
+
 // HelpStyles returns Bubbles help.Styles derived from the active Palette.
 // All keys use one uniform normal/control foreground weight, while descriptions,
 // separators, and ellipsis render in the dimmer quiet role.

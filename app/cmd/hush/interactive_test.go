@@ -52,14 +52,23 @@ func TestLocalWorkspaceTrustOnlyOnManagedHushHost(t *testing.T) {
 		if opt := workspaceTrustOptions(o); opt == nil || opt.Review != nil {
 			t.Fatal("attached client should get instructions, not a trust helper")
 		}
+		if opt := workspaceTrustOptionsV2(o); opt == nil || opt.Review != nil {
+			t.Fatal("v2 attached client should get instructions, not a trust helper")
+		}
 	}
 	o := headless.InteractiveOptions{}
 	if opt := workspaceTrustOptions(o); opt == nil || opt.Review == nil {
 		t.Fatal("no host-local trust helper")
 	}
+	if opt := workspaceTrustOptionsV2(o); opt == nil || opt.Review == nil {
+		t.Fatal("v2 has no host-local trust helper")
+	}
 	t.Setenv("HUSH_SOCKET", "/remote.sock")
 	if opt := workspaceTrustOptions(o); opt == nil || opt.Review != nil {
 		t.Fatal("explicit environment socket allowed a local grant")
+	}
+	if opt := workspaceTrustOptionsV2(o); opt == nil || opt.Review != nil {
+		t.Fatal("v2 explicit environment socket allowed a local grant")
 	}
 }
 

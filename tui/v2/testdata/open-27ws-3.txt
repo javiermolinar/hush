@@ -1,0 +1,30 @@
+ HUSH            ● up 18m │ replica apply · sdk-go · ⌥ main                                              ctx ▰▰▱▱▱ 31% · 184.0k tok / $1.42 
+──────────────────────────│─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ▾ WORKSPACES          27 │  │ Check why replica apply allocates extra slices on patch.                                                     
+ ▾ open                 3 │                                                                                                                 
+   ◐ hush:code look    5m │  The slice reallocation happens when ApplyPatch grows entries without pre-sizing.                               
+   ✓ loki:logql pars… new │                                                                                                                 
+ ›   sdk-go:replica apply │                                                                                                                 
+──────────────────────────│                                                                                                                 
+ ▸ hush ·                 │                                                                                                                 
+ ▸ tempo ·                │                                                                                                                 
+ ▸ grafana                │                                                                                                                 
+ ▸ mimir                  │                                                                                                                 
+ ▸ loki ·                 │                                                                                                                 
+ ▸ alloy                  │                                                                                                                 
+ ▸ beyla                  │                                                                                                                 
+ ▸ pyroscope              │                                                                                                                 
+ ▸ k6                     │                                                                                                                 
+ ▸ canvas ·               │                                                                                                                 
+ ▸ francix ·              │                                                                                                                 
+ ▸ waypoint               │                                                                                                                 
+ ▸ rex                    │                                                                                                                 
+ ▸ lumbrera               │                                                                                                                 
+ ▸ hunk                   │                                                                                                                 
+ ▸ ketch                  │                                                                                                                 
+ ▸ scratch                │                                                                                                                 
+ ▸ infra ·                │                                                                                                                 
+──────────────────────────│                                                                                                                 
+ ▸ PLANS     ◐ 2 · 9 open │                                                                                                                 
+──────────────────────────│───────────────────────────────────────────────────────────────────────────── claude-opus-4 max  ± 1 file +12 -4 
+ ▸ AGENTS                 │ you › Message…                                                                                                  

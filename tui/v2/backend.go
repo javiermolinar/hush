@@ -224,6 +224,11 @@ type ExpandWorkspaceMsg struct {
 type ToggleShowAllThreadsMsg struct {
 	WorkspaceID string
 }
+type ToggleOpenRowMsg struct{}
+type ToggleShowAllOpenMsg struct{}
+type DismissOpenThreadMsg struct {
+	ThreadID sdk.ID
+}
 type ToggleWorkspacesSectionMsg struct{}
 type TogglePlansSectionMsg struct{}
 type ToggleAgentsSectionMsg struct{}

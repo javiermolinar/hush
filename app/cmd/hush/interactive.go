@@ -106,11 +106,12 @@ func runInteractive(ctx context.Context, o headless.InteractiveOptions) error {
 	}
 	if o.V2 {
 		m := tuiv2.New(ctx, client, tuiv2.Options{
-			ThreadID:  o.Thread,
-			CWD:       cwd,
-			ThemeName: o.Theme,
-			Fills:     tuiv2.FillMode(o.Fills),
-			ImageMode: o.Images,
+			ThreadID:       o.Thread,
+			CWD:            cwd,
+			ThemeName:      o.Theme,
+			Fills:          tuiv2.FillMode(o.Fills),
+			ImageMode:      o.Images,
+			WorkspaceTrust: workspaceTrustOptionsV2(o),
 		})
 		err = m.Run()
 		if err == nil && o.Socket == "" && os.Getenv("HUSH_SOCKET") == "" {

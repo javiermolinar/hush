@@ -1,0 +1,34 @@
+ HUSH            ● up 18m │ replica apply · sdk-go · ⌥ main                                              ctx ▰▰▱▱▱ 31% · 184.0k tok / $1.42 
+──────────────────────────│─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ▾ WORKSPACES          27 │  │ Check why replica apply allocates extra slices on patch.                                                     
+ ▾ open                 9 │                                                                                                                 
+   ◐ hush:code look    5m │  The slice reallocation happens when ApplyPatch grows entries without pre-sizing.                               
+   ⏎ francix:ask user  6m │                                                                                                                 
+   ✓ loki:logql pars… new │                                                                                                                 
+   ◐ canvas:renderer … 3m │                                                                                                                 
+   ◐ tempo:trace quer… 1m │                                                                                                                 
+   ⏎ infra:approve ro… 2m │                                                                                                                 
+     waypoint:timeout re… │                                                                                                                 
+     scratch:scratch not… │                                                                                                                 
+ ›   sdk-go:replica apply │                                                                                                                 
+   show fewer             │                                                                                                                 
+──────────────────────────│                                                                                                                 
+ ▸ hush ·                 │                                                                                                                 
+ ▸ tempo ·                │                                                                                                                 
+ ▸ grafana                │                                                                                                                 
+ ▸ mimir                  │                                                                                                                 
+ ▸ loki ·                 │                                                                                                                 
+ ▸ alloy                  │                                                                                                                 
+ ▸ beyla                  │                                                                                                                 
+ ▸ pyroscope              │                                                                                                                 
+ ▸ k6                     │                                                                                                                 
+ ▸ canvas ·               │                                                                                                                 
+ ▸ francix ·              │                                                                                                                 
+ ▸ waypoint               │                                                                                                                 
+ ▸ rex                    │                                                                                                                 
+ ▸ lumbrera               │                                                                                                                 
+ ▸ hunk                   │                                                                                                                 
+──────────────────────────│ ⏎ 2 waiting · ctrl+j next ────────────────────────────────────────────────── claude-opus-4 max  ± 1 file +12 -4 
+ ▸ PLANS     ◐ 2 · 9 open │ you › Message…                                                                                                  
+──────────────────────────│─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ▸ AGENTS                 │ ↑↓ move · ←→ fold · ↵ open · esc close · +/n new · / filter · ? keys                                            

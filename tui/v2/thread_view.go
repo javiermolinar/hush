@@ -92,6 +92,7 @@ type mainPaneCacheKey struct {
 	diffFiles       int
 	diffAdded       int64
 	diffRemoved     int64
+	diffNeedsTrust  bool
 	branch          string
 	ctxKnown        bool
 	ctxEst          bool
@@ -1675,6 +1676,7 @@ func (tv *ThreadViewModel) buildMainCacheKey(store *Store, pal *theme.Palette, f
 		diffFiles:       files,
 		diffAdded:       added,
 		diffRemoved:     removed,
+		diffNeedsTrust:  sdk.GitDiffNeedsTrust(store.GitDiffErr),
 		branch:          store.ActiveBranchName(),
 		ctxKnown:        ctx.Known,
 		ctxEst:          ctx.Estimated,
@@ -2117,6 +2119,8 @@ func (tv *ThreadViewModel) renderStatusRule(store *Store, pal *theme.Palette, no
 			diff += " " + pal.Ink(theme.RoleSuccess, fmt.Sprintf("+%d", added)) + " " + pal.Ink(theme.RoleError, fmt.Sprintf("-%d", removed))
 		}
 		segs = append(segs, rightSegment{text: diff, action: "diff"})
+	} else if sdk.GitDiffNeedsTrust(store.GitDiffErr) {
+		segs = append(segs, rightSegment{text: pal.Ink(theme.RoleWarning, "± needs trust"), action: "trust"})
 	}
 	rightParts := make([]string, len(segs))
 	for i, s := range segs {

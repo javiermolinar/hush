@@ -24,6 +24,7 @@ const (
 	OverlayDiff
 	OverlayThemePicker
 	OverlayThreadArchive
+	OverlayWorkspaceTrust
 )
 
 type themePreview struct {
@@ -49,6 +50,7 @@ var defaultPaletteActions = []paletteAction{
 	{id: "theme", slash: "/theme", aliases: []string{"/themes"}, title: "Themes & surface fills", keys: "ctrl+x i h"},
 	{id: "agents", slash: "/agents", aliases: []string{"/subagents"}, title: "Toggle agents rail section", keys: "ctrl+x i g"},
 	{id: "usage", slash: "/usage", title: "Show token usage & spend", keys: "ctrl+x i u"},
+	{id: "trust", slash: "/trust", title: "Workspace trust", keys: "ctrl+x i t"},
 	{id: "new", slash: "/new", title: "New thread in focused workspace", keys: "ctrl+n"},
 	{id: "archive", slash: "/archive", title: "Archive or unarchive current thread", keys: "ctrl+x v"},
 	{id: "details", slash: "/details", aliases: []string{"/reasoning"}, title: "Toggle thinking & tool details", keys: "ctrl+o"},
@@ -118,6 +120,8 @@ type OverlayModel struct {
 	archiveVisible bool
 	archiveNote    string
 
+	trust workspaceTrustState
+
 	// Model & settings state
 	catalog        *sdk.ModelCatalog
 	catalogLoading bool
@@ -178,6 +182,8 @@ func (o *OverlayModel) Close() {
 	o.archive = threadArchiveRequest{}
 	o.archiveVisible = false
 	o.archiveNote = ""
+	o.cancelTrust()
+	o.trust = workspaceTrustState{}
 }
 
 func (o *OverlayModel) OpenPalette() {
@@ -1141,6 +1147,9 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 
 	case OverlayThreadArchive:
 		title, rightMeta, footer, body = o.archivePanelContent(store, pal, width, height)
+
+	case OverlayWorkspaceTrust:
+		title, rightMeta, footer, body = o.workspaceTrustPanelContent(pal, width, height)
 
 	case OverlayThemePicker:
 		title = "Themes"
