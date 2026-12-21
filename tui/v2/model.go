@@ -9,10 +9,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/term"
 	"github.com/javiermolinar/hush/sdk"
 	"github.com/javiermolinar/hush/tui/internal/imgrender"
 	"github.com/javiermolinar/hush/tui/internal/text"
@@ -126,7 +128,19 @@ type Model struct {
 	detailsOverridden bool   // true after explicit Ctrl+O so /config load does not reset it
 	useKittyImages    bool
 	nextKittyID       int
+	kittyResizeGen    uint64
+	tickGen           uint64
+	tickFast          bool
 	now               time.Time
+
+	// Progressive directory pagination accumulator for current dirSeq.
+	dirAccRows []sdk.ThreadDirectoryRow
+	dirAccWS   []*sdk.ThreadWorkspace
+
+	// Cached dimmed background rows for the narrow-mode rail drawer.
+	dimCacheKey  compactDimCacheKey
+	dimCacheRows []string
+	dimCacheOK   bool
 
 	nextToken         uint64
 	dirSeq            uint64
@@ -214,12 +228,85 @@ func (m *Model) Close() {
 	}
 }
 
+type compactDimCacheKey struct {
+	mainRev  uint64
+	mainMode MainMode
+	overlay  OverlayKind
+	width    int
+	height   int
+	drawerW  int
+	railH    int
+	themeRev uint64
+}
+
+func v2EventFilter(_ tea.Model, msg tea.Msg) tea.Msg {
+	switch msg.(type) {
+	case tea.MouseMotionMsg, tea.MouseReleaseMsg:
+		// v2 handles clicks and wheel scrolling only; drop motion and release
+		// events before Update/View so idle pointer movement costs zero frames.
+		return nil
+	default:
+		return msg
+	}
+}
+
+// ProgramOptions applies v2's 120 fps frame cap, lifecycle context, and event filter.
+func (m *Model) ProgramOptions() []tea.ProgramOption {
+	return []tea.ProgramOption{
+		tea.WithContext(m.ctx),
+		tea.WithFPS(120),
+		tea.WithFilter(v2EventFilter),
+	}
+}
+
 // Run executes the interactive Bubble Tea v2 program until exit.
-func (m *Model) Run() error {
+func (m *Model) Run(options ...tea.ProgramOption) error {
 	defer m.Close()
-	p := tea.NewProgram(m)
+	fd := os.Stdout.Fd()
+	ownsTTY := len(options) == 0 && term.IsTerminal(fd)
+	if ownsTTY {
+		if w, h, err := term.GetSize(fd); err == nil && w > 0 && h > 0 {
+			m.width, m.height = w, h
+			m.applySize()
+		}
+	}
+	opts := append([]tea.ProgramOption(nil), m.ProgramOptions()...)
+	var size atomic.Pointer[tea.WindowSizeMsg]
+	if ownsTTY {
+		opts = append(opts, tea.WithFilter(func(model tea.Model, msg tea.Msg) tea.Msg {
+			if v, ok := msg.(tea.WindowSizeMsg); ok {
+				size.Store(&v)
+			}
+			return v2EventFilter(model, msg)
+		}))
+	}
+	opts = append(opts, options...)
+	p := tea.NewProgram(m, opts...)
+	if ownsTTY {
+		go watchTerminalSize(m.ctx, fd, &size, p.Send)
+	}
 	_, err := p.Run()
 	return err
+}
+
+func watchTerminalSize(ctx context.Context, fd uintptr, size *atomic.Pointer[tea.WindowSizeMsg], send func(tea.Msg)) {
+	tick := time.NewTicker(250 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			w, h, err := term.GetSize(fd)
+			if err != nil || w <= 0 || h <= 0 {
+				continue
+			}
+			current := tea.WindowSizeMsg{Width: w, Height: h}
+			if last := size.Load(); last == nil || *last != current {
+				send(current)
+			}
+		}
+	}
 }
 
 func (m *Model) Layout() LayoutMode   { return m.layout }
@@ -251,7 +338,7 @@ func (m *Model) Init() tea.Cmd {
 		m.helloCmd(),
 		m.loadDirectoryCmd(),
 		m.startIntroWatch(sdk.IntroScope{CWD: m.opts.CWD}),
-		tickEverySecond(),
+		m.scheduleNextTick(),
 		dirRefreshEvery(),
 	}
 	if m.opts.CWD != "" {
@@ -265,12 +352,47 @@ func (m *Model) Init() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-func tickEverySecond() tea.Cmd {
-	return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tickMsg{now: t} })
+func (m *Model) needsFastTick() bool {
+	if m.store.IsRunning() || m.store.LiveSubagentCount() > 0 {
+		return true
+	}
+	if _, running, _ := m.store.AttentionCounts(); running > 0 {
+		return true
+	}
+	if !m.threadView.stopArmedAt.IsZero() && m.now.Sub(m.threadView.stopArmedAt) <= stopConfirmSpan {
+		return true
+	}
+	if m.store.Connected && !m.store.StartedAt.IsZero() && m.now.After(m.store.StartedAt) && m.now.Sub(m.store.StartedAt) < time.Minute {
+		return true
+	}
+	return false
+}
+
+func (m *Model) scheduleNextTick() tea.Cmd {
+	m.tickGen++
+	gen := m.tickGen
+	if m.needsFastTick() {
+		m.tickFast = true
+		return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tickMsg{gen: gen, now: t} })
+	}
+	m.tickFast = false
+	delay := time.Minute
+	if m.store.Connected && !m.store.StartedAt.IsZero() && m.now.After(m.store.StartedAt) {
+		rem := time.Minute - (m.now.Sub(m.store.StartedAt) % time.Minute)
+		delay = max(time.Second, min(time.Minute, rem))
+	}
+	return tea.Tick(delay, func(t time.Time) tea.Msg { return tickMsg{gen: gen, now: t} })
+}
+
+func (m *Model) ensureFastTick() tea.Cmd {
+	if m.tickGen == 0 || m.tickFast || !m.needsFastTick() {
+		return nil
+	}
+	return m.scheduleNextTick()
 }
 
 func dirRefreshEvery() tea.Cmd {
-	return tea.Tick(15*time.Second, func(time.Time) tea.Msg { return dirRefreshTickMsg{} })
+	return tea.Tick(60*time.Second, func(time.Time) tea.Msg { return dirRefreshTickMsg{} })
 }
 
 func (m *Model) helloCmd() tea.Cmd {
@@ -286,44 +408,57 @@ func (m *Model) helloCmd() tea.Cmd {
 }
 
 func (m *Model) loadDirectoryCmd() tea.Cmd {
+	m.dirSeq++
+	m.dirAccRows = nil
+	m.dirAccWS = nil
+	return m.loadDirectoryPageCmd(m.dirSeq, 1, "")
+}
+
+func (m *Model) loadDirectoryPageCmd(seq uint64, pageNum int, cursor string) tea.Cmd {
 	b := m.backend
 	ctx := m.ctx
-	m.dirSeq++
-	seq := m.dirSeq
 	return func() tea.Msg {
 		if b == nil {
 			return nil
 		}
-		var allRows []sdk.ThreadDirectoryRow
-		var allWS []*sdk.ThreadWorkspace
-		cursor := ""
-		// Fetch up to 5 pages (500 threads) across all workspaces.
-		for range 5 {
-			page, err := b.ListThreadDirectory(ctx, sdk.ThreadDirectoryOptions{
-				Limit:  100,
-				Cursor: cursor,
-			})
-			if err != nil {
-				if len(allRows) > 0 {
-					break
-				}
-				return dirLoadedMsg{seq: seq, err: err}
-			}
-			allRows = append(allRows, page.Threads...)
-			if len(page.Workspaces) == len(page.Threads) {
-				allWS = append(allWS, page.Workspaces...)
-			} else {
-				for range page.Threads {
-					allWS = append(allWS, nil)
-				}
-			}
-			if page.NextCursor == nil || *page.NextCursor == "" || page.Indexing {
-				break
-			}
-			cursor = *page.NextCursor
+		page, err := b.ListThreadDirectory(ctx, sdk.ThreadDirectoryOptions{
+			Limit:  100,
+			Cursor: cursor,
+		})
+		if err != nil {
+			return dirLoadedMsg{seq: seq, page: pageNum, err: err}
 		}
-		return dirLoadedMsg{seq: seq, threads: allRows, workspaces: allWS}
+		ws := page.Workspaces
+		if len(ws) != len(page.Threads) {
+			ws = make([]*sdk.ThreadWorkspace, len(page.Threads))
+		}
+		next := ""
+		if page.NextCursor != nil && *page.NextCursor != "" && !page.Indexing && pageNum < 5 {
+			next = *page.NextCursor
+		}
+		return dirLoadedMsg{
+			seq:        seq,
+			page:       pageNum,
+			threads:    page.Threads,
+			workspaces: ws,
+			nextCursor: next,
+		}
 	}
+}
+
+func sameIDSet(a, b []sdk.ID) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if slices.Equal(a, b) {
+		return true
+	}
+	for _, id := range a {
+		if !slices.Contains(b, id) {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *Model) syncDirectoryWatch() tea.Cmd {
@@ -336,7 +471,7 @@ func (m *Model) syncDirectoryWatch() tea.Cmd {
 		m.dirWatchID = nil
 		return nil
 	}
-	if slices.Equal(ids, m.dirWatchID) && m.dirWatch.ch != nil {
+	if sameIDSet(ids, m.dirWatchID) && m.dirWatch.ch != nil {
 		return nil
 	}
 	m.dirWatch.stop()
@@ -351,6 +486,25 @@ func (m *Model) syncDirectoryWatch() tea.Cmd {
 	)
 }
 
+func (m *Model) maybeLoadOlderHistory() tea.Cmd {
+	if m.backend == nil || !m.store.ActiveThreadID.Valid() || m.store.HistoryComplete || m.store.HistoryLoading || m.store.OldestEntryID == nil {
+		return nil
+	}
+	if m.threadView.vp.AtBottom() || m.threadView.vp.hasAbove {
+		return nil
+	}
+	m.store.HistoryLoading = true
+	id := m.store.ActiveThreadID
+	tok := m.threadFeed.token
+	before := *m.store.OldestEntryID
+	b := m.backend
+	ctx := m.ctx
+	return func() tea.Msg {
+		page, err := b.History(ctx, id, sdk.Before(&before), 100)
+		return historyLoadedMsg{token: tok, threadID: id, page: page, err: err}
+	}
+}
+
 func (m *Model) switchThread(id sdk.ID) tea.Cmd {
 	if !id.Valid() {
 		return nil
@@ -362,7 +516,9 @@ func (m *Model) switchThread(id sdk.ID) tea.Cmd {
 
 	var cmds []tea.Cmd
 	if m.backend != nil {
-		// 1. Live thread state watch.
+		// 1. Live thread state watch (delivers the latest 50-100 entries in its
+		// initial snapshot, so no duplicate History(Before: nil) RPC is needed;
+		// older pages load lazily on scroll-to-top via maybeLoadOlderHistory).
 		m.threadFeed.stop()
 		wctx, cancel := context.WithCancel(m.ctx)
 		tok := m.allocToken()
@@ -375,29 +531,20 @@ func (m *Model) switchThread(id sdk.ID) tea.Cmd {
 			func(t uint64) tea.Msg { return threadStateClosedMsg{token: t} },
 		))
 
-		// 2. Backfill initial history page if needed.
-		m.store.HistoryLoading = true
-		hTok := tok
-		b := m.backend
-		cmds = append(cmds, func() tea.Msg {
-			page, err := b.History(wctx, id, sdk.Before(nil), 100)
-			return historyLoadedMsg{token: hTok, threadID: id, page: page, err: err}
-		})
-
-		// 3. Git diff watch for active thread checkout.
+		// 2. Git diff watch for active thread checkout.
 		cmds = append(cmds, m.startGitDiffWatch(id, ""))
 
-		// 4. Intro watch scoped to active thread (context meter + title + uptime).
+		// 3. Intro watch scoped to active thread (context meter + title + uptime).
 		cmds = append(cmds, m.startIntroWatch(sdk.IntroScope{ThreadID: id}))
 
-		// 5. Refresh directory watch list so active workspace threads are tracked.
+		// 4. Refresh directory watch list so active workspace threads are tracked.
 		cmds = append(cmds, m.syncDirectoryWatch())
 
-		// 6. Active thread subagents & plan activity watches.
+		// 5. Active thread subagents & plan activity watches.
 		cmds = append(cmds, m.startSubagentsWatch(id))
 		cmds = append(cmds, m.startPlanActivityWatch(id))
 
-		// 7. Ensure plans list watch tracks a trusted workspace directory.
+		// 6. Ensure plans list watch tracks a trusted workspace directory.
 		if cwd := m.store.FocusedWorkspaceCWD(); cwd != "" {
 			cmds = append(cmds, m.startPlansWatch(cwd))
 		}
@@ -1095,11 +1242,25 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		m.applySize()
+		if m.useKittyImages && len(m.store.Images) > 0 && m.store.ActiveThreadID.Valid() {
+			m.kittyResizeGen++
+			gen := m.kittyResizeGen
+			return m, tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg { return kittyResizeMsg{gen: gen} })
+		}
+		return m, nil
+
+	case kittyResizeMsg:
+		if msg.gen != m.kittyResizeGen {
+			return m, nil
+		}
 		return m, m.syncKittyImagesOnResize(false)
 
 	case tickMsg:
+		if msg.gen != 0 && msg.gen != m.tickGen {
+			return m, nil
+		}
 		m.now = msg.now
-		return m, tickEverySecond()
+		return m, m.scheduleNextTick()
 
 	case dirRefreshTickMsg:
 		return m, tea.Batch(m.loadDirectoryCmd(), dirRefreshEvery())
@@ -1114,12 +1275,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.err != nil {
-			m.store.Notice = "Directory: " + text.OneLine(msg.err.Error())
-			m.store.NoticeRole = theme.RoleWarning
+			if len(m.dirAccRows) == 0 {
+				m.store.Notice = "Directory: " + text.OneLine(msg.err.Error())
+				m.store.NoticeRole = theme.RoleWarning
+			}
 			return m, nil
 		}
-		m.store.ApplyDirectory(msg.threads, msg.workspaces, m.now)
-		m.rail.Sync(m.store)
+		if msg.page <= 1 {
+			m.dirAccRows = append([]sdk.ThreadDirectoryRow(nil), msg.threads...)
+			m.dirAccWS = append([]*sdk.ThreadWorkspace(nil), msg.workspaces...)
+		} else {
+			m.dirAccRows = append(m.dirAccRows, msg.threads...)
+			m.dirAccWS = append(m.dirAccWS, msg.workspaces...)
+		}
+		m.store.ApplyDirectory(m.dirAccRows, m.dirAccWS, m.now)
+		m.rail.SyncPreserveScroll(m.store)
 		var cmds []tea.Cmd
 		if !m.store.ActiveThreadID.Valid() {
 			if id := m.store.DefaultThreadChoice(); id.Valid() {
@@ -1127,6 +1297,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		} else {
 			cmds = append(cmds, m.syncDirectoryWatch())
+		}
+		if msg.nextCursor != "" && msg.page > 0 && msg.page < 5 {
+			cmds = append(cmds, m.loadDirectoryPageCmd(msg.seq, msg.page+1, msg.nextCursor))
+		}
+		if tCmd := m.ensureFastTick(); tCmd != nil {
+			cmds = append(cmds, tCmd)
 		}
 		return m, tea.Batch(cmds...)
 
@@ -1147,7 +1323,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.store.ApplyDirectoryWatch(report, m.now) {
 				refresh = m.loadDirectoryCmd()
 			}
-			m.rail.Sync(m.store)
+			m.rail.SyncPreserveScroll(m.store)
 		}
 		next := nextFromChan(m.ctx, msg.token, m.dirWatch.ch,
 			func(t uint64, u sdk.ThreadDirectoryUpdate) tea.Msg { return dirWatchMsg{token: t, update: u} },
@@ -1169,8 +1345,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.update.Err != nil {
 			m.store.ConnectErr = text.OneLine(msg.update.Err.Error())
 		} else {
-			m.store.ApplySnapshot(msg.update.Snapshot, m.now)
-			m.rail.Sync(m.store)
+			if m.store.ApplySnapshot(msg.update.Snapshot, m.now) {
+				m.rail.SyncPreserveScroll(m.store)
+			}
+			if tCmd := m.ensureFastTick(); tCmd != nil {
+				cmds = append(cmds, tCmd)
+			}
 			if imgCmd := m.fetchMissingImagesCmd(); imgCmd != nil {
 				cmds = append(cmds, imgCmd)
 			}
@@ -1342,7 +1522,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.store.ApplyPlans(msg.update)
-		m.rail.Sync(m.store)
+		m.rail.SyncPreserveScroll(m.store)
 		return m, nextFromChan(m.ctx, msg.token, m.plansFeed.ch,
 			func(t uint64, u sdk.PlanListUpdate) tea.Msg { return plansListMsg{token: t, update: u} },
 			func(t uint64) tea.Msg { return plansListClosedMsg{token: t} },
@@ -1423,7 +1603,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.store.ApplySubagents(msg.threadID, msg.update, m.now)
-		m.rail.Sync(m.store)
+		m.rail.SyncPreserveScroll(m.store)
 		return m, nextFromChan(m.ctx, msg.token, m.subagentsFeed.ch,
 			func(t uint64, u sdk.SubagentUpdate) tea.Msg {
 				return subagentsMsg{token: t, threadID: msg.threadID, update: u}
@@ -1442,7 +1622,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.store.ApplyPlanSubagents(msg.threadID, msg.update, m.now)
-		m.rail.Sync(m.store)
+		m.rail.SyncPreserveScroll(m.store)
 		return m, nextFromChan(m.ctx, msg.token, m.planSubagentsFeed.ch,
 			func(t uint64, u sdk.SubagentUpdate) tea.Msg {
 				return planSubagentsMsg{token: t, threadID: msg.threadID, update: u}
@@ -1770,6 +1950,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		var cmd tea.Cmd
 		m.threadView, cmd = m.threadView.Update(msg, m.store, m.focus == FocusComposer)
+		if hist := m.maybeLoadOlderHistory(); hist != nil {
+			return m, tea.Batch(cmd, hist)
+		}
 		return m, cmd
 
 	case tea.MouseClickMsg:
@@ -1783,8 +1966,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		railW := m.visibleRailWidth()
 		if railW > 0 && mouse.X < railW {
-			cmd := m.rail.HandleClick(mouse.X, mouse.Y, railW, m.store)
-			return m, cmd
+			intent := m.rail.handleClickIntent(mouse.X, mouse.Y, railW, m.store)
+			return m.dispatchRailIntent(intent)
 		}
 		if m.focus == FocusRail {
 			return m, m.setFocus(FocusComposer)
@@ -1971,9 +2154,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	// Delegate to focused child model.
 	if m.focus == FocusRail {
-		var cmd tea.Cmd
-		m.rail, cmd = m.rail.Update(msg, m.store)
-		return m, cmd
+		var intent tea.Msg
+		m.rail, intent = m.rail.updateIntent(msg, m.store)
+		return m.dispatchRailIntent(intent)
 	}
 	switch m.mainMode {
 	case MainPlan:
@@ -1989,9 +2172,67 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.agentLog, cmd = m.agentLog.Update(msg)
 		return m, cmd
 	}
+	if k, ok := msg.(tea.KeyPressMsg); ok && m.threadView.ComposerEmpty() {
+		if _, open := m.threadView.slashSuggestions(); !open {
+			if key.Matches(k, m.cKeys.FocusRail) {
+				m.threadView.stopArmedAt = time.Time{}
+				return m, m.setFocus(FocusRail)
+			}
+			if key.Matches(k, m.cKeys.Help) {
+				m.threadView.stopArmedAt = time.Time{}
+				m.showHelp = !m.showHelp
+				if m.showHelp {
+					m.store.Notice = ""
+				}
+				return m, nil
+			}
+		}
+	}
 	var cmd tea.Cmd
 	m.threadView, cmd = m.threadView.Update(msg, m.store, true)
-	return m, cmd
+	var extra []tea.Cmd
+	if cmd != nil {
+		extra = append(extra, cmd)
+	}
+	if hist := m.maybeLoadOlderHistory(); hist != nil {
+		extra = append(extra, hist)
+	}
+	if tCmd := m.ensureFastTick(); tCmd != nil {
+		extra = append(extra, tCmd)
+	}
+	if len(extra) == 0 {
+		return m, nil
+	}
+	if len(extra) == 1 {
+		return m, extra[0]
+	}
+	return m, tea.Batch(extra...)
+}
+
+// dispatchRailIntent applies purely local rail state transitions synchronously
+// within the same Update call so expand/collapse, section toggles, focus moves,
+// and thread switches paint on the very first frame without a goroutine hop.
+func (m *Model) dispatchRailIntent(intent tea.Msg) (tea.Model, tea.Cmd) {
+	if intent == nil {
+		return m, nil
+	}
+	switch intent.(type) {
+	case FocusComposerMsg,
+		ToggleHelpMsg,
+		ExpandWorkspaceMsg,
+		ToggleShowAllThreadsMsg,
+		ToggleWorkspacesSectionMsg,
+		TogglePlansSectionMsg,
+		ToggleAgentsSectionMsg,
+		SwitchThreadMsg,
+		OpenPlansListMsg,
+		OpenAgentLogMsg,
+		RunPaletteActionMsg:
+		return m.Update(intent)
+	default:
+		// Backend-driven intents (CreateThreadMsg, OpenPlanMsg) remain Commands.
+		return m, func() tea.Msg { return intent }
+	}
 }
 
 func (m *Model) View() tea.View {
@@ -2080,19 +2321,39 @@ func (m *Model) renderCompact() string {
 		railLines := m.rail.ViewLines(m.store, &m.palette, drawerW, railH, true, true, m.now)
 		div := m.palette.Ink(theme.RoleQuiet, "│")
 		rows = make([]string, m.height)
-		for y := range railH {
-			rl := railLines[y]
-			if drawerW >= m.width {
-				rows[y] = rl
-				continue
+		if drawerW >= m.width {
+			for y := range railH {
+				rows[y] = railLines[y]
 			}
-			rem := m.width - drawerW - 1
-			bgSlice := ""
-			if y < len(mainLines) {
-				bgSlice = text.SliceCells(mainLines[y], drawerW+1, m.width)
+		} else {
+			dimKey := compactDimCacheKey{
+				mainRev:  m.threadView.FrameRev(),
+				mainMode: m.mainMode,
+				overlay:  m.overlay.Kind(),
+				width:    m.width,
+				height:   m.height,
+				drawerW:  drawerW,
+				railH:    railH,
+				themeRev: m.palette.Revision,
 			}
-			dimmed := m.palette.Ink(theme.RoleQuiet, text.Fit(bgSlice, rem))
-			rows[y] = rl + div + dimmed
+			canCache := m.mainMode == MainThread && !m.overlay.Active()
+			if !canCache || !m.dimCacheOK || m.dimCacheKey != dimKey || len(m.dimCacheRows) != railH {
+				rem := m.width - drawerW - 1
+				dimRows := make([]string, railH)
+				for y := range railH {
+					bgSlice := ""
+					if y < len(mainLines) {
+						bgSlice = text.SliceCells(mainLines[y], drawerW+1, m.width)
+					}
+					dimRows[y] = m.palette.Ink(theme.RoleQuiet, text.Fit(bgSlice, rem))
+				}
+				m.dimCacheRows = dimRows
+				m.dimCacheKey = dimKey
+				m.dimCacheOK = canCache
+			}
+			for y := range railH {
+				rows[y] = railLines[y] + div + m.dimCacheRows[y]
+			}
 		}
 		if footerH == 2 {
 			rows[m.height-2] = m.threadView.RenderFooterRule(&m.palette, m.width)

@@ -386,15 +386,7 @@ func (d *doc) codeSource(n ast.Node) []string {
 
 func frameWidth(w, widest int) int { return min(w, max(40, ((widest+13)/10)*10)) }
 
-func (d *doc) code(source []string, lang string, w int, copyable bool) []string {
-	if len(source) == 0 {
-		source = []string{""}
-	}
-	widest := 0
-	for _, s := range source {
-		widest = max(widest, text.Width(s))
-	}
-	width := frameWidth(w, widest)
+func (d *doc) frameCode(lang string, width int, copyable bool) (string, string) {
 	title := "── " + text.OneLine(lang)
 	if lang != "" {
 		title += " "
@@ -406,8 +398,21 @@ func (d *doc) code(source []string, lang string, w int, copyable bool) []string 
 	actionWidth := text.Width(action)
 	title = text.Cut(title, max(0, width-actionWidth-1))
 	top := d.meta(title + action + strings.Repeat("─", max(0, width-text.Width(title)-actionWidth)))
-	d.codes++
 	bottom := d.meta(strings.Repeat("─", width))
+	return top, bottom
+}
+
+func (d *doc) code(source []string, lang string, w int, copyable bool) []string {
+	if len(source) == 0 {
+		source = []string{""}
+	}
+	widest := 0
+	for _, s := range source {
+		widest = max(widest, text.Width(s))
+	}
+	width := frameWidth(w, widest)
+	top, bottom := d.frameCode(lang, width, copyable)
+	d.codes++
 
 	out := []string{top}
 	var st syntax.State

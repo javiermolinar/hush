@@ -140,10 +140,90 @@ type composerEditor struct {
 	textarea.Model
 	pastes    []composerPaste
 	lastPaste int
+
+	text         string
+	lines        []composerLine
+	tailColumn   int
+	appended     *strings.Builder
+	tailDirty    bool
+	wrapModel    *textarea.Model
+	rev          uint64
+	lastWidth    int
+	lastMaxRows  int
+	sizeDirty    bool
+	cachedRev    uint64
+	cachedLines  []string
+	cachedCursor *tea.Cursor
+	cachedValid  bool
+}
+
+func (c *composerEditor) Value() string {
+	return c.text
+}
+
+func (c *composerEditor) markDirty(resized bool) {
+	c.rev++
+	c.cachedValid = false
+	if resized {
+		c.sizeDirty = true
+	}
+}
+
+func (c *composerEditor) Focus() tea.Cmd {
+	c.restoreViewport()
+	c.markDirty(false)
+	return c.Model.Focus()
+}
+
+func (c *composerEditor) Blur() {
+	c.restoreViewport()
+	c.markDirty(false)
+	c.Model.Blur()
+}
+
+func (c *composerEditor) SetStyles(s textarea.Styles) {
+	c.markDirty(false)
+	c.Model.SetStyles(s)
+}
+
+func (c *composerEditor) updateMsg(msg tea.Msg) tea.Cmd {
+	c.restoreViewport()
+	var cmd tea.Cmd
+	c.Model, cmd = c.Model.Update(msg)
+	if v := c.Model.Value(); v != c.text {
+		c.indexText(v)
+	}
+	c.markDirty(true)
+	return cmd
+}
+
+func (c *composerEditor) cachedViewLines() []string {
+	if !c.cachedValid || c.cachedRev != c.rev {
+		if c.tailDirty && c.atEnd() && !c.HasSelection() && c.text != "" {
+			c.cachedLines, c.cachedCursor = c.layoutTail(c.Width(), c.Height(), c.Focused())
+		} else {
+			c.cachedLines = strings.Split(c.Model.View(), "\n")
+			c.cachedCursor = c.Model.Cursor()
+		}
+		c.cachedRev = c.rev
+		c.cachedValid = true
+	}
+	return c.cachedLines
+}
+
+func (c *composerEditor) cachedCursorCopy() *tea.Cursor {
+	if !c.cachedValid || c.cachedRev != c.rev {
+		c.cachedViewLines()
+	}
+	if c.cachedCursor == nil {
+		return nil
+	}
+	cp := *c.cachedCursor
+	return &cp
 }
 
 func (c *composerEditor) draft() composerDraft {
-	return composerDraft{c.Value(), c.pastes, c.lastPaste}
+	return composerDraft{c.text, c.pastes, c.lastPaste}
 }
 
 func (c *composerEditor) adopt(d composerDraft) {
@@ -153,11 +233,14 @@ func (c *composerEditor) adopt(d composerDraft) {
 func (c *composerEditor) Reset() {
 	c.Model.Reset()
 	c.adopt(composerDraft{})
+	c.indexText("")
+	c.markDirty(true)
 }
 
 func (c *composerEditor) SetValue(s string) { c.setDraftAt(composerDraft{text: s}, len(s)) }
 
 func (c *composerEditor) setDraftAt(d composerDraft, at int) {
+	c.tailDirty = false
 	if at == len(d.text) {
 		c.Model.SetValue(d.text)
 	} else {
@@ -168,10 +251,41 @@ func (c *composerEditor) setDraftAt(d composerDraft, at int) {
 	}
 	c.adopt(d)
 	c.Model, _ = c.Model.Update(nil)
+	c.indexText(c.Model.Value())
+	c.markDirty(true)
 }
 
 func (c *composerEditor) resize(width, maxRows int) {
+	if !c.sizeDirty && c.lastWidth == width && c.lastMaxRows == maxRows && c.Width() == width {
+		return
+	}
 	w, h := c.Width(), c.Height()
+	if c.tailDirty && w == width && !c.HasSelection() && c.text != "" {
+		rows, cur := c.layoutTail(width, maxRows, c.Focused())
+		used := max(1, len(rows))
+		if h != used {
+			c.SetHeight(used)
+			c.rev++
+		}
+		c.cachedLines = rows
+		c.cachedCursor = cur
+		c.cachedRev = c.rev
+		c.cachedValid = true
+		c.lastWidth, c.lastMaxRows, c.sizeDirty = width, maxRows, false
+		return
+	}
+	c.restoreViewport()
+	if w == width && len(c.lines) >= maxRows {
+		// Already has at least maxRows logical lines; avoid a full textarea rewrap.
+		if h != maxRows {
+			c.SetHeight(maxRows)
+			c.Model, _ = c.Model.Update(nil)
+			c.rev++
+			c.cachedValid = false
+		}
+		c.lastWidth, c.lastMaxRows, c.sizeDirty = width, maxRows, false
+		return
+	}
 	// Let the textarea measure its own soft wraps, including a caret-only
 	// row when text fills the width exactly. MaxHeight also limits newline
 	// keys in Bubbles, so apply it only while measuring the viewport.
@@ -180,10 +294,14 @@ func (c *composerEditor) resize(width, maxRows int) {
 	c.DynamicHeight, c.MaxHeight = false, 0
 	if w != c.Width() || h != c.Height() {
 		c.Model, _ = c.Model.Update(nil)
+		c.rev++
+		c.cachedValid = false
 	}
+	c.lastWidth, c.lastMaxRows, c.sizeDirty = width, maxRows, false
 }
 
 func (c *composerEditor) atVisualEdge(up bool) bool {
+	c.restoreViewport()
 	info := c.LineInfo()
 	if up {
 		return c.Line() == 0 && info.RowOffset == 0
@@ -222,6 +340,7 @@ func (c *composerEditor) insert(d composerDraft) bool {
 	if d.text == "" {
 		return true
 	}
+	c.restoreViewport()
 	old := c.draft()
 	at := c.caret(old.text)
 	start, end, _ := c.selection(old.text, at)
@@ -235,19 +354,27 @@ func (c *composerEditor) insert(d composerDraft) bool {
 	} else {
 		c.Model, _ = c.Model.Update(tea.PasteMsg{Content: d.text})
 	}
-	if c.Value() != next.text {
+	if c.Model.Value() != next.text {
 		// Bubbles also caps logical lines; never keep only part of a paste.
 		c.setDraftAt(old, at)
 		return false
 	}
 	c.adopt(next)
+	c.indexText(next.text)
+	c.markDirty(true)
 	return true
 }
 
 func (c *composerEditor) updateKey(k tea.KeyPressMsg) tea.Cmd {
+	if c.appendKey(k) {
+		return nil
+	}
+	c.restoreViewport()
 	var cmd tea.Cmd
 	if len(c.pastes) == 0 {
 		c.Model, cmd = c.Model.Update(k)
+		c.indexText(c.Model.Value())
+		c.markDirty(true)
 		return cmd
 	}
 
@@ -269,7 +396,7 @@ func (c *composerEditor) updateKey(k tea.KeyPressMsg) tea.Cmd {
 		return tea.SetClipboard(old.expandedRange(a, b))
 	}
 	c.Model, cmd = c.Model.Update(k)
-	after := c.Value()
+	after := c.Model.Value()
 	if after != old.text {
 		removed := len(old.text) - len(after)
 		back := key.Matches(k, keys.DeleteCharacterBackward, keys.DeleteWordBackward, keys.DeleteBeforeCursor)
@@ -307,10 +434,12 @@ func (c *composerEditor) updateKey(k tea.KeyPressMsg) tea.Cmd {
 			c.setDraftAt(next, a)
 		} else {
 			c.adopt(next)
+			c.indexText(next.text)
 		}
 		after = next.text
 	}
 	c.skipMarker(after, at)
+	c.markDirty(true)
 	return cmd
 }
 

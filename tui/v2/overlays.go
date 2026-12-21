@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 
-	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"github.com/javiermolinar/hush/sdk"
 	"github.com/javiermolinar/hush/tui/internal/text"
@@ -133,13 +132,17 @@ type OverlayModel struct {
 	settingsDefault bool // false = Thread scope, true = Default scope
 
 	// Diff viewer state
-	diffSummary  *sdk.GitDiffSummary
-	diffBaseline string
-	diffLoading  bool
-	diffErr      string
-	diffPatch    *sdk.GitDiffPatch
-	diffFileIdx  int
-	diffPatchVP  viewport.Model
+	diffSummary    *sdk.GitDiffSummary
+	diffBaseline   string
+	diffLoading    bool
+	diffErr        string
+	diffPatch      *sdk.GitDiffPatch
+	diffFileIdx    int
+	diffPatchRaw   []string
+	diffPatchFit   []string
+	diffPatchFitW  int
+	diffPatchScrl  int
+	diffPatchViewH int
 
 	// Track last rendered list geometry for exact mouse hit-testing.
 	lastBodyH   int
@@ -152,11 +155,8 @@ type OverlayModel struct {
 }
 
 func NewOverlayModel() OverlayModel {
-	vp := viewport.New(viewport.WithWidth(80), viewport.WithHeight(16))
-	vp.MouseWheelEnabled = true
 	return OverlayModel{
 		diffBaseline: sdk.GitDiffHead,
-		diffPatchVP:  vp,
 	}
 }
 
@@ -169,6 +169,10 @@ func (o *OverlayModel) Close() {
 	o.cursor = 0
 	o.scroll = 0
 	o.diffPatch = nil
+	o.diffPatchRaw = nil
+	o.diffPatchFit = nil
+	o.diffPatchFitW = 0
+	o.diffPatchScrl = 0
 	o.lastBodyH = 0
 	o.lastItemLen = 0
 	o.archive = threadArchiveRequest{}
@@ -304,7 +308,7 @@ func (o *OverlayModel) syncDiffPatchViewport(pal *theme.Palette) {
 	if o.diffPatch == nil {
 		return
 	}
-	var rows []string
+	rows := make([]string, 0, len(o.diffPatch.Lines)+2)
 	for _, l := range o.diffPatch.Lines {
 		gutter := "         "
 		switch l.Kind {
@@ -336,8 +340,16 @@ func (o *OverlayModel) syncDiffPatchViewport(pal *theme.Palette) {
 	if o.diffPatch.Truncated {
 		rows = append(rows, "", "  "+pal.Ink(theme.RoleWarning, "Preview truncated at backend line limit"))
 	}
-	o.diffPatchVP.SetContent(strings.Join(rows, "\n"))
-	o.diffPatchVP.GotoTop()
+	o.diffPatchRaw = rows
+	o.diffPatchFit = nil
+	o.diffPatchFitW = 0
+	o.diffPatchScrl = 0
+}
+
+func (o *OverlayModel) scrollDiffPatch(delta int) {
+	h := max(1, o.diffPatchViewH)
+	maxScroll := max(0, len(o.diffPatchRaw)-h)
+	o.diffPatchScrl = max(0, min(o.diffPatchScrl+delta, maxScroll))
 }
 
 // HandleClick selects and activates a clicked row inside the active list overlay.
@@ -365,9 +377,13 @@ func (o OverlayModel) Update(msg tea.Msg, store *Store, pal *theme.Palette) (Ove
 		return o, nil
 	}
 	if wm, ok := msg.(tea.MouseWheelMsg); ok && o.kind == OverlayDiff && o.diffPatch != nil {
-		var cmd tea.Cmd
-		o.diffPatchVP, cmd = o.diffPatchVP.Update(wm)
-		return o, cmd
+		switch wm.Mouse().Button {
+		case tea.MouseWheelUp:
+			o.scrollDiffPatch(-3)
+		case tea.MouseWheelDown:
+			o.scrollDiffPatch(3)
+		}
+		return o, nil
 	}
 	k, ok := msg.(tea.KeyPressMsg)
 	if !ok {
@@ -775,18 +791,22 @@ func (o OverlayModel) updateDiff(k tea.KeyPressMsg, _ *theme.Palette) (OverlayMo
 		switch k.String() {
 		case "esc":
 			o.diffPatch = nil
+			o.diffPatchRaw = nil
+			o.diffPatchFit = nil
+			o.diffPatchFitW = 0
+			o.diffPatchScrl = 0
 			return o, nil
 		case "up":
-			o.diffPatchVP.ScrollUp(1)
+			o.scrollDiffPatch(-1)
 			return o, nil
 		case "down":
-			o.diffPatchVP.ScrollDown(1)
+			o.scrollDiffPatch(1)
 			return o, nil
 		case "pgup":
-			o.diffPatchVP.PageUp()
+			o.scrollDiffPatch(-max(1, o.diffPatchViewH))
 			return o, nil
 		case "pgdown":
-			o.diffPatchVP.PageDown()
+			o.scrollDiffPatch(max(1, o.diffPatchViewH))
 			return o, nil
 		case "n":
 			if o.diffSummary != nil && o.diffFileIdx+1 < len(o.diffSummary.Files) {
@@ -1075,9 +1095,18 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 			rightMeta = fmt.Sprintf("%d/%d", o.diffFileIdx+1, len(o.diffSummary.Files))
 			footer = "↑↓/pgup/pgdn scroll  n/p file  esc files"
 			vpH := max(1, height-4)
-			o.diffPatchVP.SetWidth(width)
-			o.diffPatchVP.SetHeight(vpH)
-			body = strings.Split(o.diffPatchVP.View(), "\n")
+			o.diffPatchViewH = vpH
+			if o.diffPatchFitW != width || len(o.diffPatchFit) != len(o.diffPatchRaw) {
+				o.diffPatchFit = make([]string, len(o.diffPatchRaw))
+				for i, line := range o.diffPatchRaw {
+					o.diffPatchFit[i] = text.Fit(line, width)
+				}
+				o.diffPatchFitW = width
+			}
+			maxScroll := max(0, len(o.diffPatchFit)-vpH)
+			o.diffPatchScrl = max(0, min(o.diffPatchScrl, maxScroll))
+			end := min(len(o.diffPatchFit), o.diffPatchScrl+vpH)
+			body = o.diffPatchFit[o.diffPatchScrl:end]
 		} else {
 			title = "Git diff · " + strings.ToUpper(o.diffBaseline)
 			footer = "↑↓ move  ↵ open patch  r refresh  esc close"
@@ -1142,12 +1171,18 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 
 	footerH := min(2, max(0, height-2))
 	bodyH := max(0, height-2-footerH)
+	blank := text.Spaces(width)
+	preFitted := o.kind == OverlayDiff && o.diffPatch != nil && o.diffPatchFitW == width
 	for i := range bodyH {
-		line := ""
 		if i < len(body) {
-			line = body[i]
+			if preFitted {
+				out = append(out, body[i])
+			} else {
+				out = append(out, text.Fit(body[i], width))
+			}
+		} else {
+			out = append(out, blank)
 		}
-		out = append(out, text.Fit(line, width))
 	}
 	if footerH == 2 {
 		out = append(out, pal.Ink(theme.RoleQuiet, strings.Repeat("─", width)))
@@ -1155,7 +1190,6 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 	} else if footerH == 1 {
 		out = append(out, text.Fit(" "+pal.Ink(theme.RoleQuiet, footer), width))
 	}
-	blank := text.Spaces(width)
 	for len(out) < height {
 		out = append(out, blank)
 	}

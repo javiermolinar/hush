@@ -53,34 +53,37 @@ func runInteractive(ctx context.Context, o headless.InteractiveOptions) error {
 	}
 	caps["clientEnvironment"] = []uint64{sdk.ClientEnvironmentVersion}
 	caps["subagents"] = []uint64{sdk.SubagentOverviewVersion}
-	environment := detectClientEnvironment(ctx)
 	target := backendstart.Options{Socket: o.Socket, Bundle: o.Bundle, AttachOnly: o.PaneEpoch != "", RequireWorkTrust: true}
 	clientOptions := sdk.ClientOptions{Capabilities: caps, ExpectedEpoch: o.PaneEpoch}
+	var environment sdk.ClientEnvironment
 	var adapter pane.Adapter
 	var executable string
 	var tabs *tui.ThreadTabs
-	if term.IsTerminal(int(os.Stdin.Fd())) {
-		adapter = pane.Detect(ctx)
-		if adapter != nil {
-			executable, _ = os.Executable()
-		}
-		tabs = tui.NewThreadTabs()
-		openTab := func(ctx context.Context, id sdk.ID, focus bool) pane.Outcome {
-			open := tabs.Open
-			if focus {
-				open = tabs.Focus
+	if !o.V2 {
+		environment = detectClientEnvironment(ctx)
+		if term.IsTerminal(int(os.Stdin.Fd())) {
+			adapter = pane.Detect(ctx)
+			if adapter != nil {
+				executable, _ = os.Executable()
 			}
-			err := open(ctx, id)
-			switch {
-			case err == nil:
-				return pane.Confirmed
-			case errors.Is(err, tui.ErrPaneOpenUnknown):
-				return pane.Unknown
-			default:
-				return pane.Rejected
+			tabs = tui.NewThreadTabs()
+			openTab := func(ctx context.Context, id sdk.ID, focus bool) pane.Outcome {
+				open := tabs.Open
+				if focus {
+					open = tabs.Focus
+				}
+				err := open(ctx, id)
+				switch {
+				case err == nil:
+					return pane.Confirmed
+				case errors.Is(err, tui.ErrPaneOpenUnknown):
+					return pane.Unknown
+				default:
+					return pane.Rejected
+				}
 			}
+			clientOptions.NewPaneHandler = func() sdk.PaneHandler { return pane.NewThreadHandler(adapter, executable, openTab) }
 		}
-		clientOptions.NewPaneHandler = func() sdk.PaneHandler { return pane.NewThreadHandler(adapter, executable, openTab) }
 	}
 	client, err := backendstart.NewClient(ctx, target, clientOptions)
 	if err != nil {

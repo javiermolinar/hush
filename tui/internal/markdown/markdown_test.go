@@ -54,3 +54,24 @@ func TestCodeBlockFramingAndTable(t *testing.T) {
 		t.Fatalf("unexpected rendered markdown:\n%s", plain)
 	}
 }
+
+func TestStreamEquivalenceAndLateRef(t *testing.T) {
+	pal := &theme.Palette{TrueColor: true}
+	pal.Refresh(theme.NamedTheme{Name: theme.TerminalName}, theme.FillOff)
+	r := Renderer{Palette: pal, Workspace: "/work/hush"}
+
+	doc := "## Title\n\nFirst paragraph with `tui/v2/model.go` and [link][ref].\n\n```go\nfunc main() {\n\tprintln(42)\n}\n```\n\nSecond paragraph.\n\n[ref]: https://example.org/ref\n"
+	var st Stream
+	for step := 7; step <= len(doc); step += 7 {
+		got := st.Render(r, doc[:step], 80, false)
+		want := r.Render(doc[:step], 80, false)
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("mismatch at prefix %d:\ngot:\n%s\nwant:\n%s", step, strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+	}
+	got := st.Render(r, doc, 80, false)
+	want := r.Render(doc, 80, false)
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("final mismatch:\ngot:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}

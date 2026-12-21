@@ -486,7 +486,16 @@ func drainCmds(t *testing.T, m *Model, cmd tea.Cmd, steps int) {
 		if cur == nil {
 			continue
 		}
-		msg := cur()
+		// Run cur off-thread with a short timeout so an already-drained watch
+		// channel (nextFromChan waiting for future server pushes) doesn't hang.
+		done := make(chan tea.Msg, 1)
+		go func(c tea.Cmd) { done <- c() }(cur)
+		var msg tea.Msg
+		select {
+		case msg = <-done:
+		case <-time.After(25 * time.Millisecond):
+			continue
+		}
 		if msg == nil {
 			continue
 		}
@@ -593,9 +602,8 @@ func TestFocusRailNavigationAndThreadSwitch(t *testing.T) {
 	m.store.SetActiveThread("1")
 	m.rail.Sync(m.store)
 
-	// Tab on empty composer focuses the rail.
-	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
-	drainCmds(t, m, cmd, 2)
+	// Tab on empty composer focuses the rail immediately on the first Update.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
 	if m.Focus() != FocusRail {
 		t.Fatalf("expected FocusRail after Tab on empty composer, got %v", m.Focus())
 	}
@@ -604,32 +612,24 @@ func TestFocusRailNavigationAndThreadSwitch(t *testing.T) {
 	for range 2 {
 		m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	}
-	_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyRight})
-	drainCmds(t, m, cmd, 2)
+	m.Update(tea.KeyPressMsg{Code: tea.KeyRight})
 	if m.store.ExpandedWorkspaceID != "git:/work/hush/.git" {
 		t.Fatalf("expected hush workspace expanded, got %q", m.store.ExpandedWorkspaceID)
 	}
 
-	// Move down onto thread "3" ("code look") and press Enter to switch.
+	// Move down onto thread "3" ("code look") and press Enter to switch immediately.
 	m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
-	_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	if cmd == nil {
-		t.Fatal("expected SwitchThreadMsg cmd on Enter")
-	}
-	msg := cmd()
-	sw, ok := msg.(SwitchThreadMsg)
-	if !ok || sw.ThreadID != "3" {
-		t.Fatalf("expected SwitchThreadMsg{ThreadID: 3}, got %#v", msg)
-	}
-	m.Update(sw)
+	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	if m.store.ActiveThreadID != "3" {
-		t.Fatalf("expected active thread 3, got %q", m.store.ActiveThreadID)
+		t.Fatalf("expected active thread 3 immediately on Enter, got %q", m.store.ActiveThreadID)
+	}
+	if cmd == nil {
+		t.Fatal("expected backend watch cmd batch on thread switch")
 	}
 
-	// Esc from rail returns to composer.
+	// Esc from rail returns to composer immediately.
 	m.setFocus(FocusRail)
-	_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
-	drainCmds(t, m, cmd, 2)
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 	if m.Focus() != FocusComposer {
 		t.Fatalf("expected FocusComposer after Esc, got %v", m.Focus())
 	}

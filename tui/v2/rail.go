@@ -105,6 +105,43 @@ type railSection struct {
 	endY      int
 }
 
+type railCacheKey struct {
+	width              int
+	height             int
+	focused            bool
+	drawer             bool
+	themeRev           uint64
+	syncRev            uint64
+	cursor             int
+	scroll0            int
+	scroll1            int
+	scroll2            int
+	plusSelectedOnly   bool
+	activePlanID       string
+	activeAgentID      sdk.ID
+	filterActive       bool
+	filterQuery        string
+	connected          bool
+	uptimeLabel        string
+	activeThreadID     sdk.ID
+	expandedWS         string
+	focusedWS          string
+	wsCollapsed        bool
+	plansExpanded      bool
+	agentsExpanded     bool
+	wsCount            int
+	changedFiles       int
+	plansOpen          int
+	plansRunning       int
+	plansClosed        int
+	liveAgents         int
+	subagentCount      int
+	attInput           int
+	attRunning         int
+	attUnread          int
+	runningNowSec      int64
+}
+
 // RailModel owns the single flat-cursor left rail across WORKSPACES, PLANS, and AGENTS.
 // Each section has a pinned header and independent vertical viewport so a long list of
 // workspaces can never push PLANS or AGENTS off-screen.
@@ -121,6 +158,11 @@ type RailModel struct {
 	activeAgentID    sdk.ID
 	filterActive     bool
 	filterQuery      string
+
+	syncRev        uint64
+	cacheKey       railCacheKey
+	cachedLines    []string
+	cacheValid     bool
 }
 
 func NewRailModel(keys RailKeys) RailModel {
@@ -184,8 +226,19 @@ func visibleThreadsForWorkspace(store *Store, ws *Workspace) (shown []sdk.ID, hi
 	return shown, len(ws.Threads) - len(shown)
 }
 
-// Sync rebuilds the flat row list from the store while preserving cursor identity.
+// Sync rebuilds the flat row list from the store while preserving cursor identity
+// and scrolling the cursor into view.
 func (r *RailModel) Sync(store *Store) {
+	r.sync(store, true)
+}
+
+// SyncPreserveScroll rebuilds the flat row list from background updates while
+// preserving the user's current wheel scroll position instead of snapping back.
+func (r *RailModel) SyncPreserveScroll(store *Store) {
+	r.sync(store, false)
+}
+
+func (r *RailModel) sync(store *Store, scrollToCursor bool) {
 	prevKey := ""
 	if r.cursor >= 0 && r.cursor < len(r.items) {
 		prevKey = r.items[r.cursor].key()
@@ -400,13 +453,23 @@ func (r *RailModel) Sync(store *Store) {
 	sec[2].bodyEnd = len(items)
 	r.sections = sec
 	r.items = items
+	r.syncRev++
+	r.cacheValid = false
+
+	finish := func() {
+		if scrollToCursor {
+			r.ensureVisible(r.lastBodyH)
+		} else {
+			r.clampScroll(r.lastBodyH)
+		}
+	}
 
 	// Restore cursor to same item, else active thread, else first selectable row.
 	if prevKey != "" {
 		for i, it := range r.items {
 			if it.selectable() && it.key() == prevKey {
 				r.cursor = i
-				r.ensureVisible(r.lastBodyH)
+				finish()
 				return
 			}
 		}
@@ -415,13 +478,13 @@ func (r *RailModel) Sync(store *Store) {
 		for i, it := range r.items {
 			if it.kind == railThreadRow && it.threadID == store.ActiveThreadID {
 				r.cursor = i
-				r.ensureVisible(r.lastBodyH)
+				finish()
 				return
 			}
 		}
 	}
 	r.cursor = r.firstSelectable()
-	r.ensureVisible(r.lastBodyH)
+	finish()
 }
 
 // FocusByKey places the rail cursor back onto the exact row key (e.g. after Esc from Plan view).
@@ -505,6 +568,13 @@ func (r *RailModel) ScrollByAt(delta, mouseY int) {
 // HandleClick processes a left mouse click at (x, y) inside the rail column,
 // hit-testing the exact rendered row map so independently scrolled sections match.
 func (r *RailModel) HandleClick(x, y, width int, store *Store) tea.Cmd {
+	if msg := r.handleClickIntent(x, y, width, store); msg != nil {
+		return func() tea.Msg { return msg }
+	}
+	return nil
+}
+
+func (r *RailModel) handleClickIntent(x, y, width int, store *Store) tea.Msg {
 	if y < railHeaderRows {
 		return nil
 	}
@@ -526,17 +596,17 @@ func (r *RailModel) HandleClick(x, y, width int, store *Store) tea.Cmd {
 		return nil
 	}
 	r.cursor = idx
-	return r.activateItem(it, x, width, true, store)
+	return r.activateIntent(it, x, width, true, store)
 }
 
-func (r *RailModel) activateItem(it railItem, clickX, width int, isClick bool, store *Store) tea.Cmd {
+func (r *RailModel) activateIntent(it railItem, clickX, width int, isClick bool, store *Store) tea.Msg {
 	switch it.kind {
 	case railSectionHeader:
-		return func() tea.Msg { return ToggleWorkspacesSectionMsg{} }
+		return ToggleWorkspacesSectionMsg{}
 	case railPlansHeader:
-		return func() tea.Msg { return TogglePlansSectionMsg{} }
+		return TogglePlansSectionMsg{}
 	case railAgentsHeader:
-		return func() tea.Msg { return ToggleAgentsSectionMsg{} }
+		return ToggleAgentsSectionMsg{}
 	case railWorkspaceRow:
 		if isClick && it.workspaceID == store.ExpandedWorkspaceID {
 			plusShown := !r.plusSelectedOnly
@@ -546,8 +616,7 @@ func (r *RailModel) activateItem(it railItem, clickX, width int, isClick bool, s
 				if ws != nil {
 					cwd = ws.CWD
 				}
-				wsID := it.workspaceID
-				return func() tea.Msg { return CreateThreadMsg{WorkspaceID: wsID, CWD: cwd} }
+				return CreateThreadMsg{WorkspaceID: it.workspaceID, CWD: cwd}
 			}
 			// Clicking the "±N" badge on the focused expanded workspace opens /diff.
 			if it.workspaceID == store.FocusedWorkspaceID {
@@ -559,34 +628,36 @@ func (r *RailModel) activateItem(it railItem, clickX, width int, isClick bool, s
 					}
 					badgeStart := badgeEnd - badgeW
 					if clickX >= badgeStart && clickX < badgeEnd {
-						return func() tea.Msg { return RunPaletteActionMsg{ActionID: "diff"} }
+						return RunPaletteActionMsg{ActionID: "diff"}
 					}
 				}
 			}
 		}
 		expanded := store.ExpandedWorkspaceID != it.workspaceID
-		wsID := it.workspaceID
-		return func() tea.Msg { return ExpandWorkspaceMsg{WorkspaceID: wsID, Expanded: expanded} }
+		return ExpandWorkspaceMsg{WorkspaceID: it.workspaceID, Expanded: expanded}
 	case railThreadRow:
-		id := it.threadID
-		return func() tea.Msg { return SwitchThreadMsg{ThreadID: id} }
+		return SwitchThreadMsg{ThreadID: it.threadID}
 	case railMoreThreadsRow:
-		wsID := it.workspaceID
-		return func() tea.Msg { return ToggleShowAllThreadsMsg{WorkspaceID: wsID} }
+		return ToggleShowAllThreadsMsg{WorkspaceID: it.workspaceID}
 	case railPlanRow:
-		id, from := it.planID, it.key()
-		return func() tea.Msg { return OpenPlanMsg{PlanID: id, FromRailKey: from} }
+		return OpenPlanMsg{PlanID: it.planID, FromRailKey: it.key()}
 	case railPlanPendingRow, railPlanClosedRow:
-		from := it.key()
-		return func() tea.Msg { return OpenPlansListMsg{FromRailKey: from} }
+		return OpenPlansListMsg{FromRailKey: it.key()}
 	case railAgentRow:
-		wid, tid, from := it.workerID, it.threadID, it.key()
-		return func() tea.Msg { return OpenAgentLogMsg{WorkerID: wid, ThreadID: tid, FromRailKey: from} }
+		return OpenAgentLogMsg{WorkerID: it.workerID, ThreadID: it.threadID, FromRailKey: it.key()}
 	}
 	return nil
 }
 
 func (r RailModel) Update(msg tea.Msg, store *Store) (RailModel, tea.Cmd) {
+	next, intent := r.updateIntent(msg, store)
+	if intent == nil {
+		return next, nil
+	}
+	return next, func() tea.Msg { return intent }
+}
+
+func (r RailModel) updateIntent(msg tea.Msg, store *Store) (RailModel, tea.Msg) {
 	k, ok := msg.(tea.KeyPressMsg)
 	if !ok {
 		return r, nil
@@ -598,9 +669,9 @@ func (r RailModel) Update(msg tea.Msg, store *Store) (RailModel, tea.Cmd) {
 			return r, nil
 		case "enter":
 			if r.cursor >= 0 && r.cursor < len(r.items) {
-				cmd := r.activateItem(r.items[r.cursor], 0, 0, false, store)
+				intent := r.activateIntent(r.items[r.cursor], 0, 0, false, store)
 				r.ClearFilter(store)
-				return r, cmd
+				return r, intent
 			}
 			r.ClearFilter(store)
 			return r, nil
@@ -639,9 +710,9 @@ func (r RailModel) Update(msg tea.Msg, store *Store) (RailModel, tea.Cmd) {
 			r.ClearFilter(store)
 			return r, nil
 		}
-		return r, func() tea.Msg { return FocusComposerMsg{} }
+		return r, FocusComposerMsg{}
 	case key.Matches(k, r.keys.Help):
-		return r, func() tea.Msg { return ToggleHelpMsg{} }
+		return r, ToggleHelpMsg{}
 	case key.Matches(k, r.keys.Up):
 		r.move(-1)
 		return r, nil
@@ -673,26 +744,24 @@ func (r RailModel) Update(msg tea.Msg, store *Store) (RailModel, tea.Cmd) {
 			switch it.kind {
 			case railSectionHeader:
 				if store.WorkspacesSectionCollapsed {
-					return r, func() tea.Msg { return ToggleWorkspacesSectionMsg{} }
+					return r, ToggleWorkspacesSectionMsg{}
 				}
 				return r, nil
 			case railPlansHeader:
 				if !store.PlansSectionExpanded {
-					return r, func() tea.Msg { return TogglePlansSectionMsg{} }
+					return r, TogglePlansSectionMsg{}
 				}
 				return r, nil
 			case railAgentsHeader:
 				if !store.AgentsSectionExpanded {
-					return r, func() tea.Msg { return ToggleAgentsSectionMsg{} }
+					return r, ToggleAgentsSectionMsg{}
 				}
 				return r, nil
 			case railMoreThreadsRow:
-				wsID := it.workspaceID
-				return r, func() tea.Msg { return ToggleShowAllThreadsMsg{WorkspaceID: wsID} }
+				return r, ToggleShowAllThreadsMsg{WorkspaceID: it.workspaceID}
 			case railWorkspaceRow:
 				if store.ExpandedWorkspaceID != it.workspaceID {
-					id := it.workspaceID
-					return r, func() tea.Msg { return ExpandWorkspaceMsg{WorkspaceID: id, Expanded: true} }
+					return r, ExpandWorkspaceMsg{WorkspaceID: it.workspaceID, Expanded: true}
 				}
 				return r, nil
 			}
@@ -704,15 +773,15 @@ func (r RailModel) Update(msg tea.Msg, store *Store) (RailModel, tea.Cmd) {
 			switch it.kind {
 			case railSectionHeader:
 				if !store.WorkspacesSectionCollapsed {
-					return r, func() tea.Msg { return ToggleWorkspacesSectionMsg{} }
+					return r, ToggleWorkspacesSectionMsg{}
 				}
 			case railPlansHeader:
 				if store.PlansSectionExpanded {
-					return r, func() tea.Msg { return TogglePlansSectionMsg{} }
+					return r, TogglePlansSectionMsg{}
 				}
 			case railAgentsHeader:
 				if store.AgentsSectionExpanded {
-					return r, func() tea.Msg { return ToggleAgentsSectionMsg{} }
+					return r, ToggleAgentsSectionMsg{}
 				}
 			case railPlanRow, railPlanPendingRow, railPlanClosedRow:
 				for i := r.cursor - 1; i >= 0; i-- {
@@ -740,8 +809,7 @@ func (r RailModel) Update(msg tea.Msg, store *Store) (RailModel, tea.Cmd) {
 				}
 			case railWorkspaceRow:
 				if store.ExpandedWorkspaceID == it.workspaceID {
-					id := it.workspaceID
-					return r, func() tea.Msg { return ExpandWorkspaceMsg{WorkspaceID: id, Expanded: false} }
+					return r, ExpandWorkspaceMsg{WorkspaceID: it.workspaceID, Expanded: false}
 				}
 			}
 		}
@@ -750,11 +818,10 @@ func (r RailModel) Update(msg tea.Msg, store *Store) (RailModel, tea.Cmd) {
 		if r.cursor < 0 || r.cursor >= len(r.items) {
 			return r, nil
 		}
-		return r, r.activateItem(r.items[r.cursor], 0, 0, false, store)
+		return r, r.activateIntent(r.items[r.cursor], 0, 0, false, store)
 	case key.Matches(k, r.keys.NewThread):
 		if ws := r.SelectedWorkspace(store); ws != nil {
-			wsID, cwd := ws.ID, ws.CWD
-			return r, func() tea.Msg { return CreateThreadMsg{WorkspaceID: wsID, CWD: cwd} }
+			return r, CreateThreadMsg{WorkspaceID: ws.ID, CWD: ws.CWD}
 		}
 		return r, nil
 	}
@@ -871,6 +938,60 @@ func (r *RailModel) allocateSectionHeights(bodyHeight int) [3]int {
 	return alloc
 }
 
+func (r *RailModel) buildCacheKey(store *Store, pal *theme.Palette, width, height int, focused, drawer bool, now time.Time) railCacheKey {
+	var themeRev uint64
+	if pal != nil {
+		themeRev = pal.Revision
+	}
+	uptimeLabel := ""
+	if !drawer && store.Connected && !store.StartedAt.IsZero() && now.After(store.StartedAt) {
+		uptimeLabel = FormatShortElapsed(now.Sub(store.StartedAt))
+	}
+	plans := store.RailPlans()
+	liveAgents := store.LiveSubagentCount()
+	attIn, attRun, attUnread := store.AttentionCounts()
+	var runningSec int64
+	if attRun > 0 || liveAgents > 0 {
+		runningSec = now.Unix()
+	}
+	return railCacheKey{
+		width:            width,
+		height:           height,
+		focused:          focused,
+		drawer:           drawer,
+		themeRev:         themeRev,
+		syncRev:          r.syncRev,
+		cursor:           r.cursor,
+		scroll0:          r.sections[0].scroll,
+		scroll1:          r.sections[1].scroll,
+		scroll2:          r.sections[2].scroll,
+		plusSelectedOnly: r.plusSelectedOnly,
+		activePlanID:     r.activePlanID,
+		activeAgentID:    r.activeAgentID,
+		filterActive:     r.filterActive,
+		filterQuery:      r.filterQuery,
+		connected:        store.Connected,
+		uptimeLabel:      uptimeLabel,
+		activeThreadID:   store.ActiveThreadID,
+		expandedWS:       store.ExpandedWorkspaceID,
+		focusedWS:        store.FocusedWorkspaceID,
+		wsCollapsed:      store.WorkspacesSectionCollapsed,
+		plansExpanded:    store.PlansSectionExpanded,
+		agentsExpanded:   store.AgentsSectionExpanded,
+		wsCount:          len(store.Workspaces),
+		changedFiles:     store.ChangedFileCount(),
+		plansOpen:        plans.OpenCount,
+		plansRunning:     plans.RunningCount,
+		plansClosed:      plans.ClosedCount,
+		liveAgents:       liveAgents,
+		subagentCount:    len(store.Subagents),
+		attInput:         attIn,
+		attRunning:       attRun,
+		attUnread:        attUnread,
+		runningNowSec:    runningSec,
+	}
+}
+
 // ViewLines renders the rail as exactly height single-line rows of width cells.
 // WORKSPACES, PLANS, and AGENTS headers are always visible; each section's body
 // scrolls independently within its allocated height budget.
@@ -878,6 +999,11 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 	if width <= 0 || height <= 0 {
 		return nil
 	}
+	ck := r.buildCacheKey(store, pal, width, height, focused, drawer, now)
+	if r.cacheValid && r.cacheKey == ck && len(r.cachedLines) == height {
+		return r.cachedLines
+	}
+
 	out := make([]string, 0, height)
 	rowMap := make([]int, 0, height)
 	appendRow := func(line string, itemIdx int) {
@@ -890,14 +1016,21 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 	appendRow(r.renderBrand(store, pal, width, drawer, now), -1)
 	if height == 1 {
 		r.renderedRows = rowMap
+		r.cachedLines = out
+		r.cacheKey = ck
+		r.cacheValid = true
 		return out
 	}
 
-	appendRow(pal.Ink(theme.RoleQuiet, strings.Repeat("─", width)), -1)
+	divider := pal.Ink(theme.RoleQuiet, strings.Repeat("─", width))
+	appendRow(divider, -1)
 	bodyHeight := height - railHeaderRows
 	r.lastBodyH = bodyHeight
 	if bodyHeight <= 0 {
 		r.renderedRows = rowMap
+		r.cachedLines = out
+		r.cacheKey = ck
+		r.cacheValid = true
 		return out
 	}
 
@@ -905,9 +1038,8 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 	for i := range r.sections {
 		r.sections[i].allocH = alloc[i]
 	}
-	r.clampScroll(bodyHeight)
+	r.clampScrollAllocated()
 
-	divider := pal.Ink(theme.RoleQuiet, strings.Repeat("─", width))
 	for secIdx := range r.sections {
 		s := &r.sections[secIdx]
 		if secIdx > 0 && bodyHeight >= 5 {
@@ -934,7 +1066,10 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 		appendRow(blank, -1)
 	}
 	r.renderedRows = rowMap
-	return out[:height]
+	r.cachedLines = out[:height]
+	r.cacheKey = r.buildCacheKey(store, pal, width, height, focused, drawer, now)
+	r.cacheValid = true
+	return r.cachedLines
 }
 
 func (r *RailModel) clampScroll(bodyHeight int) {
@@ -944,6 +1079,10 @@ func (r *RailModel) clampScroll(bodyHeight int) {
 			r.sections[i].allocH = alloc[i]
 		}
 	}
+	r.clampScrollAllocated()
+}
+
+func (r *RailModel) clampScrollAllocated() {
 	for i := range r.sections {
 		s := &r.sections[i]
 		bodyLen := max(0, s.bodyEnd-s.bodyStart)
@@ -976,7 +1115,7 @@ func (r *RailModel) ensureVisible(bodyHeight int) {
 			}
 		}
 	}
-	r.clampScroll(bodyHeight)
+	r.clampScrollAllocated()
 }
 
 func (r *RailModel) renderBrand(store *Store, pal *theme.Palette, width int, drawer bool, now time.Time) string {

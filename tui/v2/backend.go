@@ -56,8 +56,10 @@ type helloMsg struct {
 
 type dirLoadedMsg struct {
 	seq        uint64
+	page       int
 	threads    []sdk.ThreadDirectoryRow
 	workspaces []*sdk.ThreadWorkspace
+	nextCursor string
 	err        error
 }
 
@@ -201,9 +203,14 @@ type abortResultMsg struct {
 	err      error
 }
 
-type tickMsg struct{ now time.Time }
+type tickMsg struct {
+	gen uint64
+	now time.Time
+}
 
 type dirRefreshTickMsg struct{}
+
+type kittyResizeMsg struct{ gen uint64 }
 
 // Child-to-root intent messages.
 

@@ -17,7 +17,23 @@ import (
 
 const (
 	maxDirWatchThreads = 24
+	maxWarmThreads     = 16
 )
+
+type warmThread struct {
+	transcript      *sdk.Transcript
+	activeState     *sdk.State
+	historyComplete bool
+	oldestEntryID   *sdk.ID
+	gitDiff         *sdk.GitDiffSummary
+	subagents       []sdk.Subagent
+	subagentUsage   sdk.Usage
+	planActivity    *sdk.PlanActivityRun
+	runTaskID       sdk.ID
+	runStartedAt    time.Time
+	stoppedTaskID   sdk.ID
+	stoppedAt       time.Time
+}
 
 // AttentionKind classifies thread and workspace urgency in priority order.
 type AttentionKind uint8
@@ -162,6 +178,24 @@ type Store struct {
 
 	Notice     string
 	NoticeRole theme.Role
+
+	// Warm thread cache so switching between recent threads in the rail is instant.
+	warmThreads map[sdk.ID]*warmThread
+	warmOrder   []sdk.ID
+
+	// Cached sorted slice of the active thread's entries (avoids O(N log N)
+	// map-iteration + sort inside sdk.Transcript.Entries() on every frame).
+	entriesCacheTranscript *sdk.Transcript
+	entriesCache           []sdk.Entry
+	entriesCacheValid      bool
+
+	// Cached rail plans summary (invalidated on plan/workspace changes).
+	plansRev           uint64
+	railPlansCachedRev uint64
+	railPlansCachedWS  string
+	railPlansCachedLen int
+	railPlansCached    RailPlansSummary
+	railPlansValid     bool
 }
 
 func NewStore(launchCWD string) *Store {
@@ -175,6 +209,7 @@ func NewStore(launchCWD string) *Store {
 		attentionFromIntro:      make(map[sdk.ID]bool),
 		SubagentStartedAt:       make(map[sdk.ID]time.Time),
 		Images:                  make(map[sdk.ImageRef]*ImageAsset),
+		warmThreads:             make(map[sdk.ID]*warmThread),
 	}
 }
 
@@ -358,6 +393,8 @@ func (s *Store) ApplyDirectory(rows []sdk.ThreadDirectoryRow, workspaces []*sdk.
 	if s.ExpandedWorkspaceID != "" && s.workspaceByID[s.ExpandedWorkspaceID] == nil {
 		s.ExpandedWorkspaceID = ""
 	}
+	s.plansRev++
+	s.railPlansValid = false
 }
 
 // setThreadArchived changes discoverability, not the current transcript or
@@ -502,29 +539,84 @@ func (s *Store) AddCreatedThread(row sdk.ThreadDirectoryRow, wsID, cwd string) {
 	if !slices.Contains(ws.Threads, row.ID) {
 		ws.Threads = append([]sdk.ID{row.ID}, ws.Threads...)
 	}
+	s.plansRev++
+	s.railPlansValid = false
 }
 
-// SetActiveThread switches the viewed thread and expands its workspace.
+func (s *Store) saveWarmActiveThread() {
+	if !s.ActiveThreadID.Valid() || s.Transcript == nil {
+		return
+	}
+	if s.warmThreads == nil {
+		s.warmThreads = make(map[sdk.ID]*warmThread)
+	}
+	var stateCopy *sdk.State
+	if s.ActiveState != nil {
+		cp := *s.ActiveState
+		stateCopy = &cp
+	}
+	s.warmThreads[s.ActiveThreadID] = &warmThread{
+		transcript:      s.Transcript,
+		activeState:     stateCopy,
+		historyComplete: s.HistoryComplete,
+		oldestEntryID:   s.OldestEntryID,
+		gitDiff:         s.GitDiff,
+		subagents:       s.Subagents,
+		subagentUsage:   s.SubagentUsage,
+		planActivity:    s.ActivePlanActivity,
+		runTaskID:       s.RunTaskID,
+		runStartedAt:    s.RunStartedAt,
+		stoppedTaskID:   s.StoppedTaskID,
+		stoppedAt:       s.StoppedAt,
+	}
+	s.warmOrder = slices.DeleteFunc(s.warmOrder, func(id sdk.ID) bool { return id == s.ActiveThreadID })
+	s.warmOrder = append(s.warmOrder, s.ActiveThreadID)
+	for len(s.warmOrder) > maxWarmThreads {
+		evict := s.warmOrder[0]
+		s.warmOrder = s.warmOrder[1:]
+		delete(s.warmThreads, evict)
+	}
+}
+
+// SetActiveThread switches the viewed thread and expands its workspace,
+// restoring a warm cached transcript when available so switches paint on Frame 1.
 func (s *Store) SetActiveThread(id sdk.ID) {
 	if id == s.ActiveThreadID && s.Transcript != nil {
 		return
 	}
+	s.saveWarmActiveThread()
 	s.ActiveThreadID = id
-	s.ActiveState = nil
-	s.GitDiff = nil
 	s.GitDiffErr = nil
-	s.Subagents = nil
-	s.SubagentUsage = sdk.Usage{}
-	s.ActivePlanActivity = nil
-	s.RunTaskID = ""
-	s.RunStartedAt = time.Time{}
-	s.StoppedTaskID = ""
-	s.StoppedAt = time.Time{}
 	s.HistoryLoading = false
-	s.HistoryComplete = false
-	s.OldestEntryID = nil
+
 	if id.Valid() {
-		s.Transcript = sdk.NewTranscript(id)
+		if warm := s.warmThreads[id]; warm != nil && warm.transcript != nil {
+			s.Transcript = warm.transcript
+			s.ActiveState = warm.activeState
+			s.HistoryComplete = warm.historyComplete
+			s.OldestEntryID = warm.oldestEntryID
+			s.GitDiff = warm.gitDiff
+			s.Subagents = warm.subagents
+			s.SubagentUsage = warm.subagentUsage
+			s.ActivePlanActivity = warm.planActivity
+			s.RunTaskID = warm.runTaskID
+			s.RunStartedAt = warm.runStartedAt
+			s.StoppedTaskID = warm.stoppedTaskID
+			s.StoppedAt = warm.stoppedAt
+		} else {
+			s.Transcript = sdk.NewTranscript(id)
+			s.ActiveState = nil
+			s.GitDiff = nil
+			s.Subagents = nil
+			s.SubagentUsage = sdk.Usage{}
+			s.ActivePlanActivity = nil
+			s.RunTaskID = ""
+			s.RunStartedAt = time.Time{}
+			s.StoppedTaskID = ""
+			s.StoppedAt = time.Time{}
+			s.HistoryComplete = false
+			s.OldestEntryID = nil
+		}
 		delete(s.unread, id)
 		if info := s.Threads[id]; info != nil {
 			if info.LastMessageMS > s.lastSeenMS[id] {
@@ -538,14 +630,29 @@ func (s *Store) SetActiveThread(id sdk.ID) {
 		}
 	} else {
 		s.Transcript = nil
+		s.ActiveState = nil
+		s.GitDiff = nil
+		s.Subagents = nil
+		s.SubagentUsage = sdk.Usage{}
+		s.ActivePlanActivity = nil
+		s.RunTaskID = ""
+		s.RunStartedAt = time.Time{}
+		s.StoppedTaskID = ""
+		s.StoppedAt = time.Time{}
+		s.HistoryComplete = false
+		s.OldestEntryID = nil
 	}
+	s.entriesCacheValid = false
+	s.railPlansValid = false
 }
 
 // ApplySnapshot updates the active thread's live state and merges its transcript window.
-func (s *Store) ApplySnapshot(snap sdk.Snapshot, now time.Time) {
+// It reports whether any rail-visible metadata (status, unread, checkout) changed.
+func (s *Store) ApplySnapshot(snap sdk.Snapshot, now time.Time) bool {
 	if snap.State.Thread.ID != s.ActiveThreadID {
-		return
+		return false
 	}
+	wasConnected := s.Connected
 	s.Connected = true
 	s.ConnectErr = ""
 	st := snap.State
@@ -555,6 +662,7 @@ func (s *Store) ApplySnapshot(snap sdk.Snapshot, now time.Time) {
 		s.Transcript = sdk.NewTranscript(s.ActiveThreadID)
 	}
 	_ = s.Transcript.MergeWindow(snap)
+	s.entriesCacheValid = false
 	if len(st.Window.Entries) > 0 {
 		first := st.Window.Entries[0].ID
 		if s.OldestEntryID == nil || cmpIDAsc(first, *s.OldestEntryID) < 0 {
@@ -588,7 +696,9 @@ func (s *Store) ApplySnapshot(snap sdk.Snapshot, now time.Time) {
 		s.StoppedAt = time.Time{}
 	}
 
+	railChanged := !wasConnected
 	if info := s.Threads[s.ActiveThreadID]; info != nil {
+		prevStatus := info.Status
 		switch {
 		case st.Run != nil || len(st.Compactions) > 0:
 			info.Status = "running"
@@ -603,11 +713,19 @@ func (s *Store) ApplySnapshot(snap sdk.Snapshot, now time.Time) {
 			info.Status = "done"
 			info.RunStartedAt = time.Time{}
 		}
-		delete(s.unread, info.ID)
+		if info.Status != prevStatus {
+			railChanged = true
+		}
+		if s.unread[info.ID] {
+			delete(s.unread, info.ID)
+			railChanged = true
+		}
 		if st.Agent.CWD != "" && (info.Checkout == nil || info.Checkout.CWD == "") {
 			info.Checkout = &sdk.ThreadCheckout{Kind: "shared", CWD: st.Agent.CWD}
+			railChanged = true
 		}
 	}
+	return railChanged
 }
 
 // ApplyHistory merges an older history page into the active thread's transcript.
@@ -627,6 +745,7 @@ func (s *Store) ApplyHistory(threadID sdk.ID, page sdk.HistoryPage) {
 			Window: sdk.TranscriptWindow{Entries: page.Entries},
 		},
 	})
+	s.entriesCacheValid = false
 	first := page.Entries[0].ID
 	if s.OldestEntryID == nil || cmpIDAsc(first, *s.OldestEntryID) < 0 {
 		cp := first
@@ -703,7 +822,12 @@ func (s *Store) Entries() []sdk.Entry {
 	if s.Transcript == nil {
 		return nil
 	}
-	return s.Transcript.Entries()
+	if !s.entriesCacheValid || s.entriesCacheTranscript != s.Transcript {
+		s.entriesCache = s.Transcript.Entries()
+		s.entriesCacheTranscript = s.Transcript
+		s.entriesCacheValid = true
+	}
+	return s.entriesCache
 }
 
 func (s *Store) IsRunning() bool {
@@ -845,6 +969,8 @@ func (s *Store) ApplyPlans(update sdk.PlanListUpdate) {
 	s.Plans = slices.Clone(update.Plans)
 	s.PlansMore = update.More
 	s.PlansErr = nil
+	s.plansRev++
+	s.railPlansValid = false
 	if s.AutoOpenRunningSections && !s.plansAutoOpened {
 		for _, p := range s.Plans {
 			if !p.Closed && p.Done < p.Total && p.Running {
@@ -1003,6 +1129,12 @@ func (s *Store) PlanWorkspaceLabel(planWorkspace string) string {
 // RailPlans computes the exact groupings and counts for the rail's PLANS section.
 // Closed and Complete (done == total) plans never appear in the open rail rows.
 func (s *Store) RailPlans() RailPlansSummary {
+	if s.railPlansValid &&
+		s.railPlansCachedRev == s.plansRev &&
+		s.railPlansCachedWS == s.FocusedWorkspaceID &&
+		s.railPlansCachedLen == len(s.Plans) {
+		return s.railPlansCached
+	}
 	var out RailPlansSummary
 	for _, p := range s.Plans {
 		if p.Closed {
@@ -1031,6 +1163,11 @@ func (s *Store) RailPlans() RailPlansSummary {
 			out.OtherOpenCount++
 		}
 	}
+	s.railPlansCached = out
+	s.railPlansCachedRev = s.plansRev
+	s.railPlansCachedWS = s.FocusedWorkspaceID
+	s.railPlansCachedLen = len(s.Plans)
+	s.railPlansValid = true
 	return out
 }
 
@@ -1116,10 +1253,35 @@ func (s *Store) AllKnownSubagents() []LiveAgentInfo {
 	return out
 }
 
-// LiveSubagentCount returns the exact count of currently active subagents.
+// LiveSubagentCount returns the exact count of currently active subagents
+// without allocating intermediate slices or maps in the common case.
 // Both the rail AGENTS header and the status line read this single method.
 func (s *Store) LiveSubagentCount() int {
-	return len(s.LiveSubagents())
+	n := 0
+	for _, w := range s.Subagents {
+		if w.Active() {
+			n++
+		}
+	}
+	if !s.PlanSubagentOwner.Valid() || s.PlanSubagentOwner == s.ActiveThreadID || len(s.PlanSubagents) == 0 {
+		return n
+	}
+	for _, w := range s.PlanSubagents {
+		if !w.Active() {
+			continue
+		}
+		dup := false
+		for _, aw := range s.Subagents {
+			if aw.Active() && aw.ID == w.ID {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			n++
+		}
+	}
+	return n
 }
 
 // FindSubagent looks up a worker by ID across active thread and plan run rosters.

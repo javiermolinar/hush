@@ -22,23 +22,188 @@ import (
 // PlanViewModel renders the plan step view inside the main pane while the left
 // rail remains visible. Supports step navigation, multi-select, running, live
 // subagent tail, run history (h), refresh (r), full-width toggle (f), and Esc.
+type planFooterCacheKey struct {
+	width    int
+	themeRev uint64
+	ctxKnown bool
+	ctxPct   int
+}
+
+type workerTailCacheKey struct {
+	workerID        sdk.ID
+	status          string
+	cwd             string
+	textLen         int
+	textTailSig     uint64
+	width           int
+	maxLines        int
+	themeRev        uint64
+	emptyElapsedSec int
+}
+
+type workerTailCache struct {
+	key         workerTailCacheKey
+	lines       []string
+	valid       bool
+	stream      markdown.Stream
+	prefixEnd   int
+	prefixText  string
+	prefixLines []string
+	lastWidth   int
+	lastTheme   uint64
+	lastWorker  sdk.ID
+	lastCWD     string
+}
+
+func (c *workerTailCache) render(w sdk.Subagent, pal *theme.Palette, width, maxLines int, now, started time.Time) []string {
+	if maxLines <= 0 {
+		return nil
+	}
+	var themeRev uint64
+	if pal != nil {
+		themeRev = pal.Revision
+	}
+	raw := strings.TrimSpace(w.Text)
+	emptySec := 0
+	if raw == "" && !started.IsZero() {
+		emptySec = int(now.Sub(started).Seconds())
+	}
+	var tailSig uint64
+	if n := len(raw); n > 0 {
+		tailSig = fnvMix(14695981039346656037, raw[max(0, n-32):])
+	}
+	ck := workerTailCacheKey{
+		workerID:        w.ID,
+		status:          w.Status,
+		cwd:             w.CWD,
+		textLen:         len(raw),
+		textTailSig:     tailSig,
+		width:           width,
+		maxLines:        maxLines,
+		themeRev:        themeRev,
+		emptyElapsedSec: emptySec,
+	}
+	if c.valid && c.key == ck {
+		return c.lines
+	}
+
+	bodyW := max(10, width-3)
+	if raw == "" {
+		elapsed := ""
+		if !started.IsZero() {
+			elapsed = " · " + FormatElapsed(now.Sub(started))
+		}
+		out := []string{text.Fit(" "+pal.Ink(theme.RoleLive, "● "+text.OneLine(w.Status)+elapsed), width)}
+		c.key, c.lines, c.valid = ck, out, true
+		return out
+	}
+
+	safe := text.SafeText(raw)
+	md := markdown.Renderer{Palette: pal, Workspace: w.CWD}
+	proseW := max(6, bodyW-2)
+	accentBar := " " + pal.Ink(theme.RoleAccent, "│ ")
+
+	// Reuse rendered prefix up to the last completed tool-call line when append-only.
+	canReuse := c.lastWorker == w.ID && c.lastWidth == width && c.lastTheme == themeRev &&
+		c.lastCWD == w.CWD && c.prefixEnd > 0 && c.prefixEnd <= len(safe) &&
+		strings.HasPrefix(safe, c.prefixText)
+	if !canReuse {
+		c.prefixEnd = 0
+		c.prefixText = ""
+		c.prefixLines = nil
+		c.stream = markdown.Stream{}
+		c.lastWorker = w.ID
+		c.lastWidth = width
+		c.lastTheme = themeRev
+		c.lastCWD = w.CWD
+	}
+
+	all := append([]string(nil), c.prefixLines...)
+	tail := safe[c.prefixEnd:]
+	var proseBuf []string
+	flushProse := func(useStream bool) {
+		if len(proseBuf) == 0 {
+			return
+		}
+		src := strings.Join(proseBuf, "\n")
+		var rendered []string
+		if useStream {
+			rendered = c.stream.Render(md, src, proseW, false)
+		} else {
+			rendered = md.Render(src, proseW, false)
+		}
+		for _, wl := range rendered {
+			all = append(all, text.Fit(accentBar+wl, width))
+		}
+		proseBuf = proseBuf[:0]
+	}
+
+	pos := 0
+	for pos < len(tail) {
+		nl := strings.IndexByte(tail[pos:], '\n')
+		var line string
+		var nextPos int
+		if nl < 0 {
+			line = tail[pos:]
+			nextPos = len(tail)
+		} else {
+			line = tail[pos : pos+nl]
+			nextPos = pos + nl + 1
+		}
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "→ ") {
+			flushProse(false)
+			toolLine := "▸ " + strings.TrimPrefix(trimmed, "→ ")
+			role := theme.RoleQuiet
+			if strings.HasSuffix(trimmed, "· failed") {
+				role = theme.RoleError
+			}
+			all = append(all, text.Fit(" "+pal.Ink(role, text.Truncate(toolLine, bodyW)), width))
+			if nl >= 0 {
+				// Completed tool line is a safe stable prefix boundary.
+				c.prefixEnd += nextPos
+				c.prefixText = safe[:c.prefixEnd]
+				c.prefixLines = append([]string(nil), all...)
+				c.stream = markdown.Stream{}
+				tail = tail[nextPos:]
+				pos = 0
+				continue
+			}
+		} else {
+			proseBuf = append(proseBuf, line)
+		}
+		pos = nextPos
+	}
+	flushProse(true)
+
+	if len(all) > maxLines {
+		all = all[len(all)-maxLines:]
+	}
+	c.key, c.lines, c.valid = ck, all, true
+	return all
+}
+
 type PlanViewModel struct {
 	keys PlanKeys
 	help help.Model
 
-	planID        string
-	stepCursor    int
-	stepScroll    int
-	selectedSteps map[string]bool
-	historyMode   bool
-	historyCursor int
-	fullDetail    bool
-	detailScroll  int
-	lastThemeRev  uint64
-	fromRailKey   string
-	stepRowMap    []int // maps body-relative Y -> step index (or -1)
-	lastLeftW     int
-	lastBodyH     int
+	planID          string
+	stepCursor      int
+	stepScroll      int
+	selectedSteps   map[string]bool
+	historyMode     bool
+	historyCursor   int
+	fullDetail      bool
+	detailScroll    int
+	lastThemeRev    uint64
+	fromRailKey     string
+	stepRowMap      []int // maps body-relative Y -> step index (or -1)
+	lastLeftW       int
+	lastBodyH       int
+	tailCache       workerTailCache
+	footerCacheKey  planFooterCacheKey
+	footerCacheVal  string
+	footerCacheValid bool
 }
 
 func NewPlanViewModel(keys PlanKeys, pal *theme.Palette) PlanViewModel {
@@ -589,7 +754,7 @@ func (pv *PlanViewModel) renderDetailPane(store *Store, plan *sdk.Plan, pal *the
 	if activeRun != nil {
 		out = append(out, text.Spaces(width))
 		if worker != nil {
-			out = append(out, renderWorkerTailLines(*worker, pal, width, max(3, height-len(out)), now, store.SubagentStartedAt[worker.ID])...)
+			out = append(out, pv.tailCache.render(*worker, pal, width, max(3, height-len(out)), now, store.SubagentStartedAt[worker.ID])...)
 		} else {
 			out = append(out, text.Fit(" "+pal.Ink(theme.RoleLive, "● Running in thread #"+string(activeRun.ThreadID)), width))
 		}
@@ -655,15 +820,28 @@ func (pv *PlanViewModel) renderHistory(store *Store, plan *sdk.Plan, pal *theme.
 }
 
 func (pv *PlanViewModel) renderFooter(store *Store, pal *theme.Palette, width int) string {
+	ctx := store.ContextUsage()
+	var themeRev uint64
+	if pal != nil {
+		themeRev = pal.Revision
+	}
+	fk := planFooterCacheKey{width: width, themeRev: themeRev, ctxKnown: ctx.Known, ctxPct: ctx.Percent}
+	if pv.footerCacheValid && pv.footerCacheKey == fk {
+		return pv.footerCacheVal
+	}
 	ctxRight := ""
-	if ctx := store.ContextUsage(); ctx.Known {
+	if ctx.Known {
 		ctxRight = pal.Ink(theme.RoleQuiet, "ctx ") + ctxBar(ctx.Percent, pal) + " " + pal.Ink(theme.RoleQuiet, fmt.Sprintf("%d%%", ctx.Percent)) + " "
 	}
 	helpW := max(1, width-text.Width(ctxRight)-2)
 	pv.help.ShowAll = false
 	pv.help.SetWidth(helpW)
 	left := " " + pv.help.View(pv.keys)
-	return joinLeftRight(left, ctxRight, width)
+	val := joinLeftRight(left, ctxRight, width)
+	pv.footerCacheKey = fk
+	pv.footerCacheVal = val
+	pv.footerCacheValid = true
+	return val
 }
 
 func planProgressBar(done, total int, pal *theme.Palette) string {
@@ -1090,14 +1268,20 @@ func planSummaryBadge(p sdk.PlanSummary, pal *theme.Palette) (glyph string, stat
 
 // AgentLogModel renders a subagent's live public log in the main pane.
 type AgentLogModel struct {
-	keys         AgentLogKeys
-	help         help.Model
-	vp           viewport.Model
-	workerID     sdk.ID
-	fromRailKey  string
-	atBottom     bool
-	lastSig      string
-	lastThemeRev uint64
+	keys             AgentLogKeys
+	help             help.Model
+	vp               viewport.Model
+	workerID         sdk.ID
+	fromRailKey      string
+	atBottom         bool
+	lastSig          string
+	lastThemeRev     uint64
+	tailCache        workerTailCache
+	fittedBody       []string
+	footerCacheW     int
+	footerCacheRev   uint64
+	footerCacheVal   string
+	footerCacheValid bool
 }
 
 func NewAgentLogModel(keys AgentLogKeys, pal *theme.Palette) AgentLogModel {
@@ -1181,6 +1365,7 @@ func (al *AgentLogModel) ViewLines(store *Store, pal *theme.Palette, width, heig
 		al.lastThemeRev = pal.Revision
 		al.help.Styles = pal.HelpStyles()
 		al.lastSig = ""
+		al.footerCacheValid = false
 	}
 	if width <= 0 || height <= 0 {
 		return nil
@@ -1229,7 +1414,7 @@ func (al *AgentLogModel) ViewLines(store *Store, pal *theme.Palette, width, heig
 		al.lastSig = sig
 		var body []string
 		if !ok {
-			body = []string{"", "  " + pal.Ink(theme.RoleQuiet, "Subagent log no longer in roster.")}
+			body = []string{text.Spaces(width), text.Fit("  "+pal.Ink(theme.RoleQuiet, "Subagent log no longer in roster."), width)}
 		} else {
 			sub := info.WorkspaceName
 			if info.ThreadTitle != "" {
@@ -1241,36 +1426,47 @@ func (al *AgentLogModel) ViewLines(store *Store, pal *theme.Palette, width, heig
 			if info.Worker.CWD != "" {
 				sub += " · " + filepath.Base(filepath.Clean(info.Worker.CWD))
 			}
-			body = append(body, "  "+pal.Ink(theme.RoleQuiet, text.Truncate(sub, max(8, width-4))))
-			body = append(body, "")
-			body = append(body, renderWorkerTailLines(info.Worker, pal, width, 500, now, info.StartedAt)...)
+			body = append(body, text.Fit("  "+pal.Ink(theme.RoleQuiet, text.Truncate(sub, max(8, width-4))), width))
+			body = append(body, text.Spaces(width))
+			body = append(body, al.tailCache.render(info.Worker, pal, width, 500, now, info.StartedAt)...)
 			if info.Worker.Detail != "" {
-				body = append(body, "", "  "+pal.Ink(theme.RoleWarning, text.OneLine(info.Worker.Detail)))
+				body = append(body, text.Spaces(width), text.Fit("  "+pal.Ink(theme.RoleWarning, text.OneLine(info.Worker.Detail)), width))
 			}
 		}
+		al.fittedBody = body
 		al.vp.SetContent(strings.Join(body, "\n"))
 		if al.atBottom {
 			al.vp.GotoBottom()
 		}
 	}
 
-	vpLines := strings.Split(al.vp.View(), "\n")
-	for i := range bodyH {
-		line := ""
-		if i < len(vpLines) {
-			line = vpLines[i]
-		}
-		lines = append(lines, text.Fit(line, width))
-	}
-	if footerH == 2 {
-		lines = append(lines, pal.Ink(theme.RoleQuiet, strings.Repeat("─", width)))
-		al.help.SetWidth(max(1, width-2))
-		lines = append(lines, text.Fit(" "+al.help.View(al.keys), width))
-	} else if footerH == 1 {
-		al.help.SetWidth(max(1, width-2))
-		lines = append(lines, text.Fit(" "+al.help.View(al.keys), width))
-	}
 	blank := text.Spaces(width)
+	offset := al.vp.YOffset()
+	for i := range bodyH {
+		idx := offset + i
+		if idx >= 0 && idx < len(al.fittedBody) {
+			lines = append(lines, al.fittedBody[idx])
+		} else {
+			lines = append(lines, blank)
+		}
+	}
+	if footerH > 0 {
+		if footerH == 2 {
+			lines = append(lines, pal.Ink(theme.RoleQuiet, strings.Repeat("─", width)))
+		}
+		var themeRev uint64
+		if pal != nil {
+			themeRev = pal.Revision
+		}
+		if !al.footerCacheValid || al.footerCacheW != width || al.footerCacheRev != themeRev {
+			al.help.SetWidth(max(1, width-2))
+			al.footerCacheVal = text.Fit(" "+al.help.View(al.keys), width)
+			al.footerCacheW = width
+			al.footerCacheRev = themeRev
+			al.footerCacheValid = true
+		}
+		lines = append(lines, al.footerCacheVal)
+	}
 	for len(lines) < height {
 		lines = append(lines, blank)
 	}

@@ -1,0 +1,260 @@
+package v2
+
+import (
+	"slices"
+	"strings"
+
+	"github.com/javiermolinar/hush/sdk"
+	"github.com/javiermolinar/hush/tui/internal/text"
+)
+
+const maxCachedEntryBlocks = 128
+
+// transcriptBlock represents one visible historical entry (possibly owning a
+// collapsed tool burst) in the active thread's transcript.
+type transcriptBlock struct {
+	entryIdx int
+	entryID  sdk.ID
+	burst    *collapsedBurst
+	hasImage bool
+}
+
+type blockIndexKey struct {
+	threadID      sdk.ID
+	entryCount    int
+	firstEntryID  sdk.ID
+	lastEntryID   sdk.ID
+	showReasoning bool
+}
+
+type blockAnchor struct {
+	block int // [0, len(blocks)] where len(blocks) is the live tail
+	row   int // row offset inside block; len(block.lines) means the separator row after block
+}
+
+// transcriptViewport replaces bubbles/v2/viewport for the thread transcript so
+// only the rows actually visible on screen are rendered and fitted.
+type transcriptViewport struct {
+	width  int
+	height int
+
+	atBottom      bool
+	anchor        blockAnchor
+	topAnchor     blockAnchor
+	hasAbove      bool
+	pendingScroll int
+	yOffset       int
+
+	visibleLines       []string
+	visibleToggles     []bool
+	visibleCodeCopy    []CopyCodeBlockMsg
+	visibleHasCodeCopy []bool
+}
+
+func newTranscriptViewport(width, height int) transcriptViewport {
+	return transcriptViewport{
+		width:    max(1, width),
+		height:   max(1, height),
+		atBottom: true,
+	}
+}
+
+func (v *transcriptViewport) Width() int     { return v.width }
+func (v *transcriptViewport) Height() int    { return v.height }
+func (v *transcriptViewport) AtBottom() bool { return v.atBottom }
+func (v *transcriptViewport) YOffset() int   { return v.yOffset }
+
+func (v *transcriptViewport) SetWidth(w int) {
+	v.width = max(1, w)
+}
+
+func (v *transcriptViewport) SetHeight(h int) {
+	v.height = max(1, h)
+}
+
+func (v *transcriptViewport) GotoBottom() {
+	v.atBottom = true
+	v.pendingScroll = 0
+}
+
+func (v *transcriptViewport) GotoTop() {
+	v.atBottom = false
+	v.anchor = blockAnchor{block: 0, row: 0}
+	v.pendingScroll = 0
+	v.yOffset = 0
+}
+
+func (v *transcriptViewport) ScrollBy(delta int) {
+	if delta == 0 {
+		return
+	}
+	if delta < 0 {
+		if v.atBottom {
+			if !v.hasAbove {
+				return
+			}
+			v.atBottom = false
+			v.anchor = v.topAnchor
+		}
+		v.pendingScroll += delta
+		return
+	}
+	if v.atBottom {
+		return
+	}
+	v.pendingScroll += delta
+}
+
+func (v *transcriptViewport) PageUp()   { v.ScrollBy(-max(1, v.height)) }
+func (v *transcriptViewport) PageDown() { v.ScrollBy(max(1, v.height)) }
+
+type pendingToolCall struct {
+	args string
+	at   uint64
+}
+
+// blockIndexState maintains incremental burst-grouping and thought-folding
+// state across append-only transcript updates without allocating per-entry maps.
+type blockIndexState struct {
+	pending               map[string]pendingToolCall
+	curBurst              *collapsedBurst
+	pendingThoughtIdx     int
+	hasPendingThought     bool
+}
+
+func (st *blockIndexState) appendEntries(blocks []transcriptBlock, entries []sdk.Entry, baseIdx int, showReasoning bool) []transcriptBlock {
+	if len(entries) == 0 {
+		return blocks
+	}
+	for offset, e := range entries {
+		hasText := false
+		hasThought := false
+		hasOtherVisible := false
+		onlyToolResults := len(e.Messages) > 0
+		var ownedBurst *collapsedBurst
+		hideEntry := false
+
+		for _, msg := range e.Messages {
+			if msg.Role != "toolResult" {
+				onlyToolResults = false
+			}
+			switch msg.Role {
+			case "user":
+				st.hasPendingThought = false
+				st.curBurst = nil
+				hasOtherVisible = true
+			case "toolResult":
+				var call pendingToolCall
+				if st.pending != nil {
+					call = st.pending[msg.CallID]
+					delete(st.pending, msg.CallID)
+				}
+				if st.curBurst == nil {
+					st.curBurst = &collapsedBurst{ownerID: e.ID}
+					ownedBurst = st.curBurst
+					if !showReasoning && st.hasPendingThought && st.pendingThoughtIdx >= 0 && st.pendingThoughtIdx < len(blocks) {
+						blocks = slices.Delete(blocks, st.pendingThoughtIdx, st.pendingThoughtIdx+1)
+					}
+					st.hasPendingThought = false
+				} else {
+					hideEntry = true
+				}
+				st.curBurst.add(msg, call.args, call.at)
+			case "assistant":
+				if msg.StopReason == "aborted" || msg.Error != "" {
+					st.hasPendingThought = false
+					st.curBurst = nil
+					hasOtherVisible = true
+				}
+				for _, blk := range msg.Blocks {
+					switch blk.Type {
+					case "text":
+						if strings.TrimSpace(blk.Text) != "" {
+							hasText = true
+							st.hasPendingThought = false
+							st.curBurst = nil
+						}
+					case "thinking":
+						if strings.TrimSpace(blk.Text) != "" {
+							hasThought = true
+						}
+					case "toolCall":
+						if st.pending == nil {
+							st.pending = make(map[string]pendingToolCall)
+						}
+						st.pending[blk.ID] = pendingToolCall{args: string(blk.Arguments), at: msg.TimestampMS}
+					}
+				}
+			}
+		}
+		if onlyToolResults && ownedBurst == nil {
+			hideEntry = true
+		}
+		isThoughtOnly := hasThought && !hasText && !hasOtherVisible && !onlyToolResults
+		if isThoughtOnly && !showReasoning {
+			if st.curBurst != nil || st.hasPendingThought {
+				hideEntry = true
+			} else {
+				st.hasPendingThought = true
+				st.pendingThoughtIdx = len(blocks)
+			}
+		}
+		if hideEntry {
+			continue
+		}
+		blocks = append(blocks, transcriptBlock{
+			entryIdx: baseIdx + offset,
+			entryID:  e.ID,
+			burst:    ownedBurst,
+			hasImage: entryHasImage(e),
+		})
+	}
+	return blocks
+}
+
+type renderedRow struct {
+	line        string
+	anchor      blockAnchor
+	toggle      bool
+	hasCodeCopy bool
+	codeCopy    CopyCodeBlockMsg
+}
+
+func (v *transcriptViewport) setVisibleRows(rows []renderedRow, width, height int, hasAbove bool) {
+	if cap(v.visibleLines) < height {
+		v.visibleLines = make([]string, height)
+		v.visibleToggles = make([]bool, height)
+		v.visibleCodeCopy = make([]CopyCodeBlockMsg, height)
+		v.visibleHasCodeCopy = make([]bool, height)
+	} else {
+		v.visibleLines = v.visibleLines[:height]
+		v.visibleToggles = v.visibleToggles[:height]
+		v.visibleCodeCopy = v.visibleCodeCopy[:height]
+		v.visibleHasCodeCopy = v.visibleHasCodeCopy[:height]
+	}
+	blank := text.Spaces(width)
+	for i := range height {
+		if i < len(rows) {
+			v.visibleLines[i] = rows[i].line
+			v.visibleToggles[i] = rows[i].toggle
+			v.visibleCodeCopy[i] = rows[i].codeCopy
+			v.visibleHasCodeCopy[i] = rows[i].hasCodeCopy
+		} else {
+			v.visibleLines[i] = blank
+			v.visibleToggles[i] = false
+			v.visibleCodeCopy[i] = CopyCodeBlockMsg{}
+			v.visibleHasCodeCopy[i] = false
+		}
+	}
+	if len(rows) > 0 {
+		v.topAnchor = rows[0].anchor
+	} else {
+		v.topAnchor = blockAnchor{}
+	}
+	v.hasAbove = hasAbove
+	if !hasAbove {
+		v.yOffset = 0
+	} else {
+		v.yOffset = max(1, v.topAnchor.block*4+v.topAnchor.row)
+	}
+}
