@@ -1437,6 +1437,10 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 	}
 
 	blank := pal.PaintChrome(text.Spaces(width))
+	sectionDivider := strings.Repeat("─", width)
+	if pal != nil {
+		sectionDivider = pal.PaintChrome(pal.RailDividerInk.Paint(sectionDivider))
+	}
 	// Reserve the bottom padding row for rail hints or a drawer filter.
 	bodyHeight := railContentHeight(height)
 	r.lastBodyH = bodyHeight
@@ -1488,7 +1492,7 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 			r.sections[railSecWorkspaces].endY = len(out)
 		}
 		if secIdx > 0 && bodyHeight >= 5 {
-			appendRow(blank, -1)
+			appendRow(sectionDivider, -1)
 		}
 		s.startY = len(out)
 		if s.headerIdx >= 0 && s.headerIdx < len(r.items) {

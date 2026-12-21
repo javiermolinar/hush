@@ -304,3 +304,43 @@ func TestSemanticRoleContrastOnRealSurfaces(t *testing.T) {
 		})
 	}
 }
+
+func TestDarkChromeElevatedAcrossDarkTerminals(t *testing.T) {
+	cases := []struct {
+		name string
+		bg   color.NRGBA
+	}{
+		{"default-dark", RGB(0x0e1116)},
+		{"pure-black", RGB(0x000000)},
+		{"same-as-chrome", RGB(0x151a22)},
+		{"catppuccin-mocha", RGB(0x1e1e2e)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := Palette{
+				Background: tc.bg,
+				Profile:    colorprofile.TrueColor,
+				TrueColor:  true,
+			}
+			p.Refresh(NamedTheme{Name: TerminalName}, FillOn)
+			if !p.Fills || p.Light {
+				t.Fatalf("expected dark mode with fills enabled, got Light=%v Fills=%v", p.Light, p.Fills)
+			}
+			lg, _, _ := OKLab(tc.bg)
+			lc, _, _ := OKLab(p.Chrome)
+			lh, _, _ := OKLab(p.Highlight)
+			if lc-lg < 0.03 {
+				t.Errorf("%s: Chrome L=%.3f not visibly elevated above Ground L=%.3f", tc.name, lc, lg)
+			}
+			if lh-lc < 0.03 {
+				t.Errorf("%s: Highlight L=%.3f not visibly elevated above Chrome L=%.3f", tc.name, lh, lc)
+			}
+			for _, role := range []Role{RoleNormal, RoleStrong, RoleSecondary, RoleQuiet, RoleAccent} {
+				fg := p.Swatch(role)
+				if ContrastRatio(fg, p.Chrome) < MinTextContrast || ContrastRatio(fg, p.Highlight) < MinTextContrast {
+					t.Errorf("%s: role %d lost contrast on Chrome/Highlight", tc.name, role)
+				}
+			}
+		})
+	}
+}

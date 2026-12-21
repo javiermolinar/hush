@@ -70,12 +70,12 @@ var DefaultTokens = SemanticTokens{
 		DarkANSI: lipgloss.Black, LightANSI: lipgloss.White,
 	},
 	Chrome: AdaptiveToken{
-		DarkTrue: RGB(0x0b0e13), LightTrue: RGB(0xf6f7f9),
+		DarkTrue: RGB(0x151a22), LightTrue: RGB(0xf6f7f9),
 		Dark256: lipgloss.Color("232"), Light256: lipgloss.Color("254"),
 		DarkANSI: lipgloss.Black, LightANSI: lipgloss.White,
 	},
 	Highlight: AdaptiveToken{
-		DarkTrue: RGB(0x1b2233), LightTrue: RGB(0xd0def7),
+		DarkTrue: RGB(0x1e2840), LightTrue: RGB(0xd0def7),
 		Dark256: lipgloss.Color("236"), Light256: lipgloss.Color("153"),
 		DarkANSI: lipgloss.BrightBlack, LightANSI: lipgloss.BrightBlue,
 	},

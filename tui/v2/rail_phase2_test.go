@@ -285,4 +285,37 @@ func TestLightModeRailTintAndSelectionNoReverseInRexAndFillOff(t *testing.T) {
 			t.Fatalf("expected › active marker under FillOff, got %q", ansi.Strip(railPart))
 		}
 	})
+
+	t.Run("dark_mode_elevated_chrome_and_rail_section_hairlines", func(t *testing.T) {
+		m, _ := newGoldenFixtureModel(t, Options{Fills: FillAuto, ThemeName: "terminal"})
+		defer m.Close()
+		m.Update(tea.ColorProfileMsg{Profile: colorprofile.TrueColor})
+		m.Update(tea.BackgroundColorMsg{Color: theme.RGB(0x0e1116)})
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+
+		if m.palette.Chrome != theme.RGB(0x151a22) {
+			t.Fatalf("dark Chrome = %#v, want #151a22", m.palette.Chrome)
+		}
+		if m.palette.Highlight != theme.RGB(0x1e2840) {
+			t.Fatalf("dark Highlight = %#v, want #1e2840", m.palette.Highlight)
+		}
+
+		frame := m.View().Content
+		assertFrameGeometry(t, frame, 140, 30)
+		lines := strings.Split(frame, "\n")
+		wantRule := strings.Repeat("─", m.railWidth())
+		ruleCount := 0
+		for _, line := range lines[m.lastTopH:] {
+			railPart := strings.SplitN(line, m.palette.V2().RailDividerGlyph, 2)[0]
+			if ansi.Strip(railPart) == wantRule {
+				if !strings.Contains(railPart, m.palette.RailDividerInk.Start) || !strings.HasPrefix(railPart, m.palette.ChromeInk) {
+					t.Fatalf("expected rail section hairline painted in RailDividerInk on ChromeInk, got %q", railPart)
+				}
+				ruleCount++
+			}
+		}
+		if ruleCount != 2 {
+			t.Fatalf("expected 2 rail section hairlines (above PLANS and AGENTS), got %d", ruleCount)
+		}
+	})
 }

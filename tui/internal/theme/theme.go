@@ -227,9 +227,9 @@ func (p *Palette) Refresh(active NamedTheme, fillMode FillMode) {
 	}
 	p.SurfaceMode = surfaceMode
 	p.Fills = surfaceMode != SurfaceTransparent
-	var l float64
+	var l, a, b float64
 	if bg != nil {
-		l, _, _ = OKLab(bg)
+		l, a, b = OKLab(bg)
 	}
 	p.Light = bg != nil && l >= 0.6
 	switch active.Base {
@@ -247,13 +247,29 @@ func (p *Palette) Refresh(active NamedTheme, fillMode FillMode) {
 	p.ChromeInk, p.HighlightInk = "", ""
 	if p.Fills {
 		chrome := DefaultTokens.Chrome.Resolve(p.Light, profile)
+		highlight := DefaultTokens.Highlight.Resolve(p.Light, profile)
+		end := contrastEndpoint(bg)
 		if surfaceMode == SurfaceSolid {
 			chrome = bg
+		} else if !p.Light && chrome != nil {
+			// Ensure dark Chrome stays visibly elevated above the terminal ground
+			// even on mid-dark terminals (e.g. #151a22 or Mocha #1e1e2e).
+			if lc, _, _ := OKLab(chrome); math.Abs(lc-l) < 0.03 {
+				if lifted := FromLab(l+0.045, a, b); ContrastRatio(end, lifted) >= MinTextContrast {
+					chrome = lifted
+				}
+			}
+			if highlight != nil {
+				lc, _, _ := OKLab(chrome)
+				if lh, _, _ := OKLab(highlight); lh-lc < 0.03 {
+					if lifted := Blend(chrome, DefaultTokens.Blue.DarkTrue, 0.16); ContrastRatio(end, lifted) >= MinTextContrast {
+						highlight = lifted
+					}
+				}
+			}
 		}
-		highlight := DefaultTokens.Highlight.Resolve(p.Light, profile)
 		// Forced dark/light palettes may be opposite to the real terminal. In
 		// that case no single foreground can be read on both surfaces.
-		end := contrastEndpoint(bg)
 		if ContrastRatio(end, chrome) < MinTextContrast || ContrastRatio(end, highlight) < MinTextContrast {
 			p.SurfaceMode, p.Fills = SurfaceTransparent, false
 		} else {
