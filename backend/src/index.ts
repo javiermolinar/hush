@@ -19,7 +19,7 @@ import { WireError } from "../../server/src/wire.js";
 import { subagentToolName } from "../../server/src/subagents.js";
 import { runAuthCommand } from "./auth.js";
 import { registerBundledOAuthFlows } from "./auth-providers.js";
-import { credentialAdvice, credentialConfigurationFailed, hushCredentialStore } from "./credentials.js";
+import { credentialAdvice, hushCredentialStore } from "./credentials.js";
 import { nativeModelCatalog, nativeSelectionValidator, requireInstalledSelection } from "./model-catalog.js";
 import { delegateGit } from "./delegate-git.js";
 import { ModelOverlayError } from "./model-overlays.js";
@@ -88,12 +88,13 @@ export async function loadModels(config: BackendConfig) {
   await privateDirectory(config.agentDir, !config.ephemeral, config.ephemeral);
   const writes = new ProfileWrites();
   const credentials = config.faux ? new InMemoryCredentialStore() : (await hushCredentialStore(config.agentDir, {
-    createFile: !config.ephemeral, readOnly: config.ephemeral, writes,
+    readOnly: config.ephemeral, writes,
   })).credentials;
   const openRouterStore = config.faux ? undefined : openRouterModelsStore(join(config.agentDir, "openrouter-models.json"), writes);
-  const runtime = await createHushModels(credentials, join(config.agentDir, "models.json"), openRouterStore);
+  const secretVars = new Set<string>();
+  const runtime = await createHushModels(credentials, join(config.agentDir, "models.json"), openRouterStore, secretVars);
   if (config.faux) runtime.setProvider(makeFaux(config.ephemeral));
-  return { runtime, writes };
+  return { runtime, writes, secretVars };
 }
 
 export interface RunningBackend {
@@ -267,7 +268,10 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
       if (codemode) base.push(protect(codemode.extension));
       if (config.faux) base.push(protect(fauxTools));
       if (policy && !config.faux && !modelIssue) {
-        const servers = await readMcpServers(config.agentDir).catch(() => { log("mcp_config_invalid"); return []; });
+        const servers = await readMcpServers(config.agentDir, {
+          deniedEnv: hushModels?.secretVars,
+          secretVars: hushModels?.secretVars,
+        }).catch(() => { log("mcp_config_invalid"); return []; });
         if (servers.length) {
           mcp = workspaceMcp(servers, registry, policy);
           base.push(mcp.extension);
@@ -416,15 +420,16 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
       models: runtime, registry, settings, readOnly: !!modelIssue,
       telemetry: metrics?.telemetry,
       env: async ({ cwd, conversationId, read }, ctx) => {
+        const deniedEnv = hushModels?.secretVars;
         const assigned = await policy?.assignedEnvironment(conversationId, cwd, read, ctx);
-        if (assigned !== undefined) return assigned ? new LocalEnvironment(assigned.root, assigned.cwd) : undefined;
+        if (assigned !== undefined) return assigned ? new LocalEnvironment(assigned.root, assigned.cwd, deniedEnv) : undefined;
         const started = await policy?.threadStartEnvironment(conversationId, cwd, read, ctx);
-        if (started !== undefined) return started ? new LocalEnvironment(started.root, started.cwd) : undefined;
+        if (started !== undefined) return started ? new LocalEnvironment(started.root, started.cwd, deniedEnv) : undefined;
         const path = resources.directory(cwd);
         // Durable builds the env for every tool attempt, also after a wake or
         // recovery that skips beforeTool. Do not hand a tool an unchecked cwd.
         const authorized = authorizeWork ? await authorizeWork(cwd, ctx) : path;
-        return new LocalEnvironment(authorized, path);
+        return new LocalEnvironment(authorized, path, deniedEnv);
       },
       onReport: () => warn("harness_report"),
     }, context);
@@ -527,7 +532,7 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
 }
 
 const errorCode = (error: unknown) => error instanceof ModelOverlayError ? "models_configuration" : error instanceof BackendError ? error.code
-  : credentialConfigurationFailed(error) ? "credential_configuration" : "startup_failed";
+  : "startup_failed";
 
 async function main(entryUrl: string) {
   process.umask(0o077);
@@ -635,6 +640,6 @@ export async function runIfMain(url: string) {
     // The launcher maps known startup/hold failures to a non-restarting exit.
     process.exitCode = supervised &&
       ["service_owned", "data_locked", "store_profile", "store_cutover", "configuration", "socket_directory", "socket_unavailable",
-        "credential_configuration", "models_configuration", "wasm_pack"].includes(code) ? 78 : 1;
+        "models_configuration", "wasm_pack"].includes(code) ? 78 : 1;
   });
 }

@@ -62,7 +62,11 @@ func startStandaloneFixture(t *testing.T, root, cwd string, args ...string) (con
 
 func standaloneFixtureEnv(root string) []string {
 	// Do not inherit provider credentials into a loopback fixture.
-	return []string{"PATH=" + os.Getenv("PATH"), "HOME=" + root, "PI_CODING_AGENT_DIR=" + filepath.Join(root, "ignored-pi"), "NODE_NO_WARNINGS=1"}
+	env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + root, "PI_CODING_AGENT_DIR=" + filepath.Join(root, "ignored-pi"), "NODE_NO_WARNINGS=1"}
+	if helper := os.Getenv("HUSH_KEYRING_HELPER"); helper != "" {
+		env = append(env, "HUSH_KEYRING_HELPER="+helper)
+	}
+	return env
 }
 
 func grantStandaloneFixture(t *testing.T, root, cwd string) {
@@ -190,8 +194,7 @@ func TestStandaloneTUIPrompt(t *testing.T) {
 	makeDir(home)
 	makeDir(pi)
 	makeDir(project)
-	write(filepath.Join(home, "models.json"), fmt.Sprintf(`{"providers":{"fixture":{"baseUrl":%q,"api":"openai-completions","models":[{"id":"prompt-fixture","name":"Prompt fixture","reasoning":false,"contextWindow":20000,"maxTokens":500}]}}}`, provider.URL+"/v1"))
-	write(filepath.Join(home, "auth.json"), `{"fixture":{"type":"api_key","key":"fixture-not-a-secret"}}`)
+	write(filepath.Join(home, "models.json"), fmt.Sprintf(`{"providers":{"fixture":{"baseUrl":%q,"api":"openai-completions","apiKey":"fixture-not-a-secret","models":[{"id":"prompt-fixture","name":"Prompt fixture","reasoning":false,"contextWindow":20000,"maxTokens":500}]}}}`, provider.URL+"/v1"))
 	write(filepath.Join(pi, "SYSTEM.md"), "tui-pi-system-sentinel")
 	write(filepath.Join(pi, "APPEND_SYSTEM.md"), "tui-pi-append-sentinel")
 	write(filepath.Join(project, "SYSTEM.md"), "tui-project-system-sentinel")
@@ -373,20 +376,44 @@ func TestStandaloneTUIModelPicker(t *testing.T) {
 	for _, id := range fixtureIDs {
 		models = append(models, fmt.Sprintf(`{"id":%q,"name":%q,"reasoning":%t,"contextWindow":20000,"maxTokens":500}`, id, "Fixture "+id, id == firstModel))
 	}
-	modelsJSON := fmt.Sprintf(`{"providers":{"fixture":{"baseUrl":%q,"api":"openai-completions","models":[%s]}}}`, provider.URL+"/v1", strings.Join(models, ","))
+	const fixtureProvider = "kimi-coding"
+	modelsJSON := fmt.Sprintf(`{"providers":{%q:{"baseUrl":%q,"api":"openai-completions","models":[%s]}}}`, fixtureProvider, provider.URL+"/v1", strings.Join(models, ","))
 	if err := os.WriteFile(filepath.Join(home, "models.json"), []byte(modelsJSON), 0600); err != nil {
 		t.Fatal(err)
 	}
-	auth := filepath.Join(home, "auth.json")
-	const fixtureAuth = `{"fixture":{"type":"api_key","key":"local-fixture-key"}}`
-	if err := os.WriteFile(auth, []byte(fixtureAuth), 0600); err != nil {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyringDir := filepath.Join(root, "keyring-items")
+	if err := os.Mkdir(keyringDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	keyringHelper := filepath.Join(root, "keyring-helper.mjs")
+	helperScript := fmt.Sprintf(`#!%s
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const { operation, scope, provider = 'openai-codex', record } = JSON.parse(readFileSync(0, 'utf8'));
+if (!/^[a-f0-9]{64}$/.test(scope) || !/^[a-z-]+$/.test(provider)) process.exit(2);
+const file = join(%q, provider);
+if (operation === 'set') writeFileSync(file, JSON.stringify(record), { mode: 0o600 });
+else if (operation === 'delete') rmSync(file, { force: true });
+else if (operation === 'get' && existsSync(file)) process.stdout.write(readFileSync(file));
+`, nodeBin, keyringDir)
+	if err := os.WriteFile(keyringHelper, []byte(helperScript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HUSH_KEYRING_HELPER", keyringHelper)
+	keyringItem := filepath.Join(keyringDir, fixtureProvider)
+	const fixtureAuth = `{"type":"oauth","access":"local-fixture-key","refresh":"local-fixture-refresh","expires":9999999999999}`
+	if err := os.WriteFile(keyringItem, []byte(fixtureAuth), 0600); err != nil {
 		t.Fatal(err)
 	}
 	var id sdk.ID
 	var epoch string
 	for _, phase := range []string{"pick", "restart"} {
 		if !t.Run(phase, func(t *testing.T) {
-			ctx, client := startStandaloneFixture(t, root, cwd, "--model", "fixture/alpha")
+			ctx, client := startStandaloneFixture(t, root, cwd, "--model", fixtureProvider+"/alpha")
 			m, err := New(ctx, client, Options{ThreadID: id, NewThread: sdk.NewThread{CWD: cwd}, ReducedMotion: true, Intro: &IntroOptions{}})
 			if err != nil {
 				t.Fatal(err)
@@ -419,7 +446,7 @@ func TestStandaloneTUIModelPicker(t *testing.T) {
 				}
 				m.Update(open())
 				if len(m.sheet.choices) != sdk.ModelCatalogLimit || slices.ContainsFunc(m.sheet.choices, func(c x.Choice) bool {
-					return strings.HasSuffix(c.Label, "fixture/"+firstModel)
+					return strings.HasSuffix(c.Label, fixtureProvider+"/"+firstModel)
 				}) {
 					t.Fatal("fixture did not crowd out the model in the default page")
 				}
@@ -430,7 +457,7 @@ func TestStandaloneTUIModelPicker(t *testing.T) {
 				m.Update(press(m, 'l', tea.ModCtrl)())
 				_, search := m.Update(tea.PasteMsg{Content: strings.ToUpper(firstModel)})
 				m.Update(search())
-				if len(m.sheet.choices) != 1 || m.sheet.choices[0].Label != "fixture/"+firstModel {
+				if len(m.sheet.choices) != 1 || m.sheet.choices[0].Label != fixtureProvider+"/"+firstModel {
 					t.Fatal("draft catalog search did not find the model beyond the first page")
 				}
 				assertFrame(t, m)
@@ -457,7 +484,7 @@ func TestStandaloneTUIModelPicker(t *testing.T) {
 					}
 				}
 				unchanged()
-				if err := os.WriteFile(auth, []byte(`{}`), 0600); err != nil {
+				if err := os.Remove(keyringItem); err != nil {
 					t.Fatal(err)
 				}
 				rejected := m.sendPrompt(sdk.Steer)().(workMsg)
@@ -469,7 +496,7 @@ func TestStandaloneTUIModelPicker(t *testing.T) {
 					t.Fatal("rejected creation lost the draft or staged model")
 				}
 				unchanged()
-				if err := os.WriteFile(auth, []byte(fixtureAuth), 0600); err != nil {
+				if err := os.WriteFile(keyringItem, []byte(fixtureAuth), 0600); err != nil {
 					t.Fatal(err)
 				}
 				msg := m.sendPrompt(sdk.Steer)().(workMsg)
@@ -553,7 +580,7 @@ func TestStandaloneTUIModelPicker(t *testing.T) {
 					open()
 					at := -1
 					for i, choice := range m.sheet.choices {
-						if strings.HasSuffix(choice.Label, "fixture/"+want) {
+						if strings.HasSuffix(choice.Label, fixtureProvider+"/"+want) {
 							at = i
 							break
 						}
@@ -594,7 +621,7 @@ func TestStandaloneTUIModelPicker(t *testing.T) {
 				if m.notice.text != "Thinking level updated" {
 					t.Fatalf("native thinking action: %s", m.notice.text)
 				}
-				late := sdk.Model{Provider: "fixture", ModelID: "zz-69"}
+				late := sdk.Model{Provider: fixtureProvider, ModelID: "zz-69"}
 				lateThread, err := client.NewThread(ctx, sdk.NewThread{CWD: cwd, Model: &late})
 				if err != nil {
 					t.Fatal(err)
@@ -604,7 +631,7 @@ func TestStandaloneTUIModelPicker(t *testing.T) {
 					catalog.Models[1].Model.ModelID != "alpha" {
 					t.Fatalf("cap did not retain and prioritize current/default: %v", err)
 				}
-				missing := sdk.Model{Provider: "fixture", ModelID: "removed"}
+				missing := sdk.Model{Provider: fixtureProvider, ModelID: "removed"}
 				thread, err := client.NewThread(ctx, sdk.NewThread{CWD: cwd, Model: &missing})
 				if err != nil {
 					t.Fatal(err)
@@ -620,11 +647,11 @@ func TestStandaloneTUIModelPicker(t *testing.T) {
 				t.Fatal("saved selection lost on restart")
 			}
 			ask("beta", "after restart")
-			if err := os.WriteFile(auth, []byte(`{}`), 0600); err != nil {
+			if err := os.Remove(keyringItem); err != nil {
 				t.Fatal(err)
 			}
 			open()
-			if !strings.Contains(m.sheet.choices[0].Label, "Current (unavailable) · fixture/beta") {
+			if !strings.Contains(m.sheet.choices[0].Label, "Current (unavailable) · "+fixtureProvider+"/beta") {
 				t.Fatal("unavailable selection lost from picker")
 			}
 			press(m, tea.KeyEnter, 0)
@@ -932,8 +959,7 @@ func TestStandaloneTUIStopRace(t *testing.T) {
 	if err := os.Mkdir(home, 0700); err != nil {
 		t.Fatal(err)
 	}
-	write(filepath.Join(home, "models.json"), fmt.Sprintf(`{"providers":{"fixture":{"baseUrl":%q,"api":"openai-completions","models":[{"id":"stop-fixture","name":"Stop fixture","reasoning":false,"contextWindow":20000,"maxTokens":500}]}}}`, provider.URL+"/v1"))
-	write(filepath.Join(home, "auth.json"), `{"fixture":{"type":"api_key","key":"local-fixture-key"}}`)
+	write(filepath.Join(home, "models.json"), fmt.Sprintf(`{"providers":{"fixture":{"baseUrl":%q,"api":"openai-completions","apiKey":"local-fixture-key","models":[{"id":"stop-fixture","name":"Stop fixture","reasoning":false,"contextWindow":20000,"maxTokens":500}]}}}`, provider.URL+"/v1"))
 	ctx, client := startStandaloneFixture(t, root, cwd, "--model", "fixture/stop-fixture")
 	peer := sdk.NewClient(filepath.Join(home, "runtime", "hush.sock"), sdk.ClientOptions{RequiredCapabilities: map[string]uint64{"hushProfile": 1}})
 	defer peer.Close()

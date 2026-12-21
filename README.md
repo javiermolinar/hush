@@ -120,10 +120,13 @@ user service, use `hush service restart` instead.
 Run `hush service install` as the desktop login user to opt in to a macOS
 LaunchAgent or Linux systemd user unit. Stop any manually started backend first
 with `hush stop`. The service pins the Hush, Node, bundle, and keyring helper
-paths. On macOS, it adds `/opt/homebrew/bin` and `/usr/local/bin` to `PATH`
-after the system directories. It does not inherit shell-only credentials, change
-the credential store, or enable Linux linger. Unlock the login Keychain or Secret
-Service before using keyring credentials. Check `hush service status` and
+paths. On startup, the supervised runner captures your login shell's
+environment (`PATH` and environment variables) in memory without writing env
+files to disk, falling back to `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`
+on macOS or `/usr/bin:/bin` on Linux if the probe fails. Run
+`hush service restart` to pick up shell configuration changes. It does not
+enable Linux linger. Unlock the login Keychain or Secret Service before using
+OAuth `/login` credentials. Check `hush service status` and
 `~/.hush/supervisor.log` for attention; reattach with `hush` or `hush --thread ID`.
 
 Use `hush service restart` for a normal restart, `hush service pause` before a

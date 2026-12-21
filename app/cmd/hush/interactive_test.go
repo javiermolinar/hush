@@ -17,10 +17,17 @@ func TestProviderLoginOnlyOnManagedHushHost(t *testing.T) {
 	if localProviderLogin(headless.InteractiveOptions{Socket: "/remote.sock", Local: &local}) != nil {
 		t.Fatal("provider login available in attach-only mode")
 	}
+	if localProviderLoginV2(headless.InteractiveOptions{Socket: "/remote.sock", Local: &local}) != nil {
+		t.Fatal("v2 provider login available in attach-only mode")
+	}
 	o := headless.InteractiveOptions{Bundle: "/trusted/backend.mjs"}
 	login := localProviderLogin(o)
 	if login == nil || len(login.Providers) != 9 || login.Providers[0].ID != "openai-codex" {
 		t.Fatal("the managed Hush profile did not offer the OAuth providers with Codex first")
+	}
+	loginV2 := localProviderLoginV2(o)
+	if loginV2 == nil || len(loginV2.Providers) != 9 || loginV2.Providers[0].ID != "openai-codex" {
+		t.Fatal("the managed Hush profile did not offer the v2 OAuth providers with Codex first")
 	}
 	for _, provider := range login.Providers {
 		want := []string{"auth", "login"}
@@ -32,13 +39,23 @@ func TestProviderLoginOnlyOnManagedHushHost(t *testing.T) {
 		if err != nil || !slices.Equal(cmd.Args[1:], want) {
 			t.Fatalf("expected local auth for %s with the same backend override, got %v (%v)", provider.ID, cmd, err)
 		}
+		cmdV2, err := loginV2.Command(t.Context(), provider.ID)
+		if err != nil || !slices.Equal(cmdV2.Args[1:], want) {
+			t.Fatalf("expected v2 local auth for %s with the same backend override, got %v (%v)", provider.ID, cmdV2, err)
+		}
 	}
 	if _, err := login.Command(t.Context(), "unknown-provider"); err == nil {
 		t.Fatal("prepared a sign-in command for an unsupported provider")
 	}
+	if _, err := loginV2.Command(t.Context(), "unknown-provider"); err == nil {
+		t.Fatal("v2 prepared a sign-in command for an unsupported provider")
+	}
 	t.Setenv("HUSH_SOCKET", "/remote.sock")
 	if localProviderLogin(o) != nil {
 		t.Fatal("provider login available with HUSH_SOCKET set")
+	}
+	if localProviderLoginV2(o) != nil {
+		t.Fatal("v2 provider login available with HUSH_SOCKET set")
 	}
 }
 

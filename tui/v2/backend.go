@@ -358,6 +358,7 @@ type stagedImageLoadedMsg struct {
 }
 type SlashCommandMsg struct {
 	Command string
+	Args    string
 	Raw     string
 }
 type AbortThreadMsg struct{ ThreadID sdk.ID }

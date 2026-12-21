@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { collapseProgressBars, customizeCodingTools, defaultBashTimeoutSec, formatEditDiff, formatHeadTailOutput } from "../../dist/backend/src/coding-tools.js";
-import { LocalEnvironment } from "../../dist/backend/src/resources.js";
+import { buildToolEnv, LocalEnvironment } from "../../dist/backend/src/resources.js";
 
 // Spill an output and return what the harness retains: its last 2000 lines, within 50 KB.
 async function spillOutput(t, text) {
@@ -223,4 +223,60 @@ test("edit diffs keep a loosely matched run whole and leave short runs alone", a
   const sent = [{ oldText: "x", newText: Array.from({ length: 6 }, (_, i) => `line ${i + 1}`).join("\n") }];
   assert.equal(formatEditDiff(run(5), sent), run(5));
   assert.equal(formatEditDiff(run(6), sent), ["+ 1 line 1", "+ 2 line 2", "+   … 2 lines as sent …", "+ 5 line 5", "+ 6 line 6"].join("\n"));
+});
+
+test("LocalEnvironment inherits process.env for bash while stripping internals, provider keys, and config secrets", async t => {
+  const dir = await mkdtemp("/tmp/hush-env-");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const vars = {
+    GOPATH: "/work/go",
+    XDG_CONFIG_HOME: "/work/xdg",
+    GH_TOKEN: "gh-dev-token",
+    AWS_PROFILE: "dev-profile",
+    CUSTOM_DEV_VAR: "custom-ok",
+    OPENAI_API_KEY: "openai-secret",
+    ANTHROPIC_API_KEY: "anthropic-secret",
+    AWS_ACCESS_KEY_ID: "AKIA-TEST-KEY",
+    AWS_SECRET_ACCESS_KEY: "aws-secret-value",
+    AWS_SESSION_TOKEN: "aws-session-value",
+    HUSH_KEYRING_HELPER: "/usr/local/bin/hush",
+    DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus",
+    NODE_OPTIONS: "--max-old-space-size=4096",
+    PI_TEST_INTERNAL: "pi-internal",
+    CUSTOM_MODEL_SECRET: "model-overlay-secret",
+    CUSTOM_MCP_SECRET: "mcp-secret",
+  };
+  const saved = Object.fromEntries(Object.keys(vars).map(k => [k, process.env[k]]));
+  Object.assign(process.env, vars);
+  t.after(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  const denied = new Set(["CUSTOM_MODEL_SECRET", "CUSTOM_MCP_SECRET"]);
+  const built = buildToolEnv(denied);
+  assert.equal(built.GOPATH, "/work/go");
+  assert.equal(built.XDG_CONFIG_HOME, "/work/xdg");
+  assert.equal(built.GH_TOKEN, "gh-dev-token");
+  assert.equal(built.AWS_PROFILE, "dev-profile");
+  assert.equal(built.CUSTOM_DEV_VAR, "custom-ok");
+  for (const secret of ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+    "HUSH_KEYRING_HELPER", "DBUS_SESSION_BUS_ADDRESS", "NODE_OPTIONS", "PI_TEST_INTERNAL", "CUSTOM_MODEL_SECRET", "CUSTOM_MCP_SECRET"]) {
+    assert.equal(Object.hasOwn(built, secret), false, `${secret} should be stripped`);
+  }
+
+  const env = new LocalEnvironment(dir, dir, denied);
+  let stdout = "";
+  const res = await env.exec(
+    'printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" "$GOPATH" "$XDG_CONFIG_HOME" "$GH_TOKEN" "$AWS_PROFILE" "$CUSTOM_DEV_VAR" ' +
+    '"$OPENAI_API_KEY" "$ANTHROPIC_API_KEY" "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" "$AWS_SESSION_TOKEN" ' +
+    '"$HUSH_KEYRING_HELPER" "$DBUS_SESSION_BUS_ADDRESS" "$NODE_OPTIONS" "$CUSTOM_MODEL_SECRET" "$CUSTOM_MCP_SECRET"',
+    { onOutput: text => { stdout += text; } },
+    context,
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.value.exitCode, 0);
+  assert.equal(stdout, "/work/go|/work/xdg|gh-dev-token|dev-profile|custom-ok||||||||||");
 });

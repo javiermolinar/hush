@@ -301,6 +301,26 @@ func TestCodexAuthLoopback(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(home) })
 	dir := filepath.Join(home, ".hush")
 	authFile := filepath.Join(dir, "auth.json")
+	keyringDir := filepath.Join(home, "keyring-items")
+	if err := os.Mkdir(keyringDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keyringHelper := filepath.Join(home, "keyring-helper.mjs")
+	helperScript := fmt.Sprintf(`#!%s
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const { operation, scope, provider = 'openai-codex', record } = JSON.parse(readFileSync(0, 'utf8'));
+if (!/^[a-f0-9]{64}$/.test(scope) || !/^[a-z-]+$/.test(provider)) process.exit(2);
+const file = join(%q, provider);
+if (operation === 'set') writeFileSync(file, JSON.stringify(record), { mode: 0o600 });
+else if (operation === 'delete') rmSync(file, { force: true });
+else if (operation === 'get' && existsSync(file)) process.stdout.write(readFileSync(file));
+`, node, keyringDir)
+	if err := os.WriteFile(keyringHelper, []byte(helperScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	codexItem := filepath.Join(keyringDir, "openai-codex")
+	otherItem := filepath.Join(keyringDir, "openai")
 	runtimeDir := filepath.Join(dir, "runtime")
 	socket := filepath.Join(runtimeDir, "hush.sock")
 	entry := filepath.Join(home, "fixture.mjs")
@@ -417,7 +437,7 @@ func TestCodexAuthLoopback(t *testing.T) {
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build CLI: %v; %s", err, output)
 	}
-	env := []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "LANG=C", "NODE_NO_WARNINGS=1", "HUSH_BACKEND=" + entry}
+	env := []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "LANG=C", "NODE_NO_WARNINGS=1", "HUSH_BACKEND=" + entry, "HUSH_KEYRING_HELPER=" + keyringHelper}
 	var ordinary strings.Builder
 	command := func(exe string, args ...string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, exe, args...)
@@ -582,19 +602,20 @@ func TestCodexAuthLoopback(t *testing.T) {
 	failure(call("auth.login", `{}`), "unknown_method", "")
 	signedIn := interactive([][2]string{{"[1] Browser", "1\n"}, {"(hidden)", manual + "\n"}}, 0, "signed in with OAuth")
 	auth("status", 0, "OAuth configured")
-	for path, mode := range map[string]os.FileMode{dir: 0o700, authFile: 0o600} {
-		if st, err := os.Stat(path); err != nil || st.Mode().Perm() != mode {
-			t.Fatalf("wrong private profile mode: %v; %v", st, err)
-		}
+	if st, err := os.Stat(dir); err != nil || st.Mode().Perm() != 0o700 {
+		t.Fatalf("wrong private profile mode: %v; %v", st, err)
+	}
+	if _, err := os.Stat(authFile); !os.IsNotExist(err) {
+		t.Fatalf("Hush created plaintext auth.json: %v", err)
 	}
 	catalog(true)
 	kept := ask("active-login", "done")
 	other := result(call("thread.new", `{"model":{"provider":"openai","modelId":"gpt-4.1"}}`))["id"]
 	failure(call("submit", fmt.Sprintf(`{"threadId":%q,"requestId":"no-fallback","text":"No fallback","whenBusy":"reject"}`, other)),
 		"invalid_request", "Selected model unavailable")
-	saved := readFile(authFile)
+	saved := readFile(codexItem)
 	cancelled := interactive([][2]string{{"[1] Browser", "2\n"}, {"Waiting for browser approval", "\x03"}}, 130, "sign-in cancelled")
-	if !bytes.Equal(saved, readFile(authFile)) {
+	if !bytes.Equal(saved, readFile(codexItem)) {
 		t.Fatal("cancelled login replaced the prior credential")
 	}
 	history := func() []byte {
@@ -620,20 +641,23 @@ func TestCodexAuthLoopback(t *testing.T) {
 		t.Fatal("unexpected login exchanges or generation credentials")
 	}
 
-	// Age the fixture credential on disk only while the host is stopped.
-	var credentials map[string]map[string]any
-	if err := json.Unmarshal(saved, &credentials); err != nil {
+	// Age the fixture credential in the keyring only while the host is stopped.
+	var codexRecord map[string]any
+	if err := json.Unmarshal(saved, &codexRecord); err != nil {
 		t.Fatal(err)
 	}
-	credentials["openai-codex"]["expires"] = 1
-	credentials["other-fixture-provider"] = map[string]any{"type": "api_key", "key": altKey}
-	aged, _ := json.Marshal(credentials)
-	if err := os.WriteFile(authFile, aged, 0o600); err != nil {
+	codexRecord["expires"] = 1
+	aged, _ := json.Marshal(codexRecord)
+	if err := os.WriteFile(codexItem, aged, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	otherRecord := []byte(fmt.Sprintf(`{"type":"oauth","access":%q,"refresh":"other-refresh","expires":9999999999999}`, altKey))
+	if err := os.WriteFile(otherItem, otherRecord, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	private := command(binary, "--no-session", "--print", "private invocation with stale OAuth")
 	if output, err := private.CombinedOutput(); err == nil || !bytes.Contains(output, []byte("do not refresh OAuth")) ||
-		!bytes.Equal(readFile(authFile), aged) {
+		!bytes.Equal(readFile(codexItem), aged) {
 		t.Fatal("private invocation did not reject stale OAuth without a write")
 	}
 	call, stop = boot()
@@ -648,14 +672,13 @@ func TestCodexAuthLoopback(t *testing.T) {
 	refreshOK := len(refreshes) == 1 && refreshes[0] == refresh && len(bearers) == 3 && bearers[2] == "Bearer "+fresh
 	failGeneration = true
 	mu.Unlock()
-	var persisted map[string]map[string]any
-	if err := json.Unmarshal(readFile(authFile), &persisted); err != nil {
-		t.Fatal("invalid persisted credential file")
+	var codex map[string]any
+	if err := json.Unmarshal(readFile(codexItem), &codex); err != nil {
+		t.Fatal("invalid persisted credential record")
 	}
-	codex := persisted["openai-codex"]
 	expires, _ := codex["expires"].(float64)
 	if !refreshOK || codex["type"] != "oauth" || codex["access"] != fresh || codex["refresh"] != rotated ||
-		expires <= float64(time.Now().UnixMilli()) || persisted["other-fixture-provider"]["key"] != altKey {
+		expires <= float64(time.Now().UnixMilli()) || !bytes.Equal(readFile(otherItem), otherRecord) {
 		t.Fatal("expected one refresh, a generation using the new bearer, and persisted rotation without changing the other entry")
 	}
 	if page := history(); bytes.Equal(page, priorHistory) || !bytes.Contains(page, []byte("Loopback Codex reply")) {
@@ -710,12 +733,14 @@ func TestCodexAuthLoopback(t *testing.T) {
 		t.Fatal(err)
 	}
 	auth("logout", 0, "configured alternative remains")
-	remaining := map[string]map[string]any{}
-	if err := json.Unmarshal(readFile(authFile), &remaining); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(codexItem); !os.IsNotExist(err) {
+		t.Fatalf("logout kept the managed credential: %v", err)
 	}
-	if string(readFile(models)) != config || remaining["openai-codex"] != nil || remaining["other-fixture-provider"]["key"] != altKey {
-		t.Fatal("logout changed unrelated auth or kept the managed credential")
+	if string(readFile(models)) != config || !bytes.Equal(readFile(otherItem), otherRecord) {
+		t.Fatal("logout changed unrelated auth or models.json")
+	}
+	if _, err := os.Stat(authFile); !os.IsNotExist(err) {
+		t.Fatalf("Hush created plaintext auth.json: %v", err)
 	}
 	ordinary.Write(readFile(filepath.Join(runtimeDir, "hush.log")))
 	for _, secret := range []string{account, original, fresh, refresh, rotated, manual, deviceCode, deviceID, diagnostic, altKey} {

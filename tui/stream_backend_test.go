@@ -68,8 +68,7 @@ func TestStreamFromBackend(t *testing.T) {
 	}
 	for name, body := range map[string]string{
 		"settings.json": `{"defaultProvider":"fixture","defaultModel":"fixture","retry":{"enabled":false},"compaction":{"enabled":false}}`,
-		"auth.json":     `{"fixture":{"type":"api_key","key":"local-test-only"}}`,
-		"models.json":   `{"providers":{"fixture":{"baseUrl":"` + server.URL + `/v1","api":"openai-completions","models":[{"id":"fixture","name":"Fixture","reasoning":false,"contextWindow":20000,"maxTokens":500}]}}}`,
+		"models.json":   `{"providers":{"fixture":{"baseUrl":"` + server.URL + `/v1","api":"openai-completions","apiKey":"local-test-only","models":[{"id":"fixture","name":"Fixture","reasoning":false,"contextWindow":20000,"maxTokens":500}]}}}`,
 	} {
 		if err := os.WriteFile(filepath.Join(profile, name), []byte(body), 0600); err != nil {
 			t.Fatal(err)

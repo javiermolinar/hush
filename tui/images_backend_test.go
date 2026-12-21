@@ -67,8 +67,7 @@ func TestImageFromDropToModelAndFork(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, body := range map[string]string{
-		"auth.json": `{"fixture":{"type":"api_key","key":"local-test-only"}}`,
-		"models.json": `{"providers":{"fixture":{"baseUrl":"` + provider.URL + `/v1","api":"openai-completions","models":[` +
+		"models.json": `{"providers":{"fixture":{"baseUrl":"` + provider.URL + `/v1","api":"openai-completions","apiKey":"local-test-only","models":[` +
 			`{"id":"vision","name":"Vision fixture","input":["text","image"],"inputLimits":{"images":{"resize":{"maxWidth":96,"maxHeight":96,"maxBytes":50000}}},"contextWindow":20000,"maxTokens":500},` +
 			`{"id":"text","name":"Text fixture","input":["text"],"contextWindow":20000,"maxTokens":500}]}}}`,
 	} {

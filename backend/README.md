@@ -12,8 +12,9 @@ node dist/hush-backend.mjs --data-dir /path/to/private/hush --cwd /path/to/proje
 The resulting Unix socket is `<data-dir>/hush.sock` (mode 0600). The directory must belong to the caller and have mode
 0700; a missing directory is created with that mode. The default Hush profile is `~/.hush/` on
 the backend host; `--data-dir` defaults to `~/.hush/runtime/`. The profile may hold
-`credential-store`, `auth.json` and `models.json`; the files must be private and owned by the user.
-Hush uses Pi AI's built-in model catalog and OAuth flows with its own credential files.
+`models.json`, `settings.json`, `mcp.json`, and `skills.json`; the files must be private and owned by the user.
+Hush uses Pi AI's built-in model catalog, resolves API-key providers from the backend environment,
+and stores OAuth logins from `/login` or `hush auth login` exclusively in the OS keyring (never in plaintext files).
 It discovers additional OpenRouter chat models as described below. It does not
 install Pi, read Pi resources or load project-local `.hush/` settings.
 Hush does not read or migrate Pi stores or session files.
@@ -147,8 +148,8 @@ endpoint in that state. On a new profile, startup refuses to create a store unti
 
 The equivalent bundle commands are
 `node dist/hush-backend.mjs auth login|status|logout [PROVIDER]`.
-There is no socket auth method. Login requires a TTY and writes to the selected
-Hush credential store. It shows browser or device instructions only on the login
+There is no socket auth method. Login requires a TTY and writes the OAuth
+credential to the OS keyring. It shows browser or device instructions only on the login
 terminal; manually pasted codes and redirect URLs are not echoed. Cancel before
 the provider exchange commits to keep the previous login. Logout removes the
 selected Hush credential locally; it does not revoke the provider session or
@@ -172,40 +173,27 @@ Set `HUSH_MODEL_CATALOG_OFFLINE=1` in the backend environment to disable only th
 catalog network requests. A provider-level OpenRouter proxy is not probed and does
 not use this cache. `--no-session` may read the cache but never refreshes it.
 
-### Choose the store
+### Keyring storage and environment API keys
 
-The default for compatibility is `file`, which uses private `~/.hush/auth.json`.
-To use the OS keyring, finish auth operations and stop the Hush daemon (SIGTERM
-the matching backend or wait for idle shutdown). While still on the old store,
-run `hush auth logout PROVIDER` for each credential you want to remove. Do not
-remove the whole `auth.json` if it contains credentials you need to keep. Existing
-backups are not scrubbed. Then select the new store and sign in again:
+Hush stores `/login` and `hush auth login` OAuth credentials exclusively in the
+OS keyring and never writes plaintext `~/.hush/auth.json` token files. Built-in
+API-key providers (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`,
+`GEMINI_API_KEY`, etc.) resolve automatically from the backend host environment
+without requiring a keyring, including on headless Linux hosts.
 
-```sh
-(umask 077; mkdir -p "$HOME/.hush"; printf 'keyring\n' > "$HOME/.hush/credential-store")
-chmod 600 "$HOME/.hush/credential-store"
-hush auth login
-```
+The keyring keeps one complete OAuth record per provider and Hush profile on
+the backend host. It uses the backend account's default Keychain on macOS and
+an unlocked Secret Service in its local Linux D-Bus session. Start Hush from
+that account/session. Hush does not start, unlock or prompt for a keyring; when
+it is inaccessible, unlock or authorize access in the OS and retry
+`hush auth status`. A manually started Node backend needs `HUSH_KEYRING_HELPER`
+set to the trusted absolute path of the installed `hush` binary. Managed starts,
+the login service, and `hush auth` set this themselves.
 
-Use `file` in the same selector to switch back, with the same stop/logout steps.
-There is no migration, mixing, or automatic fallback. A running backend
-refuses new credential reads if the selection changes; restart it to adopt
-the new setting.
-
-Keyring mode keeps one complete OAuth record per provider and Hush profile on
-the backend host. Existing Codex records remain readable without migration.
-It uses the backend account's default Keychain on macOS and an unlocked Secret
-Service in its local Linux D-Bus session. Start Hush from that account/session. Hush does not start, unlock or
-prompt for a keyring; when it is inaccessible, unlock or authorize access in
-the OS and retry `hush auth status`. A manually started Node backend in
-keyring mode needs `HUSH_KEYRING_HELPER` set to the trusted absolute path of
-the installed `hush` binary. Managed starts and `hush auth` set this themselves.
-
-A private SQLite lock coordinates credential changes across processes in the same profile.
-File-backed writers also take the legacy `auth.json.lock` used by older Hush builds, so an in-flight
-refresh can finish before a newer writer reads or changes the record. Neither lock contains credentials.
-The keyring avoids plaintext Hush token files and their backups; it is not a sandbox for tools
-running as the backend user.
+A private SQLite lock (`~/.hush/keyring-lock.sqlite`, which holds no credential
+data) coordinates credential changes across processes in the same profile. The
+keyring avoids plaintext Hush token files and their backups; it is not a sandbox
+for tools running as the backend user.
 
 For standalone input admission, the active daemon checks the selected model against current
 credentials, after checking for an existing keyed receipt. Missing auth returns a static
@@ -213,7 +201,7 @@ credentials, after checking for an existing keyed receipt. Missing auth returns 
 check before admission. The provider runtime independently reads credentials when it starts
 an actual request. Logout does not cancel a provider request whose auth was
 already resolved. An invocation-private backend can read a current bearer but
-does not refresh or write either store.
+does not refresh or write the keyring.
 
 After `npm run backend:bundle`, run the loopback OAuth/generation and terminal fixture with
 Python 3, Go and Node available:

@@ -200,7 +200,6 @@ test('native service preserves a pinned cutover hold and restarts only after act
 test('unavailable service keyring never prompts, falls back, or restarts', { timeout: 20_000 }, async t => {
   const f = await profile(t), token = randomUUID(), helper = join(f.home, 'locked-keyring');
   await mkdir(f.agent, { mode: 0o700 });
-  await writeFile(join(f.agent, 'credential-store'), 'keyring\n', { mode: 0o600 });
   await writeFile(helper, '#!/bin/sh\nexit 3\n', { mode: 0o700 });
   const node = await f.node;
   ok(await invoke(node, [bundle, '--hush-internal-service-claim', token], f.env));

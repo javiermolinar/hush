@@ -29,6 +29,7 @@ const (
 	OverlayThemePicker
 	OverlayThreadArchive
 	OverlayWorkspaceTrust
+	OverlayProviderLogin
 )
 
 type themePreview struct {
@@ -64,20 +65,46 @@ var defaultPaletteActions = []paletteAction{
 	{id: "quit", slash: "/quit", aliases: []string{"/q", "/exit"}, title: "Quit Hush", keys: "ctrl+c"},
 }
 
+var loginPaletteAction = paletteAction{id: "login", slash: "/login", title: "Sign in to a provider", keys: "ctrl+x i l"}
+
+func paletteActionsFor(includeLogin bool) []paletteAction {
+	if !includeLogin {
+		return defaultPaletteActions
+	}
+	out := make([]paletteAction, 0, len(defaultPaletteActions)+1)
+	inserted := false
+	for _, a := range defaultPaletteActions {
+		out = append(out, a)
+		if a.id == "trust" {
+			out = append(out, loginPaletteAction)
+			inserted = true
+		}
+	}
+	if !inserted {
+		out = append(out, loginPaletteAction)
+	}
+	return out
+}
+
 // matchSlashActions ranks exact matches first, then slash/alias prefix matches.
 // It falls back to title/key substring matches only when no command name matches
 // by prefix, so typing "/th" returns only /threads, /thinking, and /theme.
 func matchSlashActions(query string) []paletteAction {
+	return matchSlashActionsFor(query, false)
+}
+
+func matchSlashActionsFor(query string, includeLogin bool) []paletteAction {
+	actions := paletteActionsFor(includeLogin)
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" || q == "/" {
-		return defaultPaletteActions
+		return actions
 	}
 	if !strings.HasPrefix(q, "/") {
 		q = "/" + q
 	}
 	plain := strings.TrimPrefix(q, "/")
 	var exact, prefix, sub []paletteAction
-	for _, a := range defaultPaletteActions {
+	for _, a := range actions {
 		if a.slash == q || slices.Contains(a.aliases, q) {
 			exact = append(exact, a)
 			continue
@@ -189,6 +216,10 @@ type OverlayModel struct {
 	themeChoices  []theme.NamedTheme
 	themeFillsIdx int
 	origTheme     themePreview
+
+	// Provider OAuth login picker state
+	loginEnabled   bool
+	loginProviders []ProviderLoginChoice
 }
 
 func NewOverlayModel() OverlayModel {
@@ -217,6 +248,7 @@ func (o *OverlayModel) Close() {
 	o.archiveNote = ""
 	o.cancelTrust()
 	o.trust = workspaceTrustState{}
+	o.loginProviders = nil
 }
 
 func (o *OverlayModel) OpenPalette() {
@@ -465,6 +497,8 @@ func (o OverlayModel) Update(msg tea.Msg, store *Store, pal *theme.Palette) (Ove
 		return o.updateDiff(k, pal)
 	case OverlayThemePicker:
 		return o.updateThemePicker(k)
+	case OverlayProviderLogin:
+		return o.updateProviderLogin(k)
 	case OverlayThreadArchive:
 		if k.String() == "esc" {
 			o.Close()
@@ -495,12 +529,13 @@ func (o *OverlayModel) handleFilterKey(k tea.KeyPressMsg) bool {
 }
 
 func (o OverlayModel) filteredPalette() []paletteAction {
+	actions := paletteActionsFor(o.loginEnabled)
 	q := strings.ToLower(strings.TrimSpace(o.query))
 	if q == "" {
-		return defaultPaletteActions
+		return actions
 	}
 	var out []paletteAction
-	for _, a := range defaultPaletteActions {
+	for _, a := range actions {
 		if strings.Contains(strings.ToLower(a.title+" "+a.slash+" "+a.keys), q) {
 			out = append(out, a)
 		}
@@ -1298,6 +1333,28 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 
 	case OverlayWorkspaceTrust:
 		title, rightMeta, footer, body = o.workspaceTrustPanelContent(pal, innerW, height)
+
+	case OverlayProviderLogin:
+		title = "Sign in to a provider"
+		items := o.filteredLoginProviders()
+		if o.query != "" {
+			rightMeta = fmt.Sprintf("/%s · %d", o.query, len(items))
+		} else {
+			rightMeta = fmt.Sprintf("%d providers", len(items))
+		}
+		footer = "↑↓ move  type filter  ↵ sign in  esc back"
+		if len(items) == 0 {
+			body = []string{"  " + pal.Ink(theme.RoleQuiet, "No matching providers.")}
+		} else {
+			body = o.renderListBody(len(items), max(1, bodyH), innerW, pal, func(i int) (string, string) {
+				p := items[i]
+				label := text.OneLine(p.Label)
+				if label == "" {
+					label = text.OneLine(p.ID)
+				}
+				return label, pal.Ink(theme.RoleQuiet, text.OneLine(p.Description))
+			})
+		}
 
 	case OverlayThemePicker:
 		title = "Themes"

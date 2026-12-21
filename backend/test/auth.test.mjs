@@ -1,15 +1,12 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
-import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { createInterface } from "node:readline";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import providers from "../../app/internal/authproviders/providers.json" with { type: "json" };
-import { credentialAdvice, hushCredentialStore } from "../../dist/backend/src/credentials.js";
 
 const exec = promisify(execFile);
 const bundle = fileURLToPath(new URL("../../dist/hush-backend.mjs", import.meta.url));
@@ -18,73 +15,6 @@ test("the Hush picker offers the pinned Pi built-in OAuth providers", async () =
   const runtime = builtinModels();
   assert.deepEqual(providers.map(p => p.id).sort(), runtime.getProviders().filter(p => p.auth.oauth).map(p => p.id).sort());
   assert.equal(providers[0].id, "openai-codex");
-});
-
-test("file auth waits for an older process to rotate a credential before reading it", { timeout: 10_000 }, async t => {
-  const dir = await mkdtemp("/tmp/hush-legacy-auth-");
-  const path = join(dir, "auth.json");
-  const original = { type: "oauth", access: "original", refresh: "original-refresh", expires: 1 };
-  const rotated = { ...original, refresh: "rotated-refresh", issuedByOldBuild: true };
-  await writeFile(path, JSON.stringify({ fixture: original }), { mode: 0o600 });
-  const holder = spawn(process.execPath, ["--input-type=module", "-e", `
-    import lockfile from ${JSON.stringify(import.meta.resolve("proper-lockfile"))};
-    import { writeFile } from 'node:fs/promises';
-    import { once } from 'node:events';
-    const path = process.argv[1];
-    const unlock = await lockfile.lock(path, { stale: 30_000 });
-    const rotate = once(process.stdin, 'data');
-    console.log('held');
-    await rotate;
-    await writeFile(path, process.argv[2]);
-    await unlock();
-    process.stdin.pause();
-  `, path, JSON.stringify({ fixture: rotated })], {
-    env: { HOME: dir, PATH: dirname(process.execPath), NODE_NO_WARNINGS: "1" }, stdio: ["pipe", "pipe", "inherit"],
-  });
-  const ended = once(holder, "exit");
-  t.after(async () => {
-    if (holder.exitCode === null && holder.signalCode === null) holder.kill("SIGKILL");
-    await ended;
-    await rm(dir, { recursive: true, force: true });
-  });
-  const output = createInterface({ input: holder.stdout });
-  assert.equal((await output[Symbol.asyncIterator]().next()).value, "held");
-  output.close();
-  const { credentials } = await hushCredentialStore(dir, { createFile: false });
-  await assert.rejects(credentials.modify("fixture", async () => {
-    assert.fail("ran the provider exchange while an older writer owned auth.json");
-  }, { signal: AbortSignal.timeout(200) }), { name: "TimeoutError" });
-  const updated = { ...rotated, access: "accepted-new-access" };
-  const update = credentials.modify("fixture", async record => {
-    assert.deepEqual(record, rotated);
-    return updated;
-  }, { signal: AbortSignal.timeout(3_000) });
-  holder.stdin.end("rotate");
-  assert.deepEqual(await ended, [0, null]);
-  assert.deepEqual(await update, updated);
-  assert.deepEqual(await credentials.read("fixture"), updated);
-  await assert.rejects(stat(path + ".lock"), { code: "ENOENT" });
-});
-
-test("file auth refuses publication after losing lock ownership, without touching the next lock", async t => {
-  const dir = await mkdtemp("/tmp/hush-auth-lock-");
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const path = join(dir, "auth.json"), lock = path + ".lock";
-  const initial = '{"fixture":{"type":"api_key","key":"before\\nsecond-line"}}';
-  await writeFile(path, initial, { mode: 0o600 });
-  const { credentials } = await hushCredentialStore(dir, { createFile: false });
-  await assert.rejects(credentials.read("fixture"), error => {
-    assert.match(credentialAdvice(error), /API key.*single-line/);
-    assert.doesNotMatch(credentialAdvice(error), /second-line|lock/);
-    return true;
-  });
-  await assert.rejects(credentials.modify("fixture", async () => {
-    await rename(lock, lock + ".lost");
-    await mkdir(lock, { mode: 0o700 });
-    return { type: "api_key", key: "never-written" };
-  }), /Could not lock/);
-  assert.equal(await readFile(path, "utf8"), initial);
-  assert.equal((await stat(lock)).isDirectory(), true);
 });
 
 // Drive only a local, offline login. Secrets sent at the hidden prompt must
@@ -177,29 +107,11 @@ async function setup(t) {
   const home = await mkdtemp("/tmp/hush-oauth-");
   t.after(() => rm(home, { recursive: true, force: true }));
   const dir = join(home, ".hush"), preload = join(home, "offline.mjs");
+  const helper = join(home, "helper.mjs"), items = join(home, "items");
   await mkdir(dir, { mode: 0o700 });
-  await writeFile(preload, offline);
-  const env = { HOME: home, PATH: process.env.PATH, NODE_NO_WARNINGS: "1", NODE_OPTIONS: `--import=${preload}`,
-    PI_OAUTH_CALLBACK_HOST: "192.0.2.1" }; // Must be ignored even by ChatGPT's module-level binding.
-  const run = async (cmd, args, overrides = {}) => {
-    try { return { code: 0, ...await exec(cmd, args, { env: { ...env, ...overrides }, cwd: home, timeout: 10_000 }) }; }
-    catch (err) {
-      if (typeof err.code !== "number") throw err;
-      return { code: err.code, stdout: err.stdout, stderr: err.stderr };
-    }
-  };
-  return { home, dir, env,
-    auth: (...args) => run(process.execPath, [bundle, "auth", ...args]),
-    login: (id, mode = "login", overrides) => run("python3", ["-c", pty, process.execPath, bundle, id, mode], overrides),
-  };
-}
-
-test("browser OAuth keeps separate keyring entries and preserves Pi's OAuth metadata", { timeout: 20_000 }, async t => {
-  const { home, dir, env, auth, login } = await setup(t);
-  // A private pipe fixture; never opens the user's OS keyring.
-  const helper = join(home, "helper.mjs");
-  const items = join(home, "items");
   await mkdir(items, { mode: 0o700 });
+  await writeFile(preload, offline);
+  // A private pipe fixture; never opens the user's OS keyring.
   await writeFile(helper, `#!${process.execPath}
     import { readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
     import { join } from 'node:path';
@@ -210,8 +122,24 @@ test("browser OAuth keeps separate keyring entries and preserves Pi's OAuth meta
     else if (operation === 'delete') rmSync(file, { force: true });
     else if (operation === 'get' && existsSync(file)) process.stdout.write(readFileSync(file));
   `, { mode: 0o700 });
-  env.HUSH_KEYRING_HELPER = helper;
-  await writeFile(join(dir, "credential-store"), "keyring\n", { mode: 0o600 });
+  const env = { HOME: home, PATH: process.env.PATH, NODE_NO_WARNINGS: "1", NODE_OPTIONS: `--import=${preload}`,
+    HUSH_KEYRING_HELPER: helper,
+    PI_OAUTH_CALLBACK_HOST: "192.0.2.1" }; // Must be ignored even by ChatGPT's module-level binding.
+  const run = async (cmd, args, overrides = {}) => {
+    try { return { code: 0, ...await exec(cmd, args, { env: { ...env, ...overrides }, cwd: home, timeout: 10_000 }) }; }
+    catch (err) {
+      if (typeof err.code !== "number") throw err;
+      return { code: err.code, stdout: err.stdout, stderr: err.stderr };
+    }
+  };
+  return { home, dir, items, env,
+    auth: (...args) => run(process.execPath, [bundle, "auth", ...args]),
+    login: (id, mode = "login", overrides) => run("python3", ["-c", pty, process.execPath, bundle, id, mode], overrides),
+  };
+}
+
+test("browser OAuth keeps separate keyring entries and preserves Pi's OAuth metadata", { timeout: 20_000 }, async t => {
+  const { dir, items, auth, login } = await setup(t);
   const codex = JSON.stringify({ type: "oauth", access: "fixture-codex", refresh: "fixture-codex-refresh",
     expires: Date.now() + 3_600_000, accountId: "fixture-account" });
   await writeFile(join(items, "openai-codex"), codex, { mode: 0o600 });
@@ -242,27 +170,26 @@ test("browser OAuth keeps separate keyring entries and preserves Pi's OAuth meta
   await assert.rejects(stat(join(dir, "auth.json")), { code: "ENOENT" });
 });
 
-test("device OAuth prints only validated browser instructions and saves the selected provider", { timeout: 15_000 }, async t => {
-  const { dir, auth, login } = await setup(t);
-  const authFile = join(dir, "auth.json");
+test("device OAuth prints only validated browser instructions and saves the selected provider to keyring", { timeout: 15_000 }, async t => {
+  const { dir, items, auth, login } = await setup(t);
   const blocked = await login("xai", "login", { BAD_DEVICE_URL: "1" });
   assert.equal(blocked.code, 1, blocked.stdout + blocked.stderr);
   assert.doesNotMatch(blocked.stdout + blocked.stderr, /example\.org|TEST-USER|fixture-private-device-code/);
-  const savedBefore = await readFile(authFile, "utf8");
-  assert.doesNotMatch(savedBefore, /xai/);
+  await assert.rejects(stat(join(items, "xai")), { code: "ENOENT" });
   const device = await login("xai");
   assert.equal(device.code, 0, device.stdout + device.stderr);
   assert.match(device.stdout, /https:\/\/auth\.x\.ai\/activate/);
   assert.match(device.stdout, /Enter this one-time code in the browser: TEST-USER/);
   assert.doesNotMatch(device.stdout, /fixture-(private-device-code|xai-)/);
-  assert.equal(JSON.parse(await readFile(authFile, "utf8")).xai.type, "oauth");
+  assert.equal(JSON.parse(await readFile(join(items, "xai"), "utf8")).type, "oauth");
   assert.deepEqual(await auth("status", "xai"), { code: 0, stdout: "xai: OAuth configured\n", stderr: "" });
 
   const anthropic = await login("anthropic");
   assert.equal(anthropic.code, 0, anthropic.stdout + anthropic.stderr);
   assert.match(anthropic.stdout, /anthropic: signed in with OAuth/);
-  const file = JSON.parse(await readFile(authFile, "utf8"));
-  assert.equal(file.anthropic.type, "oauth");
+  assert.equal(JSON.parse(await readFile(join(items, "anthropic"), "utf8")).type, "oauth");
   assert.deepEqual(await auth("logout", "xai"), { code: 0, stdout: "xai: no Hush-managed credential\n", stderr: "" });
-  assert.deepEqual(JSON.parse(await readFile(authFile, "utf8")), { anthropic: file.anthropic });
+  await assert.rejects(stat(join(items, "xai")), { code: "ENOENT" });
+  assert.equal(JSON.parse(await readFile(join(items, "anthropic"), "utf8")).type, "oauth");
+  await assert.rejects(stat(join(dir, "auth.json")), { code: "ENOENT" });
 });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
@@ -225,9 +225,17 @@ test("standalone backend resolves stored OpenAI Codex OAuth without adjacent mod
   const { dir, config } = await layout(t);
   const entry = join(dir, "only-backend.mjs");
   await copyFile(bundle, entry);
-  await json(join(config.agentDir, "auth.json"), { "openai-codex": {
-    type: "oauth", access: "fixture-bearer", refresh: "fixture-refresh", expires: Date.now() + 86_400_000,
-  } });
+  const helper = join(dir, "keyring-helper.mjs");
+  const record = JSON.stringify({
+    type: "oauth", access: "fixture-bearer", refresh: "fixture-refresh", expires: Date.now() + 86_400_000, accountId: "fixture-account",
+  });
+  await writeFile(helper, `#!${process.execPath}
+    import { readFileSync } from 'node:fs';
+    const req = JSON.parse(readFileSync(0, 'utf8'));
+    if (req.operation === 'get' && (req.provider === undefined || req.provider === 'openai-codex')) {
+      process.stdout.write(${JSON.stringify(record)});
+    }
+  `, { mode: 0o700 });
   // A fresh credential exercises the same request-time loader as production,
   // but derivation needs neither an actual bearer token nor a network refresh.
   const script = `
@@ -240,7 +248,7 @@ test("standalone backend resolves stored OpenAI Codex OAuth without adjacent mod
     }
   `;
   const child = spawn(process.execPath, ["--input-type=module", "--eval", script, pathToFileURL(entry).href, config.agentDir], {
-    cwd: dir, env: { HOME: dir, PATH: "/usr/bin:/bin", NODE_NO_WARNINGS: "1" }, stdio: ["ignore", "pipe", "pipe"],
+    cwd: dir, env: { HOME: dir, PATH: "/usr/bin:/bin", NODE_NO_WARNINGS: "1", HUSH_KEYRING_HELPER: helper }, stdio: ["ignore", "pipe", "pipe"],
   });
   let stdout = "", stderr = "";
   child.stdout.on("data", chunk => stdout += chunk);
@@ -249,6 +257,7 @@ test("standalone backend resolves stored OpenAI Codex OAuth without adjacent mod
   t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
   assert.deepEqual(await exit, [0, null], stderr);
   assert.equal(stdout + stderr, "");
+  await assert.rejects(stat(join(config.agentDir, "auth.json")), { code: "ENOENT" });
 });
 
 test("custom models resolve live Hush credentials without exposing them on the wire", { timeout: 10000 }, async t => {
@@ -265,10 +274,9 @@ test("custom models resolve live Hush credentials without exposing them on the w
   t.after(() => new Promise(resolve => provider.close(resolve)));
   await json(join(config.agentDir, "settings.json"), { retry: { enabled: false } });
   await json(join(config.agentDir, "models.json"), { providers: {
-    "hush-fixture": { baseUrl: "http://127.0.0.1:" + provider.address().port + "/v1", api: "openai-completions",
+    "hush-fixture": { baseUrl: "http://127.0.0.1:" + provider.address().port + "/v1", api: "openai-completions", apiKey: fixtureToken,
       models: [{ id: fixtureModel, name: "Fixture model", reasoning: true, contextWindow: 20000, maxTokens: 500 }] },
   } });
-  await json(join(config.agentDir, "auth.json"), { "hush-fixture": { type: "api_key", key: fixtureToken } });
   const { runtime } = await loadModels({ ...config, faux: false, ephemeral: true });
   const model = runtime.getModel("hush-fixture", fixtureModel);
   assert.ok(model);
@@ -443,8 +451,7 @@ test("opted-in title model sees a bounded first exchange once, outside native tu
   await once(provider, "listening");
   const models = ["chat", "small"].map(id => ({ id, name: id, reasoning: false, contextWindow: 20000, maxTokens: 500 }));
   await json(join(config.agentDir, "models.json"), { providers: { fixture: { baseUrl: `http://127.0.0.1:${provider.address().port}/v1`,
-    api: "openai-completions", models } } });
-  await json(join(config.agentDir, "auth.json"), { fixture: { type: "api_key", key: fixtureToken } });
+    api: "openai-completions", apiKey: fixtureToken, models } } });
   await json(join(config.agentDir, "settings.json"), { compaction: { enabled: false }, retry: { enabled: false } });
   const options = { ...config, faux: false, model: { provider: "fixture", modelId: "chat" }, threadTitleModel: { provider: "fixture", modelId: "small" } };
   await grant(config);

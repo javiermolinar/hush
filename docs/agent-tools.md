@@ -245,13 +245,17 @@ Remove a server or set `enabled: false` and restart to disable it.
 
 - Use `command` for stdio (an executable, no shell). `args` are literal. The
   working directory defaults to the backend user's home, not the current
-  project. Set an absolute `cwd` to change it. The child gets the same limited
-  environment as Hush's shell tool plus the configured `env`.
+  project. Set an absolute `cwd` to change it. Like Hush's `bash` tool, the
+  child inherits the backend process environment (including `PATH` and dev
+  variables) minus Hush/Node/Pi internals, built-in provider API key variables,
+  and `$VAR` secrets referenced in `models.json` or `mcp.json`, plus that
+  server's explicit `env`.
 - Use `url` for Streamable HTTP. Prefer HTTPS. Redirects, legacy SSE and
   interactive MCP OAuth are not supported. Use `headers` for authentication.
 - `env` and `headers` accept literals and `$VAR` or `${VAR}` substitutions from
-  the backend environment, which may differ from your shell, especially for
-  services. `$$` escapes a dollar sign. No `!command` substitution.
+  the backend environment (for `hush service`, captured in memory from your
+  login shell on startup; run `hush service restart` after editing shell
+  configuration). `$$` escapes a dollar sign. No `!command` substitution.
 - `timeout` is in seconds for discovery or a call (default 60, maximum 600).
   A timeout does not guarantee that the server cancelled the operation. Hush
   does not replay interrupted MCP calls. Results are text, with JSON fallback

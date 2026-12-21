@@ -205,8 +205,18 @@ func RuntimeEnv() []string {
 			out = append(out, item)
 		}
 	}
-	if exe, err := os.Executable(); err == nil {
-		out = append(out, keyring.HelperEnv+"="+exe, filelist.HelperEnv+"="+exe)
+	exe, exeErr := os.Executable()
+	helper := exe
+	if configured := os.Getenv(keyring.HelperEnv); configured != "" {
+		if pinned, err := servicePin(configured); err == nil {
+			helper = pinned
+		}
+	}
+	if helper != "" {
+		out = append(out, keyring.HelperEnv+"="+helper)
+	}
+	if exeErr == nil {
+		out = append(out, filelist.HelperEnv+"="+exe)
 	}
 	return out
 }
@@ -277,8 +287,6 @@ func readStartup(r io.Reader, socket string) error {
 			return errSupervised
 		case "store_profile", "store_cutover":
 			return fmt.Errorf("could not start backend (%s); run 'hush store inspect' on the backend host: %w", status.Error, sdk.ErrStoreIncompatible)
-		case "credential_configuration":
-			return errors.New("set ~/.hush/credential-store to file or keyring (private, mode 600), then restart the Hush backend")
 		case "models_configuration":
 			return errors.New("invalid ~/.hush/models.json; check ~/.hush/runtime/hush.log, fix the file and restart Hush")
 		case "wasm_pack":

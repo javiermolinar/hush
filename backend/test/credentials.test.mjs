@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
@@ -11,10 +11,10 @@ import { WorkspaceTrust } from "../../dist/backend/src/workspace-trust.js";
 
 const bundle = fileURLToPath(new URL("../../dist/hush-backend.mjs", import.meta.url));
 
-test("keyring unavailable fails closed; a live host does not switch stores", { timeout: 60_000 }, async t => {
+test("keyring unavailable fails closed for OAuth and never reads or creates plaintext auth.json", { timeout: 60_000 }, async t => {
   const root = await mkdtemp("/tmp/hkr-missing-");
   const profile = join(root, ".hush"), dir = join(profile, "runtime");
-  const choice = join(profile, "credential-store"), auth = join(profile, "auth.json");
+  const auth = join(profile, "auth.json");
   const fileSecret = "synthetic-file-secret";
   const old = JSON.stringify({ "openai-codex": { type: "oauth", access: fileSecret,
     refresh: "synthetic-file-refresh", expires: Date.now() + 3_600_000, accountId: "fixture-account" } });
@@ -22,8 +22,8 @@ test("keyring unavailable fails closed; a live host does not switch stores", { t
   const preload = join(root, "no-network.mjs");
   await writeFile(preload, "globalThis.WebSocket=undefined; globalThis.fetch=()=>{throw Error('No provider in this fixture')};\n");
   const env = { HOME: root, PATH: "/usr/bin:/bin", NODE_NO_WARNINGS: "1", LANG: "C", NODE_OPTIONS: `--import=${preload}`,
-    HUSH_KEYRING_HELPER: join(root, "missing-helper") };
-  await Promise.all([writeFile(choice, "keyring\n", { mode: 0o600 }), writeFile(auth, old, { mode: 0o600 })]);
+    HUSH_KEYRING_HELPER: join(root, "missing-helper"), OPENAI_API_KEY: "fixture-env-api-key" };
+  await writeFile(auth, old, { mode: 0o600 });
   const authCommand = action => new Promise((resolve, reject) => {
     // Bound the whole fixture process, including cold bundle startup on CI.
     // A timeout or signal is not the expected fail-closed status (exit 1).
@@ -51,20 +51,31 @@ test("keyring unavailable fails closed; a live host does not switch stores", { t
   assert.deepEqual(JSON.parse(ready.value), { ready: true, socket: join(dir, "hush.sock") });
   const peer = await dial(join(dir, "hush.sock"));
   stop.push(async () => peer.close());
-  assert.equal((await peer.send("hello", { versions: [1] })).ok, true);
+  assert.equal((await peer.send("hello", { versions: [1], capabilities: { modelCatalog: [2] } })).ok, true);
   const thread = await peer.send("thread.new", {});
   assert.equal(thread.ok, true);
   const threadId = thread.result.id;
-  const attempt = async requestId => {
-    const rejected = await peer.send("submit", { threadId, requestId, text: "must not reach a provider", whenBusy: "reject" });
-    assert.equal(rejected.error?.code, "invalid_request");
-    assert.equal((await peer.send("submission.get", { threadId, requestId })).error?.code, "not_found");
-    return rejected.error.message;
-  };
-  assert.match(await attempt("unavailable"), /^Hush keyring helper is unavailable\./);
-  await writeFile(choice, "file\n");
-  assert.match(await attempt("different-store"), /credential store selection changed/);
-  assert.match((await authCommand("status")).stdout, /OAuth configured/); // explicitly selected file CLI is separate
+  // Env API keys remain usable in the model catalog even when the keyring helper is unavailable.
+  const openaiCatalog = await peer.send("ext.modelCatalog.list", { threadId, query: "openai/" });
+  assert.equal(openaiCatalog.ok, true);
+  assert.ok(openaiCatalog.result.models.some(row => row.provider === "openai" && row.available));
+  // OAuth-only default provider fails closed with the keyring helper diagnostic, ignoring legacy auth.json.
+  const rejected = await peer.send("submit", { threadId, requestId: "unavailable", text: "must not reach a provider", whenBusy: "reject" });
+  assert.equal(rejected.error?.code, "invalid_request");
+  assert.match(rejected.error.message, /^Hush keyring helper is unavailable\./);
+  assert.equal((await peer.send("submission.get", { threadId, requestId: "unavailable" })).error?.code, "not_found");
   assert.doesNotMatch(JSON.stringify(peer.frames), /synthetic-file/);
   assert.equal(await readFile(auth, "utf8"), old);
+
+  // A fresh profile never creates auth.json on startup.
+  const fresh = await mkdtemp("/tmp/hkr-fresh-");
+  t.after(() => rm(fresh, { recursive: true, force: true }));
+  const freshChild = spawn(process.execPath, [bundle, "--cwd", fresh], {
+    cwd: fresh, env: { ...env, HOME: fresh }, stdio: ["ignore", "pipe", "pipe"],
+  });
+  const freshExit = once(freshChild, "exit");
+  stop.push(async () => { freshChild.kill("SIGTERM"); await freshExit; });
+  const freshReady = await createInterface({ input: freshChild.stdout })[Symbol.asyncIterator]().next();
+  assert.equal(JSON.parse(freshReady.value).ready, true);
+  await assert.rejects(stat(join(fresh, ".hush", "auth.json")), { code: "ENOENT" });
 });

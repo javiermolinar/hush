@@ -47,21 +47,6 @@ export async function privateFile(path: string) {
   return !!info;
 }
 
-// Reserve the file exclusively; concurrent first callers must not replace an
-// auth.json already created or updated by another process.
-export async function prepareAuthFile(path: string, create: boolean) {
-  if (await privateFile(path)) return true;
-  if (!create) return false;
-  // An empty file is an empty credential store. Do not write even an
-  // initial JSON object outside its lock after winning exclusive creation.
-  const file = await open(path, "wx", 0o600).catch((err: NodeJS.ErrnoException) => {
-    if (err.code !== "EEXIST") throw err;
-  });
-  await file?.close();
-  if (!await privateFile(path)) throw new BackendError("configuration");
-  return true;
-}
-
 export const historyName = "history.sqlite";
 export const metricsName = "metrics.sqlite";
 export const bindingName = "history.identity"; // hard link, never opened by SQLite

@@ -308,8 +308,20 @@ test('packaged Hush clean install, OAuth, model selection, and resume' + (tuiWal
       return fetchFixture(input instanceof Request ? new Request(local, input) : local, { ...init, redirect: 'error' });
     };
   `);
+  const keyringDir = join(root, 'keyring-items'), keyringHelper = join(root, 'keyring-helper.mjs');
+  await mkdir(keyringDir, { mode: 0o700 });
+  await writeFile(keyringHelper, `#!${process.execPath}
+    import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    const { operation, scope, provider = 'openai-codex', record } = JSON.parse(readFileSync(0, 'utf8'));
+    if (!/^[a-f0-9]{64}$/.test(scope) || !/^[a-z-]+$/.test(provider)) process.exit(2);
+    const file = join(${JSON.stringify(keyringDir)}, provider);
+    if (operation === 'set') writeFileSync(file, JSON.stringify(record), { mode: 0o600 });
+    else if (operation === 'delete') rmSync(file, { force: true });
+    else if (operation === 'get' && existsSync(file)) process.stdout.write(readFileSync(file));
+  `, { mode: 0o700 });
   const env = { HOME: home, TMPDIR: tmp, PATH: bin, LANG: 'C', TERM: 'xterm-256color', HUSH_NO_ANIM: '1',
-    NODE_NO_WARNINGS: '1', NODE_OPTIONS: `--import=${preload}` };
+    NODE_NO_WARNINGS: '1', NODE_OPTIONS: `--import=${preload}`, HUSH_KEYRING_HELPER: keyringHelper };
   const run = (args, overrides = {}) => invoke(binary, args, { cwd, env: { ...env, ...overrides } });
   const good = async (args, pattern, overrides) => {
     const r = await run(args, overrides);
@@ -323,7 +335,7 @@ test('packaged Hush clean install, OAuth, model selection, and resume' + (tuiWal
     assert.match(r.stderr, pattern);
     assert.equal(r.stdout, '');
   };
-  const profile = join(home, '.hush'), auth = join(profile, 'auth.json');
+  const profile = join(home, '.hush'), auth = join(profile, 'auth.json'), codexItem = join(keyringDir, 'openai-codex');
   const socket = join(profile, 'runtime', 'hush.sock');
   const launches = async () => (await readFile(log, 'utf8')).trimEnd().split('\n').map(s => JSON.parse(s));
   // Use the negotiated shutdown on this isolated socket. In a concurrent
@@ -362,10 +374,12 @@ test('packaged Hush clean install, OAuth, model selection, and resume' + (tuiWal
   await mkdir(join(cwd, '.hush'));
   await writeFile(join(cwd, '.hush', 'settings.json'), '{"codemode":true}', { mode: 0o600 });
   const profileBefore = (await readdir(profile)).sort();
-  const authBefore = await readFile(auth);
+  const authBefore = await readFile(codexItem);
+  await absent(auth);
   await good(['--no-session', '--print', 'release-private-only'], /^Loopback Codex reply\n$/);
   assert.deepEqual((await readdir(profile)).sort(), profileBefore);
-  assert.deepEqual(await readFile(auth), authBefore);
+  assert.deepEqual(await readFile(codexItem), authBefore);
+  await absent(auth);
   assert.deepEqual(await readdir(tmp), []);
   await absent(join(profile, 'runtime'));
   assert.match(JSON.stringify(seen[0]), /release-private-only/);
@@ -389,7 +403,7 @@ test('packaged Hush clean install, OAuth, model selection, and resume' + (tuiWal
     assert.deepEqual(await exit, [null, 'SIGKILL']);
     await bounded(privateClosed.promise, 'provider connection outlived private CLI');
     await absent(join(profile, 'runtime'));
-    assert.deepEqual(await readFile(auth), authBefore);
+    assert.deepEqual(await readFile(codexItem), authBefore);
     // A killed parent cannot unlink its directory. Only an inert socket inode
     // may remain briefly; neither the store nor the extracted bundle can remain.
     for (const name of await readdir(tmp)) {
@@ -503,11 +517,8 @@ test('packaged Hush clean install, OAuth, model selection, and resume' + (tuiWal
   assert.deepEqual(requestTools(seen[3]).map(tool => tool.name), directTools);
 
   await good(['auth', 'logout'], /no Hush-managed credential/);
-  const afterLogout = await readFile(auth, 'utf8').catch(e => {
-    if (e.code !== 'ENOENT') throw e;
-    return '{}';
-  });
-  assert.equal(JSON.parse(afterLogout || '{}')['openai-codex'], undefined);
+  await absent(codexItem);
+  await absent(auth);
   await bad(['--print', '--thread', id, 'release-after-logout'], /hush auth login/);
   assert.equal(seen.length, 4);
   await stop();

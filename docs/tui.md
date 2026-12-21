@@ -18,8 +18,9 @@ unless the change explicitly replaces them.
   skills; `/skill:` narrows to skills. `@` finds or browses workspace paths.
   Selecting a path or skill inserts it, not a submission. `/skills` browses
   trusted skill names, and **Show loaded context** lists instruction sources,
-  not their contents. `/trust` reviews the exact directory; `/login` is a
-  managed-local frontend operation.
+  not their contents. `/trust` reviews the exact directory; `/login` (`Ctrl+X i l`,
+  in both v1 and v2) is a managed-local frontend operation that opens the OAuth
+  provider picker and stores credentials in the OS keyring.
 - `↑` and `↓` move between prompt rows, including wrapped rows, and recall
   earlier or later drafts at the edges. `Tab` completes first. Otherwise it
   cycles tabs, including those behind `+N`; `Ctrl+X ←` and `Ctrl+X →` move

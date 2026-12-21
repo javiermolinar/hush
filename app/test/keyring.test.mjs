@@ -75,7 +75,6 @@ test("real standalone keyring: OAuth, refresh, concurrent logout, and no plainte
   const oldFile = join(dir, "auth.json"), events = join(root, "launches"), fixture = join(root, "loopback.mjs");
   const otherData = join(root, "other"), otherSocket = join(otherData, "hush.sock");
   await Promise.all([dir, cwd].map(path => mkdir(path, { mode: 0o700 })));
-  await writeFile(join(dir, "credential-store"), "keyring\n", { mode: 0o600 });
   const scope = createHash("sha256").update(dir).digest("hex"), otherScope = createHash("sha256").update(root).digest("hex");
   const account = "fixture-account";
   const token = n => "synthetic." + Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: account } })).toString("base64url") + "." + n;

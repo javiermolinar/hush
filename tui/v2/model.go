@@ -96,6 +96,7 @@ type Options struct {
 	ReducedMotion             bool   // disable the brand wave animation and running spinners
 	NoSaveTheme               bool   // skip writing ~/.hush/theme and ~/.hush/fills (used in tests)
 	WorkspaceTrust            *WorkspaceTrustOptions
+	ProviderLogin             *ProviderLoginOptions
 	ClientEnvironment         sdk.ClientEnvironment
 	PaneCommands              bool
 	PaneCommandsAvailable     func() bool
@@ -239,6 +240,7 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 		useKitty = imgrender.SupportsKitty()
 	}
 
+	opts.ProviderLogin = cloneProviderLogin(opts.ProviderLogin)
 	m := &Model{
 		ctx:            life,
 		cancel:         cancel,
@@ -273,6 +275,8 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 	}
 	m.threadView.disableSpinner = opts.DisableSpinner
 	m.threadView.statusInComposerBorder = opts.StatusInComposerBorder
+	m.threadView.loginEnabled = m.providerLoginAvailable()
+	m.overlay.loginEnabled = m.providerLoginAvailable()
 	m.applySize()
 	return m
 }
@@ -1509,6 +1513,8 @@ func (m *Model) executeAction(id string) tea.Cmd {
 		return nil
 	case "trust":
 		return m.openWorkspaceTrust()
+	case "login":
+		return m.openProviderLogin()
 	case "new":
 		ws := m.rail.SelectedWorkspace(m.store)
 		wsID, cwd := "", m.opts.CWD
@@ -2479,14 +2485,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case catalogLoadedMsg:
-		if msg.token != m.catalogSearchToken || m.overlay.Kind() != OverlayModelPicker {
+		if msg.token != m.catalogSearchToken {
 			return m, nil
 		}
 		m.stopCatalogSearch()
 		if msg.err == nil && !msg.remote {
 			m.catalogSearchFailed = true
 		}
-		m.overlay.SetCatalog(msg.catalog, msg.query, msg.remote, msg.err)
+		if m.overlay.Kind() == OverlayModelPicker {
+			m.overlay.SetCatalog(msg.catalog, msg.query, msg.remote, msg.err)
+		} else if msg.err == nil {
+			cat := msg.catalog
+			m.overlay.catalog = &cat
+		}
 		return m, nil
 
 	case SearchModelCatalogMsg:
@@ -2533,6 +2544,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.stopCatalogSearch()
 		m.overlay.Close()
 		return m, tea.Batch(m.syncWorkspaceTrust(), m.syncFilePicker())
+
+	case StartProviderLoginMsg:
+		return m, m.startProviderLogin(msg.ProviderID)
+
+	case providerLoginPreparedMsg:
+		return m, m.handleProviderLoginPrepared(msg)
+
+	case providerLoginFinishedMsg:
+		return m, m.handleProviderLoginFinished(msg)
 
 	case RunPaletteActionMsg:
 		if msg.ActionID == "load-catalog" {
@@ -2789,6 +2809,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.executeAction("usage")
 		case "/trust":
 			return m, m.executeAction("trust")
+		case "/login":
+			if !m.providerLoginAvailable() {
+				label := text.Truncate(text.OneLine(msg.Raw), 32)
+				m.store.Notice = "Unknown command " + label + " — type / for available commands"
+				m.store.NoticeRole = theme.RoleQuiet
+				return m, nil
+			}
+			if strings.TrimSpace(msg.Args) != "" {
+				m.store.Notice = "Use /login without arguments, then choose a provider"
+				m.store.NoticeRole = theme.RoleWarning
+				return m, nil
+			}
+			return m, m.executeAction("login")
 		case "/details", "/reasoning":
 			return m, m.executeAction("details")
 		case "/copy":
@@ -3087,6 +3120,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, m.executeAction("usage")
 				case "t":
 					return m, m.executeAction("trust")
+				case "l":
+					if m.providerLoginAvailable() {
+						return m, m.executeAction("login")
+					}
 				}
 			}
 			m.store.Notice = ""

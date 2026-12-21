@@ -11,7 +11,6 @@ import { startBackend } from "../../dist/hush-backend.mjs";
 import { standaloneModelDefault } from "../../dist/backend/src/standalone-settings.js";
 import { WorkspaceTrust } from "../../dist/backend/src/workspace-trust.js";
 import { createHushModels } from "../../dist/backend/src/models.js";
-import { hushCredentialStore } from "../../dist/backend/src/credentials.js";
 
 const ok = frame => { assert.equal(frame.ok, true, JSON.stringify(frame)); return frame.result; };
 const save = (path, value) => writeFile(path, JSON.stringify(value), { mode: 0o600 });
@@ -27,7 +26,7 @@ test("private model overlays retain builtin auth, thinking and safe configured a
     if (original === undefined) delete process.env.HUSH_TEST_MODEL_KEY;
     else process.env.HUSH_TEST_MODEL_KEY = original;
   });
-  const { credentials } = await hushCredentialStore(dir, { createFile: true });
+  const credentials = new InMemoryCredentialStore();
   const load = () => createHushModels(credentials, path);
   await save(path, { providers: {
     "openai-codex": { modelOverrides: { "gpt-6-sol": { name: "Pinned label", thinkingLevelMap: { high: null }, cost: { input: 1 } } } },
@@ -46,7 +45,7 @@ test("private model overlays retain builtin auth, thinking and safe configured a
   assert.equal(model.maxTokens, 16_384);
   assert.equal((await runtime.getAuth(model)).auth.headers["X-Source"], "local-fixture");
   assert.equal((await runtime.getAuth("fixture")).auth.apiKey, "fixture-alternative");
-  await credentials.modify("fixture", async () => ({ type: "api_key", key: "$FIXTURE_TOKEN", env: { FIXTURE_TOKEN: "fixture-local-record" } }));
+  await credentials.modify("fixture", async () => ({ type: "api_key", key: "fixture-local-record" }));
   assert.equal((await runtime.getAuth("fixture")).auth.apiKey, "fixture-local-record");
   await credentials.delete("fixture");
   assert.equal((await runtime.getAuth("fixture")).auth.apiKey, "fixture-alternative");
@@ -220,9 +219,9 @@ test("standalone uses provider context usage and Durable's committed compaction 
   });
   await mkdir(agentDir, { mode: 0o700 });
   await new WorkspaceTrust(agentDir).change(dir, "grant", AbortSignal.timeout(5000));
-  await save(join(agentDir, "auth.json"), { fixture: { type: "api_key", key: "fixture-key" } });
   await save(join(agentDir, "models.json"), { providers: { fixture: {
-    baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, api: "openai-completions", models: [custom("chat"), custom("other")],
+    baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, api: "openai-completions", apiKey: "fixture-key",
+    models: [custom("chat"), custom("other")],
   } } });
   const options = { agentDir, dataDir, socket, cwd: dir, idleMs: 10_000,
     model: { provider: "fixture", modelId: "chat" }, faux: false, ephemeral: false };

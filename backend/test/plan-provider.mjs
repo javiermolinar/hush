@@ -69,14 +69,11 @@ export async function planProvider(t, agentDir, answer, { alternate = false, usa
   await once(provider, "listening");
   const model = { provider: "plan-test", modelId: "chat" }, staged = { provider: "staged-plan-test", modelId: "staged-chat" };
   const entries = alternate ? [model, staged] : [model];
-  const auth = Object.fromEntries(entries.map(ref => [ref.provider, { type: "api_key", key: "fixture-not-a-secret" }]));
   const providers = Object.fromEntries(entries.map(ref => [ref.provider, {
-    baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, api: "openai-completions",
+    baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, api: "openai-completions", apiKey: "fixture-not-a-secret",
     models: [{ id: ref.modelId, name: "Plan fixture " + ref.modelId, reasoning: ref === staged, contextWindow: 100_000, maxTokens: 1_000,
       ...(usage && { cost: { input: 2, output: 4, cacheRead: 0, cacheWrite: 0 } }) }],
   }]));
-  for (const [file, data] of Object.entries({ "auth.json": auth, "models.json": { providers } })) {
-    await writeFile(join(agentDir, file), JSON.stringify(data), { mode: 0o600 });
-  }
+  await writeFile(join(agentDir, "models.json"), JSON.stringify({ providers }), { mode: 0o600 });
   return { requests, model, ...(alternate && { staged }) };
 }

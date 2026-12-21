@@ -11,8 +11,77 @@ import { workspaceAncestors } from "./workspace-ancestors.js";
 import { loadSkillName, type StandaloneSkills } from "./workspace-skills.js";
 
 export type Warn = (code: "harness_report" | "closing" | "listening") => void;
-export const safeEnv = Object.fromEntries(Object.entries(process.env).filter(([k, v]) =>
-  v !== undefined && /^(PATH|HOME|LANG|LC_[A-Z_]+|TMPDIR|TERM|USER|LOGNAME|SHELL)$/.test(k))) as Record<string, string>;
+
+// Inherit process.env for bash and stdio MCP (matching Pi Durable's default)
+// while stripping Hush/Node/Pi internals and built-in Pi AI provider API keys.
+const deniedToolEnvNames = new Set([
+  // Hush / Node / session internals
+  "HUSH_KEYRING_HELPER",
+  "HUSH_FILE_LIST_HELPER",
+  "HUSH_PROFILE",
+  "HUSH_BACKEND",
+  "HUSH_SOCKET",
+  "HUSH_MODEL_CATALOG_OFFLINE",
+  "NODE_COMPILE_CACHE",
+  "NODE_OPTIONS",
+  "DBUS_SESSION_BUS_ADDRESS",
+  // Built-in Pi AI provider API key / credential env vars
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_OAUTH_TOKEN",
+  "OPENROUTER_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_CLOUD_API_KEY",
+  "XAI_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "MISTRAL_API_KEY",
+  "GROQ_API_KEY",
+  "CEREBRAS_API_KEY",
+  "AZURE_OPENAI_API_KEY",
+  "KIMI_API_KEY",
+  "MOONSHOT_API_KEY",
+  "HF_TOKEN",
+  "COPILOT_GITHUB_TOKEN",
+  "OPENCODE_API_KEY",
+  "FIREWORKS_API_KEY",
+  "TOGETHER_API_KEY",
+  "BASETEN_API_KEY",
+  "NVIDIA_API_KEY",
+  "ZAI_API_KEY",
+  "ZAI_CODING_CN_API_KEY",
+  "MINIMAX_API_KEY",
+  "MINIMAX_CN_API_KEY",
+  "META_API_KEY",
+  "RADIUS_API_KEY",
+  "TYPESAFE_API_KEY",
+  "AI_GATEWAY_API_KEY",
+  "CLOUDFLARE_API_KEY",
+  "ANT_LING_API_KEY",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "XIAOMI_API_KEY",
+  "XIAOMI_TOKEN_PLAN_CN_API_KEY",
+  "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
+  "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+  "QWEN_TOKEN_PLAN_API_KEY",
+  "QWEN_TOKEN_PLAN_CN_API_KEY",
+  "QWEN_TOKEN_PLAN_TEAM_API_KEY",
+  "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
+  "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+  "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",
+]);
+
+export function buildToolEnv(extraDenied?: ReadonlySet<string>, source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(source)) {
+    if (v === undefined || k.startsWith("PI_") || deniedToolEnvNames.has(k) || extraDenied?.has(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
 
 // Inlined by backend/bundle.mjs; no runtime prompt asset is needed.
 declare const HUSH_SYSTEM_PROMPT: string;
@@ -90,10 +159,10 @@ async function standalonePromptSections(profileDir: string, cwd: string, workspa
 }
 
 export class LocalEnvironment extends NodeExecutionEnv {
-  constructor(cwd: string, readonly requestedCwd = cwd) { super({ cwd }); }
+  constructor(cwd: string, readonly requestedCwd = cwd, private readonly deniedEnv?: ReadonlySet<string>) { super({ cwd }); }
 
   override exec(command: string | readonly string[], options: ShellExecOptions | undefined, ctx: Context) {
-    return super.exec(command, { ...options, inheritEnv: false, env: { ...safeEnv, ...options?.env } }, ctx);
+    return super.exec(command, { ...options, inheritEnv: false, env: { ...buildToolEnv(this.deniedEnv), ...options?.env } }, ctx);
   }
 }
 

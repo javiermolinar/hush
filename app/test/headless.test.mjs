@@ -573,10 +573,9 @@ async function privateConfig(t) {
     "settings.json": { defaultProvider: "hush-private", defaultModel: "private-fixture",
       retry: { enabled: false }, compaction: { enabled: false } },
     "models.json": { providers: { "hush-private": {
-      baseUrl: "http://127.0.0.1:" + provider.address().port + "/v1", api: "openai-completions",
+      baseUrl: "http://127.0.0.1:" + provider.address().port + "/v1", api: "openai-completions", apiKey: "fixture-not-a-secret",
       models: [{ id: "private-fixture", name: "Private fixture", reasoning: false, contextWindow: 20000, maxTokens: 500 }],
     } } },
-    "auth.json": { "hush-private": { type: "api_key", key: "fixture-not-a-secret" } },
   };
   await Promise.all(Object.entries(config).map(([file, v]) =>
     writeFile(join(cfg.agent, file), JSON.stringify(v), { mode: 0o600 })));
@@ -951,7 +950,7 @@ test("native print sends the bundled Hush prompt and refreshes only applicable s
   const ignored = ["pi-system-sentinel", "pi-append-sentinel", "project-system-sentinel", "project-append-sentinel",
     "host-replacement-sentinel", "above-repository-sentinel", "symlink-agents-sentinel", "pi-agents-sentinel", "project-hush-agents-sentinel"];
   await Promise.all([
-    ...["models.json", "auth.json"].map(file => writeFile(join(home, file), JSON.stringify(config[file]), { mode: 0o600 })),
+    writeFile(join(home, "models.json"), JSON.stringify(config["models.json"]), { mode: 0o600 }),
     writeFile(join(piAgent, "SYSTEM.md"), ignored[0]),
     writeFile(join(piAgent, "APPEND_SYSTEM.md"), ignored[1]),
     writeFile(join(projectHush, "SYSTEM.md"), ignored[2]),

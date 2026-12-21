@@ -132,6 +132,7 @@ func runInteractive(ctx context.Context, o headless.InteractiveOptions) error {
 			ImageMode:             o.Images,
 			ReducedMotion:         !o.Motion,
 			WorkspaceTrust:        workspaceTrustOptionsV2(o),
+			ProviderLogin:         localProviderLoginV2(o),
 			ClientEnvironment:     environment,
 			PaneCommands:          adapter != nil,
 			PaneCommandsAvailable: client.PaneCommandsAvailable,
@@ -168,6 +169,21 @@ func runInteractive(ctx context.Context, o headless.InteractiveOptions) error {
 		backendstart.ReportServiceAfterExit(ctx, os.Stderr)
 	}
 	return err
+}
+
+func localProviderLoginV2(o headless.InteractiveOptions) *tuiv2.ProviderLoginOptions {
+	login := localProviderLogin(o)
+	if login == nil {
+		return nil
+	}
+	choices := make([]tuiv2.ProviderLoginChoice, 0, len(login.Providers))
+	for _, p := range login.Providers {
+		choices = append(choices, tuiv2.ProviderLoginChoice{ID: p.ID, Label: p.Label, Description: p.Description})
+	}
+	return &tuiv2.ProviderLoginOptions{
+		Providers: choices,
+		Command:   login.Command,
+	}
 }
 
 func localProviderLogin(o headless.InteractiveOptions) *tui.ProviderLoginOptions {

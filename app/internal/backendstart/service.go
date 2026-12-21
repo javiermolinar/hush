@@ -19,7 +19,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/javiermolinar/hush/app/internal/filelist"
 	"github.com/javiermolinar/hush/app/internal/keyring"
 	"github.com/javiermolinar/hush/sdk"
 	"golang.org/x/sys/unix"
@@ -537,18 +536,7 @@ func RunSupervised(ctx context.Context, args []string, stderr io.Writer) int {
 	defer cleanup()
 	cmd := exec.CommandContext(ctx, node, entry, "--profile", "hush", "--supervisor", token)
 	cmd.Dir, cmd.Stderr = s.home, stderr
-	path := "/usr/bin:/bin"
-	if runtime.GOOS == "darwin" {
-		path += ":/opt/homebrew/bin:/usr/local/bin"
-	}
-	cmd.Env = []string{"HOME=" + s.home, "PATH=" + path, keyring.HelperEnv + "=" + helper}
-	if exe, err := os.Executable(); err == nil {
-		cmd.Env = append(cmd.Env, filelist.HelperEnv+"="+exe)
-	}
-	if runtime.GOOS == "linux" {
-		cmd.Env = append(cmd.Env, fmt.Sprintf("XDG_RUNTIME_DIR=/run/user/%d", os.Getuid()),
-			fmt.Sprintf("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%d/bus", os.Getuid()))
-	}
+	cmd.Env = supervisedEnv(ctx, s.home, helper, stderr)
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 15 * time.Second
 	err = cmd.Run()

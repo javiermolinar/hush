@@ -198,18 +198,16 @@ export async function runAuthCommand(args: string[]) {
     const dir = hushDirectory();
     await privateDirectory(dir, action === "login", action !== "login");
     const modelsPath = join(dir, "models.json");
-    const { credentials, keyring } = await hushCredentialStore(dir, { createFile: action === "login" });
+    const { credentials, keyring } = await hushCredentialStore(dir);
     if (action === "login") {
       const deviceId = id === "openai" ? await openAIDeviceId(dir, abort.signal) : undefined;
-      const signIn = async (store: typeof credentials) => {
+      await keyring.exclusive(async store => {
         // An overlay must not change the provider login offer. Test keyring
         // access before beginning a browser flow that may spend a code.
         const runtime = await createHushModels(store);
-        if (keyring) await store.read(id, { signal: abort.signal });
+        await store.read(id, { signal: abort.signal });
         await login(runtime, provider, abort, deviceId);
-      };
-      if (keyring) await keyring.exclusive(signIn, abort.signal);
-      else await signIn(credentials);
+      }, abort.signal);
       process.stdout.write(`${id}: signed in with OAuth\n`);
       return 0;
     }

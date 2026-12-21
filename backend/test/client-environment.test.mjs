@@ -78,9 +78,8 @@ test("standalone environment follows durable placement, not the socket or conver
   });
   await Promise.all([mkdir(profile, { mode: 0o700 }), mkdir(cwd, { mode: 0o700 })]);
   await new WorkspaceTrust(profile).change(cwd, "grant", AbortSignal.timeout(5000));
-  await writeFile(join(profile, "auth.json"), JSON.stringify({ fixture: { type: "api_key", key: "not-a-real-secret" } }), { mode: 0o600 });
   await writeFile(join(profile, "models.json"), JSON.stringify({ providers: { fixture: {
-    baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, api: "openai-completions",
+    baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, api: "openai-completions", apiKey: "not-a-real-secret",
     models: [{ id: "test", name: "Fixture", contextWindow: 100000, maxTokens: 500, reasoning: false }],
   } } }), { mode: 0o600 });
 

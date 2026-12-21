@@ -16,7 +16,7 @@ import { ModelCostTierSchema, ModelInputLimitsSchema, ModelInputModalitySchema, 
 import { arr, bool, compile, int, map, num, obj, opt, str, unknown } from "@earendil-works/pi-schema";
 import { parseRecord } from "../../server/src/wire.js";
 import { BackendError } from "./config.js";
-import { configValue } from "./config-value.js";
+import { configValue, referencedEnvVars } from "./config-value.js";
 import { readProfileText } from "./profile-json.js";
 
 // Pi AI owns streaming, auth resolution and request normalization. Hush only
@@ -103,19 +103,20 @@ function endpoint(value: string | undefined, field: string): string | undefined 
   return value;
 }
 
-function configuredValue(input: string, field: string) {
+function configuredValue(input: string, field: string, secretVars?: Set<string>) {
   if (!input.startsWith("!")) {
+    if (secretVars) for (const name of referencedEnvVars(input)) secretVars.add(name);
     const value = configValue(input);
     if (value === undefined || !/[\r\n\0]/.test(value)) return value;
   }
   throw new ModelOverlayError(`${field} must resolve to a single-line value without shell commands`);
 }
 
-function headers(input: Record<string, string> | undefined, field: string) {
+function headers(input: Record<string, string> | undefined, field: string, secretVars?: Set<string>) {
   if (!input) return;
   return Object.fromEntries(Object.entries(input).flatMap(([name, input]) => {
     if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) throw new ModelOverlayError(`invalid ${field} name`);
-    const value = configuredValue(input, field);
+    const value = configuredValue(input, field, secretVars);
     return value === undefined ? [] : [[name, value]];
   }));
 }
@@ -151,7 +152,7 @@ function samplingByLevel(...layers: (SamplingParamsByThinkingLevel | undefined)[
   return merged;
 }
 
-export async function loadModelOverlays(models: MutableModels, path: string) {
+export async function loadModelOverlays(models: MutableModels, path: string, secretVars?: Set<string>) {
   const content = await readProfileText(path, 1024 * 1024).catch(() => {
     throw new ModelOverlayError("expected a private UTF-8 file (maximum 1 MiB)");
   });
@@ -161,13 +162,14 @@ export async function loadModelOverlays(models: MutableModels, path: string) {
   catch { throw new ModelOverlayError("malformed JSON"); }
   const result = (validator ??= compile(schema)).validate(input);
   if (!result.ok) throw invalidField(result.errors[0]?.path ?? "");
+  const referenced = new Set<string>();
   const providers: Provider[] = [];
   for (const [id, config] of Object.entries(result.value.providers ?? {})) {
     const builtin = models.getProvider(id);
     const configuredBaseUrl = endpoint(config.baseUrl, "providers.*.baseUrl");
     const baseUrl = configuredBaseUrl ?? builtin?.baseUrl;
-    const configuredHeaders = headers(config.headers, "providers.*.headers");
-    const configuredKey = config.apiKey === undefined ? undefined : configuredValue(config.apiKey, "providers.*.apiKey");
+    const configuredHeaders = headers(config.headers, "providers.*.headers", referenced);
+    const configuredKey = config.apiKey === undefined ? undefined : configuredValue(config.apiKey, "providers.*.apiKey", referenced);
     const apiKey = builtin?.auth.apiKey ?? envApiKeyAuth(`${id} API key`, []);
     const auth: Provider["auth"] = { ...builtin?.auth, apiKey: {
       ...apiKey,
@@ -192,7 +194,7 @@ export async function loadModelOverlays(models: MutableModels, path: string) {
     // loading, but reading them must not reparse a user's overlay fields.
     const modelFields = <T extends { baseUrl?: string; headers?: Record<string, string> }>(model: T, kind: string) => ({ ...model,
       baseUrl: endpoint(model.baseUrl, `providers.*.${kind}.*.baseUrl`),
-      headers: headers(model.headers, `providers.*.${kind}.*.headers`),
+      headers: headers(model.headers, `providers.*.${kind}.*.headers`, referenced),
     });
     for (const [id, model] of custom) custom.set(id, modelFields(model, "models"));
     const overrides = new Map(Object.entries(config.modelOverrides ?? {}).map(([id, model]) => [id, modelFields(model, "modelOverrides")]));
@@ -245,4 +247,5 @@ export async function loadModelOverlays(models: MutableModels, path: string) {
   }
   // A malformed overlay never leaves part of the file applied.
   for (const provider of providers) models.setProvider(provider);
+  if (secretVars) for (const name of referenced) secretVars.add(name);
 }

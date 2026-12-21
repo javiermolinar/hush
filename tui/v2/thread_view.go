@@ -226,6 +226,7 @@ type ThreadViewModel struct {
 	lastThemeRev           uint64
 	stopArmedAt            time.Time
 	composerFocused        bool
+	loginEnabled           bool
 	archiveDock            bool // suppress slash completions under the archive sheet
 	showReasoning          bool
 	hideImages             bool
@@ -621,7 +622,7 @@ func (tv *ThreadViewModel) slashSuggestions() ([]paletteAction, bool) {
 	if !isSlashCommandToken(val) {
 		return nil, false
 	}
-	matches := matchSlashActions(val)
+	matches := matchSlashActionsFor(val, tv.loginEnabled)
 	if val == "/" && tv.composer.atEnd() && tv.pathRootsAvailable() {
 		idx := min(1, len(matches))
 		out := make([]paletteAction, len(matches)+1)
@@ -795,7 +796,8 @@ func (tv *ThreadViewModel) submitComposer(store *Store, followUp bool) tea.Cmd {
 			rawCmd := fields[0]
 			if isSlashCommandToken(rawCmd) {
 				cmd := strings.ToLower(rawCmd)
-				return func() tea.Msg { return SlashCommandMsg{Command: cmd, Raw: rawCmd} }
+				args := strings.TrimSpace(trimmed[len(rawCmd):])
+				return func() tea.Msg { return SlashCommandMsg{Command: cmd, Args: args, Raw: rawCmd} }
 			}
 		}
 	}

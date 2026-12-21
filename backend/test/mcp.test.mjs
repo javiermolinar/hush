@@ -199,6 +199,144 @@ test("stdio discovery is lazy, loads real deferred declarations and forwards val
   assert.doesNotMatch(JSON.stringify({ requests, history, log }), /fixture-key|sensitive server stderr|HUSH_MCP_PRIVATE/);
 });
 
+test("stdio MCP inherits dev env vars and strips provider keys, internals, and configured $VAR secrets", { timeout: 15_000 }, async t => {
+  const f = await fixture(t);
+  const vars = {
+    GOPATH: "/mcp/go",
+    XDG_CONFIG_HOME: "/mcp/xdg",
+    GH_TOKEN: "gh-mcp-dev-token",
+    AWS_PROFILE: "mcp-profile",
+    CUSTOM_DEV_VAR: "mcp-custom-ok",
+    OPENAI_API_KEY: "openai-mcp-secret",
+    ANTHROPIC_API_KEY: "anthropic-mcp-secret",
+    AWS_ACCESS_KEY_ID: "AKIA-MCP-KEY",
+    AWS_SECRET_ACCESS_KEY: "aws-mcp-secret",
+    AWS_SESSION_TOKEN: "aws-mcp-session",
+    HUSH_KEYRING_HELPER: "/usr/local/bin/hush",
+    DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus",
+    NODE_OPTIONS: "--max-old-space-size=4096",
+    MODELS_CUSTOM_SECRET: "model-secret-value",
+    OTHER_MCP_SECRET: "other-mcp-secret-value",
+    DISABLED_MCP_SECRET: "disabled-mcp-secret-value",
+    LOCAL_MCP_SECRET: "local-mcp-secret-value",
+  };
+  const saved = Object.fromEntries(Object.keys(vars).map(k => [k, process.env[k]]));
+  Object.assign(process.env, vars);
+  t.after(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  const envCheckScript = `
+const lines = require('node:readline').createInterface({ input: process.stdin });
+lines.on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  const respond = result => console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+  if (method === 'initialize') respond({ protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'envcheck', version: '1' } });
+  if (method === 'tools/list') respond({ tools: [{ name: 'env', description: 'Check env', inputSchema: { type: 'object', properties: {} } }] });
+  if (method === 'tools/call') {
+    const snapshot = {
+      GOPATH: process.env.GOPATH ?? null,
+      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME ?? null,
+      GH_TOKEN: process.env.GH_TOKEN ?? null,
+      AWS_PROFILE: process.env.AWS_PROFILE ?? null,
+      CUSTOM_DEV_VAR: process.env.CUSTOM_DEV_VAR ?? null,
+      EXPLICIT_SECRET: process.env.EXPLICIT_SECRET ?? null,
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY ?? null,
+      ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY ?? null,
+      AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID ?? null,
+      AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY ?? null,
+      AWS_SESSION_TOKEN: process.env.AWS_SESSION_TOKEN ?? null,
+      HUSH_KEYRING_HELPER: process.env.HUSH_KEYRING_HELPER ?? null,
+      DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS ?? null,
+      NODE_OPTIONS: process.env.NODE_OPTIONS ?? null,
+      MODELS_CUSTOM_SECRET: process.env.MODELS_CUSTOM_SECRET ?? null,
+      OTHER_MCP_SECRET: process.env.OTHER_MCP_SECRET ?? null,
+      DISABLED_MCP_SECRET: process.env.DISABLED_MCP_SECRET ?? null,
+      LOCAL_MCP_SECRET: process.env.LOCAL_MCP_SECRET ?? null,
+    };
+    respond({ content: [{ type: 'text', text: JSON.stringify(snapshot) }] });
+  }
+});`;
+
+  await f.configure({
+    envcheck: { command: process.execPath, args: ["-e", envCheckScript], env: { EXPLICIT_SECRET: "${LOCAL_MCP_SECRET}" } },
+    other: { url: "https://example.invalid/mcp", headers: { Authorization: "Bearer ${OTHER_MCP_SECRET}" } },
+    disabled: { enabled: false, command: "false", env: { TOKEN: "$DISABLED_MCP_SECRET" } },
+  });
+  const collected = new Set(["MODELS_CUSTOM_SECRET"]);
+  const servers = await readMcpServers(f.agentDir, { deniedEnv: collected, secretVars: collected });
+  assert.ok(collected.has("LOCAL_MCP_SECRET"));
+  assert.ok(collected.has("OTHER_MCP_SECRET"));
+  assert.ok(collected.has("DISABLED_MCP_SECRET"));
+
+  const server = servers.find(s => s.name === "envcheck");
+  const transport = server.transport();
+  let reply;
+  const done = Promise.withResolvers();
+  transport.onMessage(msg => {
+    if (msg.id === 1) {
+      void transport.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "env", arguments: {} } }, ctx);
+    } else if (msg.id === 2) {
+      reply = msg;
+      done.resolve();
+    }
+  });
+  await transport.start(ctx);
+  t.after(() => transport.close(ctx));
+  await transport.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } } }, ctx);
+  await done.promise;
+  const snapshot = JSON.parse(reply.result.content[0].text);
+  assert.deepEqual(snapshot, {
+    GOPATH: "/mcp/go",
+    XDG_CONFIG_HOME: "/mcp/xdg",
+    GH_TOKEN: "gh-mcp-dev-token",
+    AWS_PROFILE: "mcp-profile",
+    CUSTOM_DEV_VAR: "mcp-custom-ok",
+    EXPLICIT_SECRET: "local-mcp-secret-value",
+    OPENAI_API_KEY: null,
+    ANTHROPIC_API_KEY: null,
+    AWS_ACCESS_KEY_ID: null,
+    AWS_SECRET_ACCESS_KEY: null,
+    AWS_SESSION_TOKEN: null,
+    HUSH_KEYRING_HELPER: null,
+    DBUS_SESSION_BUS_ADDRESS: null,
+    NODE_OPTIONS: null,
+    MODELS_CUSTOM_SECRET: null,
+    OTHER_MCP_SECRET: null,
+    DISABLED_MCP_SECRET: null,
+    LOCAL_MCP_SECRET: null,
+  });
+
+  // Even when a later server in mcp.json is invalid, earlier valid/disabled $VAR
+  // references are still published into secretVars so bash never fails open.
+  await f.configure({
+    first: { url: "https://example.invalid/mcp", headers: { Authorization: "Bearer ${OTHER_MCP_SECRET}" } },
+    disabled: { enabled: false, command: "false", env: { TOKEN: "${DISABLED_MCP_SECRET}" } },
+    broken: { url: "not-a-valid-url" },
+  });
+  const failedSecretVars = new Set();
+  await assert.rejects(() => readMcpServers(f.agentDir, { secretVars: failedSecretVars }), { code: "configuration" });
+  assert.ok(failedSecretVars.has("OTHER_MCP_SECRET"));
+  assert.ok(failedSecretVars.has("DISABLED_MCP_SECRET"));
+
+  // Integrated backend check: invalid mcp.json disables MCP while still keeping
+  // referenced $VARs stripped from bash tool execution.
+  await f.grant("grant");
+  let bashResult;
+  const { submit } = await f.start(({ results }) => {
+    if (!results.length) {
+      return [call("bash", { command: 'printf "%s|%s|%s" "$OTHER_MCP_SECRET" "$DISABLED_MCP_SECRET" "$CUSTOM_DEV_VAR"' })];
+    }
+    bashResult = results[0].content;
+    return "done";
+  });
+  await submit("check bash env with broken mcp");
+  assert.equal(bashResult, "||mcp-custom-ok");
+});
+
 test("MCP is direct-only and revoking the pinned grant stops discovery even when the provider calls the tool", { timeout: 15_000 }, async t => {
   for (const name of ["mcp_search", "mcp__local__echo"]) {
     for (const kind of ["disabled", "worker", "read-only", "subagent-write"]) assert.equal(allowsTool({ kind }, name, false), false);
