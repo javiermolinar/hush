@@ -21,10 +21,7 @@ import (
 	"github.com/javiermolinar/hush/tui/internal/theme"
 )
 
-const (
-	maxComposerBytes = 32 << 10
-	stopConfirmSpan  = 2 * time.Second
-)
+const stopConfirmSpan = 2 * time.Second
 
 type entryCacheKey struct {
 	entryID       sdk.ID
@@ -33,13 +30,36 @@ type entryCacheKey struct {
 	burstCount    int
 	showReasoning bool
 	imagesRev     uint64
+	cwd           string
 }
 
 // ThreadViewModel owns the main pane: top header, transcript viewport with
 // per-entry render cache, live status rule, textarea composer, and help footer.
+type hitRegion struct {
+	y      int
+	startX int
+	endX   int
+	action string
+	arg    string
+}
+
+type cacheEnvKey struct {
+	width         int
+	themeRev      uint64
+	showReasoning bool
+	hideImages    bool
+	cwd           string
+}
+
+type cachedEntry struct {
+	lines       []string
+	toggleRelYs []int                    // offsets inside lines that are burst/thought toggle headers
+	codeCopyYs  map[int]CopyCodeBlockMsg // offsets inside lines that are code-block copy rules
+}
+
 type ThreadViewModel struct {
 	vp       viewport.Model
-	composer textarea.Model
+	composer composerEditor
 	help     help.Model
 
 	composerKeys ComposerKeys
@@ -51,22 +71,36 @@ type ThreadViewModel struct {
 	vpHeight   int
 	headerRows int
 
-	cache           map[entryCacheKey][]string
+	cache           map[entryCacheKey]cachedEntry
 	cacheThreadID   sdk.ID
-	lastCacheWidth  int
+	lastCacheEnv    cacheEnvKey
 	atBottom        bool
 	lastRenderedSig string
 	lastThemeRev    uint64
 	stopArmedAt     time.Time
 	composerFocused bool
+	archiveDock     bool // suppress slash completions under the archive sheet
 	showReasoning   bool
 	hideImages      bool
 	slashCursor     int
 	slashDismissed  bool
 	stagedImages    []stagedImage
-	history         []string
+	history         []composerDraft
 	historyIdx      int
-	historyScratch  string
+	historyScratch  composerDraft
+
+	// Exact rendered hit-boxes & last rendered lines for mouse click hit-testing.
+	diffBadgeY      int
+	diffBadgeStartX int
+	diffBadgeEndX   int
+	hitRegions      []hitRegion
+	slashPopupY     int
+	slashPopupEndY  int
+	slashPopupIDs   []string
+	vpStartY        int
+	renderedLines   []string
+	toggleLineYs    map[int]bool             // content-line Y indices of burst/thought disclosure rows
+	codeCopyLineYs  map[int]CopyCodeBlockMsg // content-line Y indices of code-block copy headers
 }
 
 type stagedImage struct {
@@ -79,6 +113,7 @@ func NewThreadViewModel(cKeys ComposerKeys, rKeys RailKeys, pal *theme.Palette) 
 	vp.MouseWheelEnabled = true
 	vp.MouseWheelDelta = 3
 	vp.SoftWrap = false
+	vp.SetHorizontalStep(0)
 
 	ta := textarea.New()
 	ta.Prompt = ""
@@ -101,12 +136,14 @@ func NewThreadViewModel(cKeys ComposerKeys, rKeys RailKeys, pal *theme.Palette) 
 
 	return ThreadViewModel{
 		vp:              vp,
-		composer:        ta,
+		composer:        composerEditor{Model: ta},
 		help:            h,
 		composerKeys:    cKeys,
 		railKeys:        rKeys,
 		helpKeys:        DefaultHelpKeys(),
-		cache:           make(map[entryCacheKey][]string),
+		cache:           make(map[entryCacheKey]cachedEntry),
+		toggleLineYs:    make(map[int]bool),
+		codeCopyLineYs:  make(map[int]CopyCodeBlockMsg),
 		atBottom:        true,
 		composerFocused: true,
 		historyIdx:      -1,
@@ -169,19 +206,19 @@ func (tv *ThreadViewModel) ClearComposer() {
 	tv.slashCursor = 0
 	tv.slashDismissed = false
 	tv.historyIdx = -1
-	tv.historyScratch = ""
+	tv.historyScratch = composerDraft{}
 	tv.resizeInternal()
 }
 
-func (tv *ThreadViewModel) recordHistory(prompt string) {
-	if prompt == "" {
+func (tv *ThreadViewModel) recordHistory(draft composerDraft, body string) {
+	if strings.TrimSpace(body) == "" {
 		return
 	}
-	if len(tv.history) > 0 && tv.history[len(tv.history)-1] == prompt {
+	if n := len(tv.history); n > 0 && tv.history[n-1].expanded() == body {
 		return
 	}
 	const maxHistory = 100
-	tv.history = append(tv.history, prompt)
+	tv.history = append(tv.history, draft)
 	if len(tv.history) > maxHistory {
 		tv.history = tv.history[len(tv.history)-maxHistory:]
 	}
@@ -191,32 +228,25 @@ func (tv *ThreadViewModel) recallHistory(delta int) bool {
 	if len(tv.history) == 0 {
 		return false
 	}
-	if delta < 0 {
-		if tv.historyIdx == -1 {
-			tv.historyScratch = tv.composer.Value()
-			tv.historyIdx = len(tv.history) - 1
-		} else if tv.historyIdx > 0 {
-			tv.historyIdx--
-		} else {
-			return false
-		}
-		tv.composer.SetValue(tv.history[tv.historyIdx])
-		tv.composer.CursorEnd()
-		tv.resizeInternal()
-		return true
-	}
-	if tv.historyIdx == -1 {
+	var draft composerDraft
+	switch {
+	case delta < 0 && tv.historyIdx == -1:
+		tv.historyScratch = tv.composer.draft()
+		tv.historyIdx = len(tv.history) - 1
+	case delta < 0 && tv.historyIdx > 0:
+		tv.historyIdx--
+	case delta < 0 || tv.historyIdx == -1:
 		return false
-	}
-	if tv.historyIdx+1 < len(tv.history) {
+	case tv.historyIdx+1 < len(tv.history):
 		tv.historyIdx++
-		tv.composer.SetValue(tv.history[tv.historyIdx])
-	} else {
+	default:
 		tv.historyIdx = -1
-		tv.composer.SetValue(tv.historyScratch)
-		tv.historyScratch = ""
+		draft, tv.historyScratch = tv.historyScratch, composerDraft{}
 	}
-	tv.composer.CursorEnd()
+	if tv.historyIdx >= 0 {
+		draft = tv.history[tv.historyIdx]
+	}
+	tv.composer.setDraftAt(draft, len(draft.text))
 	tv.resizeInternal()
 	return true
 }
@@ -274,7 +304,7 @@ func detectPastedImagePath(raw string) string {
 // slashSuggestions returns live command completions when the composer starts
 // with a single slash command token (excluding paths like /Users/... and /skill:).
 func (tv *ThreadViewModel) slashSuggestions() ([]paletteAction, bool) {
-	if !tv.composerFocused || tv.slashDismissed {
+	if !tv.composerFocused || tv.slashDismissed || tv.archiveDock {
 		return nil, false
 	}
 	val := tv.composer.Value()
@@ -312,9 +342,11 @@ func (tv *ThreadViewModel) renderSlashPopup(pal *theme.Palette, maxRows int) []s
 	end := min(len(matches), start+bodyMax)
 
 	out := make([]string, 0, 1+(end-start))
+	ids := make([]string, 0, end-start)
 	out = append(out, pal.Ink(theme.RoleQuiet, strings.Repeat("─", tv.width)))
 	for i := start; i < end; i++ {
 		a := matches[i]
+		ids = append(ids, a.id)
 		mark := "  "
 		if i == tv.slashCursor {
 			mark = pal.Ink(theme.RoleCursor, "› ")
@@ -328,6 +360,7 @@ func (tv *ThreadViewModel) renderSlashPopup(pal *theme.Palette, maxRows int) []s
 		}
 		out = append(out, row)
 	}
+	tv.slashPopupIDs = ids
 	return out
 }
 
@@ -336,22 +369,6 @@ func (tv *ThreadViewModel) composerPrompt(running bool) string {
 		return "steer › "
 	}
 	return "you › "
-}
-
-func (tv *ThreadViewModel) composerRows() int {
-	maxRows := max(1, min(6, tv.height/4))
-	val := tv.composer.Value()
-	if val == "" {
-		return 1
-	}
-	lines := strings.Count(val, "\n") + 1
-	pw := max(10, tv.composer.Width())
-	for line := range strings.SplitSeq(val, "\n") {
-		if w := text.Width(line); w > pw {
-			lines += w / pw
-		}
-	}
-	return max(1, min(maxRows, lines))
 }
 
 func (tv *ThreadViewModel) footerRows() int {
@@ -363,14 +380,11 @@ func (tv *ThreadViewModel) footerRows() int {
 
 func (tv *ThreadViewModel) resizeInternal() {
 	promptW := text.Width("steer › ") + 1
-	cw := max(8, tv.width-promptW-1)
-	tv.composer.SetWidth(cw)
-	cRows := tv.composerRows()
-	tv.composer.SetHeight(cRows)
+	tv.composer.resize(max(8, tv.width-promptW-1), max(1, min(6, tv.height/4)))
 
 	hRows := max(1, tv.headerRows)
-	// Chrome rows: top header (1 or 2) + header rule (1) + live rule (1) + composer (cRows) + optional footer (0 or 2).
-	chrome := hRows + 2 + cRows + tv.footerRows()
+	// Chrome rows: header, two rules, the composer and optional footer.
+	chrome := hRows + 2 + tv.composer.Height() + tv.footerRows()
 	vpH := max(0, tv.height-chrome)
 	tv.vpHeight = vpH
 	tv.vp.SetWidth(tv.width)
@@ -381,8 +395,16 @@ func (tv *ThreadViewModel) resizeInternal() {
 }
 
 func (tv *ThreadViewModel) submitComposer(followUp bool) tea.Cmd {
-	body := strings.TrimSpace(tv.composer.Value())
-	if body == "" && len(tv.stagedImages) == 0 {
+	draft := tv.composer.draft()
+	body := draft.expanded()
+	plainLine := len(draft.pastes) == 0 && !strings.ContainsRune(body, '\n')
+	if plainLine {
+		// Keep single-line prompt behavior, but preserve indentation and
+		// trailing newlines in multiline drafts and folded pastes.
+		body = strings.TrimSpace(body)
+		draft.text = body
+	}
+	if strings.TrimSpace(body) == "" && len(tv.stagedImages) == 0 {
 		return nil
 	}
 	var images []sdk.Image
@@ -394,7 +416,7 @@ func (tv *ThreadViewModel) submitComposer(followUp bool) tea.Cmd {
 	}
 	tv.ClearComposer()
 	tv.stopArmedAt = time.Time{}
-	if len(images) == 0 && strings.HasPrefix(body, "/") {
+	if len(images) == 0 && plainLine && strings.HasPrefix(body, "/") {
 		fields := strings.Fields(body)
 		rawCmd := fields[0]
 		if isSlashCommandToken(rawCmd) {
@@ -402,7 +424,7 @@ func (tv *ThreadViewModel) submitComposer(followUp bool) tea.Cmd {
 			return func() tea.Msg { return SlashCommandMsg{Command: cmd, Raw: rawCmd} }
 		}
 	}
-	tv.recordHistory(body)
+	tv.recordHistory(draft, body)
 	tv.atBottom = true
 	return func() tea.Msg { return SubmitPromptMsg{Text: body, FollowUp: followUp, Images: images} }
 }
@@ -416,12 +438,22 @@ func (tv ThreadViewModel) Update(msg tea.Msg, store *Store, focused bool) (Threa
 		if p := detectPastedImagePath(m.Content); p != "" {
 			return tv, func() tea.Msg { return PasteImagePathMsg{Path: p} }
 		}
-		var cmd tea.Cmd
-		tv.composer, cmd = tv.composer.Update(m)
+		if len(m.Content) > maxComposerBytes || !tv.composer.insert(foldedComposerPaste(m.Content, tv.composer.lastPaste+1)) {
+			store.Notice = pasteTooLarge
+			store.NoticeRole = theme.RoleWarning
+			return tv, nil
+		}
+		if store.Notice == pasteTooLarge {
+			store.Notice = ""
+		}
 		tv.resizeInternal()
-		return tv, cmd
+		return tv, nil
 
 	case tea.MouseWheelMsg:
+		btn := m.Mouse().Button
+		if btn != tea.MouseWheelUp && btn != tea.MouseWheelDown {
+			return tv, nil
+		}
 		var cmd tea.Cmd
 		tv.vp, cmd = tv.vp.Update(m)
 		tv.atBottom = tv.vp.AtBottom()
@@ -511,22 +543,22 @@ func (tv ThreadViewModel) Update(msg tea.Msg, store *Store, focused bool) (Threa
 			}
 			return tv, nil
 		case m.String() == "up":
-			// Recall older prompt history when on the first line of the composer.
-			if tv.composer.Line() == 0 && tv.recallHistory(-1) {
+			if tv.composer.atVisualEdge(true) && tv.recallHistory(-1) {
 				return tv, nil
 			}
 		case m.String() == "down":
-			// Recall newer prompt history when on the last line of the composer.
-			if tv.composer.Line() == tv.composer.LineCount()-1 && tv.recallHistory(1) {
+			if tv.composer.atVisualEdge(false) && tv.recallHistory(1) {
 				return tv, nil
 			}
+		case key.Matches(m, tv.composer.KeyMap.Paste):
+			return tv, readComposerClipboard(store.ActiveThreadID)
 		case m.String() == "alt+enter":
 			return tv, tv.submitComposer(true)
 		case key.Matches(m, tv.composerKeys.Send):
 			// Trailing "\" + Enter inserts a newline on terminals without enhanced key reporting.
-			if val := tv.composer.Value(); strings.HasSuffix(val, `\`) && !strings.HasSuffix(val, `\\`) {
-				tv.composer.SetValue(strings.TrimSuffix(val, `\`) + "\n")
-				tv.composer.CursorEnd()
+			if draft := tv.composer.draft(); strings.HasSuffix(draft.text, `\`) && !strings.HasSuffix(draft.text, `\\`) {
+				draft.text = strings.TrimSuffix(draft.text, `\`) + "\n"
+				tv.composer.setDraftAt(draft, len(draft.text))
 				tv.resizeInternal()
 				return tv, nil
 			}
@@ -536,15 +568,14 @@ func (tv ThreadViewModel) Update(msg tea.Msg, store *Store, focused bool) (Threa
 		tv.stopArmedAt = time.Time{}
 		tv.slashDismissed = false
 		tv.slashCursor = 0
-		var cmd tea.Cmd
-		tv.composer, cmd = tv.composer.Update(m)
+		cmd := tv.composer.updateKey(m)
 		tv.resizeInternal()
 		return tv, cmd
 	}
 
 	if focused {
 		var cmd tea.Cmd
-		tv.composer, cmd = tv.composer.Update(msg)
+		tv.composer.Model, cmd = tv.composer.Model.Update(msg)
 		return tv, cmd
 	}
 	return tv, nil
@@ -590,6 +621,10 @@ func transcriptSignature(store *Store, entryCount, width int, themeRev uint64, s
 	if store.ImagesRev > 0 {
 		b.WriteString("|img:")
 		b.WriteString(strconv.FormatUint(store.ImagesRev, 10))
+	}
+	if cwd := store.ActiveThreadCWD(); cwd != "" {
+		b.WriteString("|cwd:")
+		b.WriteString(cwd)
 	}
 	if store.ActiveState != nil {
 		if st := store.ActiveState.Streaming; st != nil {
@@ -759,14 +794,35 @@ func (b *collapsedBurst) renderLines(pal *theme.Palette, bodyWidth int, expanded
 	return out
 }
 
+func entryHasImage(e sdk.Entry) bool {
+	for _, msg := range e.Messages {
+		for _, blk := range msg.Blocks {
+			if blk.Type == "omitted" && blk.Kind == "image" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (tv *ThreadViewModel) buildTranscriptLines(store *Store, entries []sdk.Entry, pal *theme.Palette) []string {
 	bodyW := max(10, tv.width-3) // 2-cell left margin + 1 right margin
-	if tv.lastCacheWidth != 0 && tv.lastCacheWidth != bodyW {
-		// Evict stale-width entries so resizes never grow the cache unboundedly.
-		clear(tv.cache)
+	cwd := store.ActiveThreadCWD()
+	env := cacheEnvKey{
+		width:         bodyW,
+		themeRev:      pal.Revision,
+		showReasoning: tv.showReasoning,
+		hideImages:    tv.hideImages,
+		cwd:           cwd,
 	}
-	tv.lastCacheWidth = bodyW
-	md := markdown.Renderer{Palette: pal, Workspace: store.FocusedWorkspaceCWD()}
+	if tv.lastCacheEnv != env {
+		// Evict stale entries whenever width, theme, details, image mode, or cwd changes.
+		clear(tv.cache)
+		tv.lastCacheEnv = env
+	}
+	clear(tv.toggleLineYs)
+	clear(tv.codeCopyLineYs)
+	md := markdown.Renderer{Palette: pal, Workspace: cwd}
 
 	if len(entries) == 0 && (store.ActiveState == nil || store.ActiveState.Streaming == nil) {
 		wsName := store.ActiveWorkspaceName()
@@ -875,14 +931,21 @@ func (tv *ThreadViewModel) buildTranscriptLines(store *Store, entries []sdk.Entr
 	}
 
 	var out []string
-	appendBlock := func(rows []string) {
-		if len(rows) == 0 {
+	appendBlock := func(ce cachedEntry) {
+		if len(ce.lines) == 0 {
 			return
 		}
 		if len(out) > 0 {
 			out = append(out, "")
 		}
-		out = append(out, rows...)
+		baseY := len(out)
+		for _, relY := range ce.toggleRelYs {
+			tv.toggleLineYs[baseY+relY] = true
+		}
+		for relY, ref := range ce.codeCopyYs {
+			tv.codeCopyLineYs[baseY+relY] = ref
+		}
+		out = append(out, ce.lines...)
 	}
 
 	for _, e := range entries {
@@ -894,20 +957,25 @@ func (tv *ThreadViewModel) buildTranscriptLines(store *Store, entries []sdk.Entr
 		if burst != nil {
 			burstCount = burst.count
 		}
+		var imgRev uint64
+		if entryHasImage(e) {
+			imgRev = store.ImagesRev
+		}
 		ck := entryCacheKey{
 			entryID:       e.ID,
 			width:         bodyW,
 			themeRev:      pal.Revision,
 			burstCount:    burstCount,
 			showReasoning: tv.showReasoning,
-			imagesRev:     store.ImagesRev,
+			imagesRev:     imgRev,
+			cwd:           md.Workspace,
 		}
-		rows, ok := tv.cache[ck]
+		ce, ok := tv.cache[ck]
 		if !ok {
-			rows = renderEntry(store, e, burst, md, pal, bodyW, tv.showReasoning, tv.hideImages)
-			tv.cache[ck] = rows
+			ce = renderEntry(store, e, burst, md, pal, bodyW, tv.showReasoning, tv.hideImages)
+			tv.cache[ck] = ce
 		}
-		appendBlock(rows)
+		appendBlock(ce)
 	}
 
 	// Render live streaming content & active tools at the tail (never invalidating cached history).
@@ -917,7 +985,7 @@ func (tv *ThreadViewModel) buildTranscriptLines(store *Store, entries []sdk.Entr
 			stoppedAtMS = uint64(store.StoppedAt.UnixMilli())
 		}
 		if liveRows := renderLiveTail(store.ActiveState, lastEntryAborted(entries), stoppedAtMS, md, pal, bodyW, tv.showReasoning); len(liveRows) > 0 {
-			appendBlock(liveRows)
+			appendBlock(cachedEntry{lines: liveRows})
 		}
 	}
 
@@ -977,9 +1045,12 @@ func renderImageBlock(store *Store, ref sdk.ImageRef, pal *theme.Palette, bodyW 
 	return out
 }
 
-func renderEntry(store *Store, e sdk.Entry, burst *collapsedBurst, md markdown.Renderer, pal *theme.Palette, bodyW int, showReasoning bool, hideImages bool) []string {
+func renderEntry(store *Store, e sdk.Entry, burst *collapsedBurst, md markdown.Renderer, pal *theme.Palette, bodyW int, showReasoning bool, hideImages bool) cachedEntry {
 	var out []string
+	var toggles []int
+	var codeCopies map[int]CopyCodeBlockMsg
 	if burst != nil {
+		toggles = append(toggles, len(out))
 		for _, line := range burst.renderLines(pal, bodyW, showReasoning) {
 			out = append(out, "  "+line)
 		}
@@ -1034,19 +1105,30 @@ func renderEntry(store *Store, e sdk.Entry, burst *collapsedBurst, md markdown.R
 			}
 			if len(thoughtParts) > 0 {
 				if showReasoning {
+					toggles = append(toggles, len(out))
 					out = append(out, "  "+pal.Ink(theme.RoleQuiet, "▾ Thought"))
-					rendered := md.Render(strings.Join(thoughtParts, "\n\n"), max(6, bodyW-2), true)
+					thoughtW := max(6, bodyW-4) // account for 4-space indent so lines never overflow horizontally
+					rendered := md.Render(strings.Join(thoughtParts, "\n\n"), thoughtW, true)
 					for _, line := range rendered {
-						out = append(out, "    "+pal.Ink(theme.RoleQuiet, line))
+						out = append(out, "    "+pal.Ink(theme.RoleQuiet, text.Cut(line, thoughtW)))
 					}
 				} else if len(textParts) == 0 {
+					toggles = append(toggles, len(out))
 					out = append(out, "  "+pal.Ink(theme.RoleQuiet, "▸ Thought"))
 				}
 			} else if redactedThoughts > 0 && showReasoning {
+				toggles = append(toggles, len(out))
 				out = append(out, "  "+pal.Ink(theme.RoleQuiet, "▸ Thought (redacted)"))
 			}
 			if len(textParts) > 0 {
-				rendered := md.Render(strings.Join(textParts, "\n\n"), bodyW, false)
+				base := len(out)
+				rendered, codeRows := md.RenderAnnotated(strings.Join(textParts, "\n\n"), bodyW, false)
+				for relY, blkIdx := range codeRows {
+					if codeCopies == nil {
+						codeCopies = make(map[int]CopyCodeBlockMsg)
+					}
+					codeCopies[base+relY] = CopyCodeBlockMsg{EntryID: e.ID, MsgIdx: mi, Index: blkIdx}
+				}
 				for _, line := range rendered {
 					out = append(out, "  "+line)
 				}
@@ -1064,7 +1146,7 @@ func renderEntry(store *Store, e sdk.Entry, burst *collapsedBurst, md markdown.R
 			}
 		}
 	}
-	return out
+	return cachedEntry{lines: out, toggleRelYs: toggles, codeCopyYs: codeCopies}
 }
 
 // LastAnswer returns the text of the most recent assistant response in the active thread.
@@ -1138,8 +1220,9 @@ func renderLiveTail(st *sdk.State, alreadyAborted bool, stoppedAtMS uint64, md m
 		if len(thinking) > 0 {
 			if showReasoning {
 				out = append(out, "  "+pal.Ink(theme.RoleQuiet, "▾ Thinking"))
-				for _, line := range md.Render(strings.Join(thinking, "\n\n"), max(6, bodyW-2), true) {
-					out = append(out, "    "+pal.Ink(theme.RoleQuiet, line))
+				thoughtW := max(6, bodyW-4)
+				for _, line := range md.Render(strings.Join(thinking, "\n\n"), thoughtW, true) {
+					out = append(out, "    "+pal.Ink(theme.RoleQuiet, text.Cut(line, thoughtW)))
 				}
 			} else if len(prose) == 0 {
 				preview := text.Truncate(text.OneLine(thinking[len(thinking)-1]), max(4, bodyW-12))
@@ -1182,6 +1265,11 @@ func renderLiveTail(st *sdk.State, alreadyAborted bool, stoppedAtMS uint64, md m
 // ViewLines renders the main pane as exactly height lines of exact width cells.
 func (tv *ThreadViewModel) ViewLines(store *Store, pal *theme.Palette, focus FocusZone, now time.Time, layout LayoutMode) []string {
 	tv.composerFocused = focus == FocusComposer
+	tv.hitRegions = tv.hitRegions[:0]
+	tv.slashPopupY = -1
+	tv.slashPopupEndY = -1
+	tv.slashPopupIDs = nil
+
 	headerLines := tv.renderHeaderLines(store, pal, layout)
 	tv.headerRows = len(headerLines)
 	tv.resizeInternal()
@@ -1194,6 +1282,7 @@ func (tv *ThreadViewModel) ViewLines(store *Store, pal *theme.Palette, focus Foc
 	lines = append(lines, pal.Ink(theme.RoleQuiet, strings.Repeat("─", tv.width)))
 
 	// 2. Transcript viewport (with optional docked "/" slash completion popup at bottom).
+	tv.vpStartY = len(lines)
 	if tv.vpHeight > 0 {
 		vpLines := strings.Split(tv.vp.View(), "\n")
 		renderedVP := make([]string, tv.vpHeight)
@@ -1206,12 +1295,16 @@ func (tv *ThreadViewModel) ViewLines(store *Store, pal *theme.Palette, focus Foc
 		}
 		if popup := tv.renderSlashPopup(pal, tv.vpHeight); len(popup) > 0 {
 			renderedVP = overlayBottom(renderedVP, popup)
+			start := len(renderedVP) - len(popup)
+			tv.slashPopupY = tv.vpStartY + start + 1 // skip top divider row of popup
+			tv.slashPopupEndY = tv.vpStartY + len(renderedVP)
 		}
 		lines = append(lines, renderedVP...)
 	}
 
 	// 3. Live status rule above composer.
-	lines = append(lines, tv.renderStatusRule(store, pal, now, layout))
+	statusY := len(lines)
+	lines = append(lines, tv.renderStatusRule(store, pal, now, layout, statusY))
 
 	// 4. Composer rows.
 	lines = append(lines, tv.renderComposer(store, pal)...)
@@ -1226,7 +1319,65 @@ func (tv *ThreadViewModel) ViewLines(store *Store, pal *theme.Palette, focus Foc
 	for len(lines) < tv.height {
 		lines = append(lines, blank)
 	}
-	return lines[:tv.height]
+	tv.renderedLines = lines[:tv.height]
+	return tv.renderedLines
+}
+
+// HandleClick hit-tests rendered interactive elements in the thread pane:
+// slash popup items, status/strip badges, OSC 8 URL/file/code-copy links, and
+// collapsible tool bursts & thought disclosures.
+func (tv *ThreadViewModel) HandleClick(localX, y int, store *Store) tea.Cmd {
+	if localX < 0 || y < 0 || y >= len(tv.renderedLines) {
+		return nil
+	}
+	// 1. Live "/" slash completion popup rows.
+	if tv.slashPopupY >= 0 && y >= tv.slashPopupY && y < tv.slashPopupEndY {
+		idx := y - tv.slashPopupY
+		if idx >= 0 && idx < len(tv.slashPopupIDs) {
+			id := tv.slashPopupIDs[idx]
+			tv.ClearComposer()
+			return func() tea.Msg { return RunPaletteActionMsg{ActionID: id} }
+		}
+		return nil
+	}
+	// 2. Registered badge & strip hit-regions.
+	for _, hr := range tv.hitRegions {
+		if y == hr.y && localX >= hr.startX && localX < hr.endX {
+			switch hr.action {
+			case "focus-rail":
+				return func() tea.Msg { return FocusRailMsg{} }
+			case "open-plan":
+				pid := hr.arg
+				return func() tea.Msg { return OpenPlanMsg{PlanID: pid} }
+			case "next-input":
+				return func() tea.Msg { return RunPaletteActionMsg{ActionID: "next-input"} }
+			default:
+				act := hr.action
+				return func() tea.Msg { return RunPaletteActionMsg{ActionID: act} }
+			}
+		}
+	}
+	// 3. OSC 8 links (URLs and workspace files) on the exact rendered row.
+	if rawLink := linkAt(tv.renderedLines[y], localX); rawLink != "" {
+		target := decodeLink(rawLink)
+		switch {
+		case target.path != "":
+			return func() tea.Msg { return OpenFileLinkMsg{Path: target.path, Line: target.line} }
+		case target.url != "":
+			return func() tea.Msg { return OpenURLLinkMsg{URL: target.url} }
+		}
+	}
+	// 4. Transcript-internal interactive rows: code-block copy rules & burst/thought toggles.
+	if y >= tv.vpStartY && y < tv.vpStartY+tv.vpHeight {
+		contentY := tv.vp.YOffset() + (y - tv.vpStartY)
+		if ref, ok := tv.codeCopyLineYs[contentY]; ok {
+			return func() tea.Msg { return ref }
+		}
+		if tv.toggleLineYs[contentY] {
+			return func() tea.Msg { return RunPaletteActionMsg{ActionID: "details"} }
+		}
+	}
+	return nil
 }
 
 func (tv *ThreadViewModel) renderHeaderLines(store *Store, pal *theme.Palette, layout LayoutMode) []string {
@@ -1270,6 +1421,13 @@ func (tv *ThreadViewModel) renderNarrowStrip(store *Store, pal *theme.Palette) [
 	}
 	rightParts = append(rightParts, pal.Ink(theme.RoleQuiet, railKey+" ▸ rail"))
 	right := strings.Join(rightParts, "   ") + " "
+	hintW := text.Width(railKey + " ▸ rail")
+	tv.hitRegions = append(tv.hitRegions, hitRegion{
+		y:      0,
+		startX: max(0, tv.width-1-hintW),
+		endX:   tv.width - 1,
+		action: "focus-rail",
+	})
 
 	crumb := title
 	if ws != "" {
@@ -1292,6 +1450,15 @@ func (tv *ThreadViewModel) renderNarrowStrip(store *Store, pal *theme.Palette) [
 	} else if liveAgents > 1 {
 		agentRight = pal.Ink(theme.RoleQuiet, fmt.Sprintf("↳ %d agents", liveAgents)) + " "
 	}
+	if agentRight != "" {
+		aw := text.Width(agentRight) - 1
+		tv.hitRegions = append(tv.hitRegions, hitRegion{
+			y:      1,
+			startX: max(0, tv.width-1-aw),
+			endX:   tv.width - 1,
+			action: "agents",
+		})
+	}
 
 	var planLeft string
 	if plan != nil {
@@ -1304,6 +1471,13 @@ func (tv *ThreadViewModel) renderNarrowStrip(store *Store, pal *theme.Palette) [
 		frac := fmt.Sprintf(" %d/%d", plan.Done, plan.Total)
 		nameRoom := max(8, tv.width-text.Width(agentRight)-text.Width(frac)-5)
 		planLeft = " " + glyph + " " + pal.Ink(theme.RoleNormal, text.Truncate(text.OneLine(plan.Title), nameRoom)) + pal.Ink(fracRole, frac)
+		tv.hitRegions = append(tv.hitRegions, hitRegion{
+			y:      1,
+			startX: 1,
+			endX:   min(tv.width, text.Width(planLeft)),
+			action: "open-plan",
+			arg:    plan.ID,
+		})
 	}
 	line2 := joinLeftRight(planLeft, agentRight, tv.width)
 	return []string{line1, line2}
@@ -1396,8 +1570,12 @@ func ctxBar(pct int, pal *theme.Palette) string {
 	return pal.Ink(role, strings.Repeat("▰", filled)) + pal.Ink(theme.RoleQuiet, strings.Repeat("▱", cells-filled))
 }
 
-func (tv *ThreadViewModel) renderStatusRule(store *Store, pal *theme.Palette, now time.Time, layout LayoutMode) string {
+func (tv *ThreadViewModel) renderStatusRule(store *Store, pal *theme.Palette, now time.Time, layout LayoutMode, rowY int) string {
+	tv.diffBadgeY = -1
+	tv.diffBadgeStartX = 0
+	tv.diffBadgeEndX = 0
 	var left string
+	var leftAction string
 	switch {
 	case !tv.stopArmedAt.IsZero() && now.Sub(tv.stopArmedAt) <= stopConfirmSpan:
 		left = " " + pal.Ink(theme.RoleWarning, "Press Esc again to stop")
@@ -1426,22 +1604,30 @@ func (tv *ThreadViewModel) renderStatusRule(store *Store, pal *theme.Palette, no
 	default:
 		if input, _, _ := store.AttentionCounts(); input > 0 {
 			left = " " + pal.Ink(theme.RoleWarning, fmt.Sprintf("⏎ %d waiting", input)) + " " + pal.Ink(theme.RoleQuiet, "· ctrl+j next")
+			leftAction = "next-input"
 		}
 	}
 
-	var rightParts []string
+	type rightSegment struct {
+		text   string
+		action string
+	}
+	var segs []rightSegment
+	if store.ActiveThreadArchived() {
+		segs = append(segs, rightSegment{text: pal.Ink(theme.RoleQuiet, "archived"), action: "archive"})
+	}
 	if len(tv.stagedImages) > 0 {
 		labels := make([]string, len(tv.stagedImages))
 		for i, s := range tv.stagedImages {
 			labels[i] = "▣ " + s.label
 		}
-		rightParts = append(rightParts, pal.Ink(theme.RoleAccent, strings.Join(labels, " ")))
+		segs = append(segs, rightSegment{text: pal.Ink(theme.RoleAccent, strings.Join(labels, " "))})
 	}
 	if tv.showReasoning {
-		rightParts = append(rightParts, pal.Ink(theme.RoleAccent, "details"))
+		segs = append(segs, rightSegment{text: pal.Ink(theme.RoleAccent, "details"), action: "details"})
 	}
 	if model := store.ActiveModelLabel(); model != "" {
-		rightParts = append(rightParts, pal.Ink(theme.RoleQuiet, model))
+		segs = append(segs, rightSegment{text: pal.Ink(theme.RoleQuiet, model), action: "model"})
 	}
 	if layout != LayoutWide {
 		if ctx := store.ContextUsage(); ctx.Known {
@@ -1449,12 +1635,12 @@ func (tv *ThreadViewModel) renderStatusRule(store *Store, pal *theme.Palette, no
 			if ctx.Estimated {
 				prefix = "~"
 			}
-			rightParts = append(rightParts, pal.Ink(theme.RoleQuiet, fmt.Sprintf("ctx %s%d%%", prefix, ctx.Percent)))
+			segs = append(segs, rightSegment{text: pal.Ink(theme.RoleQuiet, fmt.Sprintf("ctx %s%d%%", prefix, ctx.Percent)), action: "usage"})
 		}
 	}
 	if layout == LayoutWide {
 		if n := store.LiveSubagentCount(); n > 0 {
-			rightParts = append(rightParts, pal.Ink(theme.RoleQuiet, fmt.Sprintf("Subagents %d", n)))
+			segs = append(segs, rightSegment{text: pal.Ink(theme.RoleQuiet, fmt.Sprintf("Subagents %d", n)), action: "agents"})
 		}
 	}
 	if files, added, removed := store.DiffLineTotals(); files > 0 {
@@ -1467,11 +1653,51 @@ func (tv *ThreadViewModel) renderStatusRule(store *Store, pal *theme.Palette, no
 		if added > 0 || removed > 0 {
 			diff += " " + pal.Ink(theme.RoleSuccess, fmt.Sprintf("+%d", added)) + " " + pal.Ink(theme.RoleError, fmt.Sprintf("-%d", removed))
 		}
-		rightParts = append(rightParts, diff)
+		segs = append(segs, rightSegment{text: diff, action: "diff"})
+	}
+	rightParts := make([]string, len(segs))
+	for i, s := range segs {
+		rightParts[i] = s.text
 	}
 	right := ""
+	rightStartX := tv.width
 	if len(rightParts) > 0 {
 		right = strings.Join(rightParts, "  ") + " "
+		rw := text.Width(right)
+		rightStartX = max(0, tv.width-rw)
+		// Only register right-hand hit-regions when right fits within tv.width without clipping.
+		if rw <= tv.width {
+			cursorX := tv.width - 1
+			for i := len(segs) - 1; i >= 0; i-- {
+				sw := text.Width(segs[i].text)
+				startX := max(0, cursorX-sw)
+				if segs[i].action != "" {
+					tv.hitRegions = append(tv.hitRegions, hitRegion{
+						y:      rowY,
+						startX: startX,
+						endX:   cursorX,
+						action: segs[i].action,
+					})
+					if segs[i].action == "diff" {
+						tv.diffBadgeY = rowY
+						tv.diffBadgeStartX = startX
+						tv.diffBadgeEndX = cursorX
+					}
+				}
+				cursorX = startX - 2
+			}
+		}
+	}
+	if leftAction != "" && left != "" {
+		endX := min(text.Width(left), max(0, rightStartX-1))
+		if endX > 1 {
+			tv.hitRegions = append(tv.hitRegions, hitRegion{
+				y:      rowY,
+				startX: 1,
+				endX:   endX,
+				action: leftAction,
+			})
+		}
 	}
 
 	if left == "" && right == "" {

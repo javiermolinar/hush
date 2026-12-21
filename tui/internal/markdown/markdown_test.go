@@ -31,6 +31,16 @@ func TestMarkdownLinksOSC8AndSecurity(t *testing.T) {
 	if strings.Contains(strings.Join(escapeLines, "\n"), "file://") {
 		t.Fatalf("path traversal outside workspace must not link: %#v", escapeLines)
 	}
+	// Nested links inside [label](url), @param, and IPv4:port must not create bogus file:// links;
+	// Wikipedia URLs ending in balanced ')' must preserve the closing paren.
+	edgeLines := r.Render("Check [tui/v2/model.go:12](https://github.com/org/repo), @param, 127.0.0.1:8080, https://en.wikipedia.org/wiki/Go_(programming_language).", 200, false)
+	edgeJoined := strings.Join(edgeLines, "\n")
+	if strings.Contains(edgeJoined, "file://") {
+		t.Fatalf("unexpected file:// link in edge cases: %q", edgeJoined)
+	}
+	if !strings.Contains(edgeJoined, "https://en.wikipedia.org/wiki/Go_(programming_language)\x1b\\") {
+		t.Fatalf("expected balanced Wikipedia URL preserved: %q", edgeJoined)
+	}
 }
 
 func TestCodeBlockFramingAndTable(t *testing.T) {

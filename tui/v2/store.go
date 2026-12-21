@@ -207,6 +207,9 @@ func (s *Store) ApplyDirectory(rows []sdk.ThreadDirectoryRow, workspaces []*sdk.
 
 	for i, row := range rows {
 		if row.Archived {
+			if info := s.Threads[row.ID]; info != nil {
+				info.Archived = true
+			}
 			continue
 		}
 		var wsID, wsName, cwd string
@@ -273,7 +276,7 @@ func (s *Store) ApplyDirectory(rows []sdk.ThreadDirectoryRow, workspaces []*sdk.
 
 	// Keep the currently active thread even if it hasn't appeared in the directory index yet.
 	if s.ActiveThreadID.Valid() && !seenThreads[s.ActiveThreadID] {
-		if info := s.Threads[s.ActiveThreadID]; info != nil && info.WorkspaceID != "" {
+		if info := s.Threads[s.ActiveThreadID]; info != nil && !info.Archived && info.WorkspaceID != "" {
 			ws := nextWS[info.WorkspaceID]
 			if ws == nil {
 				ws = &Workspace{ID: info.WorkspaceID, Name: info.WorkspaceName, CWD: s.LaunchCWD}
@@ -357,8 +360,22 @@ func (s *Store) ApplyDirectory(rows []sdk.ThreadDirectoryRow, workspaces []*sdk.
 	}
 }
 
+// setThreadArchived changes discoverability, not the current transcript or
+// checkout. An unarchived thread is regrouped by the next directory listing.
+func (s *Store) setThreadArchived(info *ThreadInfo, archived bool) {
+	info.Archived = archived
+	if !archived {
+		return
+	}
+	if ws := s.workspaceByID[info.WorkspaceID]; ws != nil {
+		ws.Threads = slices.DeleteFunc(ws.Threads, func(id sdk.ID) bool { return id == info.ID })
+	}
+	delete(s.unread, info.ID)
+}
+
 // ApplyDirectoryWatch merges incremental status/title updates from ext.threadDirectory.get.
-func (s *Store) ApplyDirectoryWatch(report sdk.ThreadDirectoryReport, now time.Time) {
+// A visible directory refresh is needed when a watched thread is unarchived.
+func (s *Store) ApplyDirectoryWatch(report sdk.ThreadDirectoryReport, now time.Time) (unarchived bool) {
 	s.Connected = true
 	s.ConnectErr = ""
 	if now.IsZero() {
@@ -367,7 +384,12 @@ func (s *Store) ApplyDirectoryWatch(report sdk.ThreadDirectoryReport, now time.T
 	for _, row := range report.Threads {
 		info := s.Threads[row.ID]
 		if info == nil {
-			continue
+			// An archived thread opened explicitly by ID is not in the list.
+			if row.ID != s.ActiveThreadID {
+				continue
+			}
+			info = &ThreadInfo{ID: row.ID}
+			s.Threads[row.ID] = info
 		}
 		prevStatus := info.Status
 		if row.Title != "" {
@@ -382,12 +404,14 @@ func (s *Store) ApplyDirectoryWatch(report sdk.ThreadDirectoryReport, now time.T
 		if row.Checkout != nil {
 			info.Checkout = row.Checkout
 		}
-		info.Archived = row.Archived
+		unarchived = unarchived || info.Archived && !row.Archived
+		s.setThreadArchived(info, row.Archived)
 		s.trackThreadTransition(info, prevStatus, now, false)
 	}
 	if s.SortByAttention {
 		s.resortWorkspacesByAttention(now)
 	}
+	return unarchived
 }
 
 func (s *Store) trackThreadTransition(info *ThreadInfo, prevStatus string, now time.Time, initialSeed bool) {
@@ -694,6 +718,11 @@ func (s *Store) IsRunning() bool {
 	return false
 }
 
+func (s *Store) ActiveThreadArchived() bool {
+	info := s.Threads[s.ActiveThreadID]
+	return info != nil && info.Archived
+}
+
 func (s *Store) ActiveThreadTitle() string {
 	if !s.ActiveThreadID.Valid() {
 		return "New thread"
@@ -906,6 +935,18 @@ func (s *Store) trackSubagentStarts(workers []sdk.Subagent, now time.Time) {
 			}
 		}
 	}
+}
+
+// ActiveThreadCWD returns the active thread's own checkout directory (for
+// example a managed worktree), falling back to the focused workspace CWD.
+func (s *Store) ActiveThreadCWD() string {
+	if s.ActiveState != nil && s.ActiveState.Agent.CWD != "" {
+		return s.ActiveState.Agent.CWD
+	}
+	if info := s.Threads[s.ActiveThreadID]; info != nil && info.Checkout != nil && info.Checkout.CWD != "" {
+		return info.Checkout.CWD
+	}
+	return s.FocusedWorkspaceCWD()
 }
 
 // FocusedWorkspaceCWD returns the canonical directory for the focused workspace.
@@ -1336,8 +1377,20 @@ func (s *Store) MissingImageRefs() []sdk.ImageRef {
 	return out
 }
 
-// ApplyImage stores the fetched/decoded image preview and bumps ImagesRev.
+// ApplyImage stores the fetched/decoded image preview and bumps ImagesRev,
+// bounding the cache to 32 assets by evicting non-active-thread entries first.
 func (s *Store) ApplyImage(ref sdk.ImageRef, img sdk.Image, err error) {
+	const maxCachedImages = 32
+	if len(s.Images) >= maxCachedImages {
+		for k := range s.Images {
+			if k.ThreadID != s.ActiveThreadID {
+				delete(s.Images, k)
+				if len(s.Images) < maxCachedImages {
+					break
+				}
+			}
+		}
+	}
 	asset := &ImageAsset{}
 	if err != nil {
 		asset.Err = text.OneLine(err.Error())

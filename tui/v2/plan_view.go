@@ -36,6 +36,9 @@ type PlanViewModel struct {
 	detailScroll  int
 	lastThemeRev  uint64
 	fromRailKey   string
+	stepRowMap    []int // maps body-relative Y -> step index (or -1)
+	lastLeftW     int
+	lastBodyH     int
 }
 
 func NewPlanViewModel(keys PlanKeys, pal *theme.Palette) PlanViewModel {
@@ -117,7 +120,45 @@ func (pv *PlanViewModel) SyncTheme(pal *theme.Palette) {
 	pv.help.Styles = pal.HelpStyles()
 }
 
+// HandleClick selects a clicked step row (or opens a clicked history run thread).
+func (pv PlanViewModel) HandleClick(localX, y int, store *Store) (PlanViewModel, tea.Cmd) {
+	if y < 2 {
+		return pv, nil
+	}
+	bodyY := y - 2
+	if pv.lastBodyH > 0 && bodyY >= pv.lastBodyH {
+		return pv, nil
+	}
+	if pv.historyMode {
+		idx := bodyY - 2
+		if idx >= 0 && idx < len(store.ActivePlanHistory) {
+			pv.historyCursor = idx
+			if run := store.ActivePlanHistory[idx]; run.ThreadID.Valid() {
+				id := run.ThreadID
+				return pv, func() tea.Msg { return SwitchThreadMsg{ThreadID: id} }
+			}
+		}
+		return pv, nil
+	}
+	if !pv.fullDetail && pv.lastLeftW > 0 && localX < pv.lastLeftW && bodyY >= 0 && bodyY < len(pv.stepRowMap) {
+		if stepIdx := pv.stepRowMap[bodyY]; stepIdx >= 0 {
+			pv.stepCursor = stepIdx
+			pv.detailScroll = 0
+		}
+	}
+	return pv, nil
+}
+
 func (pv PlanViewModel) Update(msg tea.Msg, store *Store) (PlanViewModel, tea.Cmd) {
+	if wm, ok := msg.(tea.MouseWheelMsg); ok {
+		switch wm.Mouse().Button {
+		case tea.MouseWheelUp:
+			return pv.Update(tea.KeyPressMsg{Code: tea.KeyUp}, store)
+		case tea.MouseWheelDown:
+			return pv.Update(tea.KeyPressMsg{Code: tea.KeyDown}, store)
+		}
+		return pv, nil
+	}
 	k, ok := msg.(tea.KeyPressMsg)
 	if !ok {
 		return pv, nil
@@ -293,6 +334,9 @@ func (pv *PlanViewModel) ViewLines(store *Store, pal *theme.Palette, width, heig
 	// Reserve 2 rows at bottom for rule + footer keys.
 	footerH := min(2, max(0, height-2))
 	bodyH := max(0, height-2-footerH)
+	pv.lastBodyH = bodyH
+	pv.lastLeftW = 0
+	pv.stepRowMap = nil
 
 	if bodyH > 0 {
 		var body []string
@@ -313,6 +357,7 @@ func (pv *PlanViewModel) ViewLines(store *Store, pal *theme.Palette, width, heig
 			body = pv.renderDetailPane(store, plan, pal, width, bodyH, now)
 		default:
 			leftW := max(28, min(46, width*42/100))
+			pv.lastLeftW = leftW
 			rightW := max(20, width-leftW-1)
 			leftLines := pv.renderStepsPane(store, plan, pal, leftW, bodyH, now)
 			rightLines := pv.renderDetailPane(store, plan, pal, rightW, bodyH, now)
@@ -381,6 +426,11 @@ func (pv *PlanViewModel) renderHeader(store *Store, plan *sdk.Plan, pal *theme.P
 
 func (pv *PlanViewModel) renderStepsPane(store *Store, plan *sdk.Plan, pal *theme.Palette, width, height int, now time.Time) []string {
 	out := make([]string, 0, height)
+	rowMap := make([]int, 0, height)
+	addStepRow := func(line string, stepIdx int) {
+		out = append(out, line)
+		rowMap = append(rowMap, stepIdx)
+	}
 	done := 0
 	for _, st := range plan.Steps {
 		if st.Status == "done" {
@@ -389,14 +439,16 @@ func (pv *PlanViewModel) renderStepsPane(store *Store, plan *sdk.Plan, pal *them
 	}
 	// Header row: STEPS + progress meter.
 	meter := planProgressBar(done, len(plan.Steps), pal)
-	out = append(out, joinLeftRight(" "+pal.Ink(theme.RoleQuiet, "STEPS"), meter+" ", width))
+	addStepRow(joinLeftRight(" "+pal.Ink(theme.RoleQuiet, "STEPS"), meter+" ", width), -1)
 	if height <= 1 {
+		pv.stepRowMap = rowMap
 		return out
 	}
-	out = append(out, text.Spaces(width))
+	addStepRow(text.Spaces(width), -1)
 
 	bodyH := height - 2
 	if bodyH <= 0 {
+		pv.stepRowMap = rowMap
 		return out
 	}
 	if pv.stepCursor < pv.stepScroll {
@@ -445,7 +497,7 @@ func (pv *PlanViewModel) renderStepsPane(store *Store, plan *sdk.Plan, pal *them
 		if isFocused {
 			row = pal.PaintSelectedRow(row, true)
 		}
-		out = append(out, row)
+		addStepRow(row, i)
 
 		// Show indented live subagent sub-line underneath a running step.
 		if activeRun != nil && len(out) < height {
@@ -455,15 +507,16 @@ func (pv *PlanViewModel) renderStepsPane(store *Store, plan *sdk.Plan, pal *them
 					elapsed = " · " + FormatElapsed(now.Sub(started))
 				}
 				sub := "   " + pal.Ink(theme.RoleQuiet, "↳ "+text.Truncate(text.OneLine(worker.Title), max(6, width-12-len(elapsed)))+elapsed)
-				out = append(out, text.Fit(sub, width))
+				addStepRow(text.Fit(sub, width), i)
 			}
 		}
 	}
 
 	blank := text.Spaces(width)
 	for len(out) < height {
-		out = append(out, blank)
+		addStepRow(blank, -1)
 	}
+	pv.stepRowMap = rowMap[:height]
 	return out[:height]
 }
 
@@ -710,6 +763,7 @@ func shortModelName(model string) string {
 type PlansListModel struct {
 	cursor      int // index into rendered rows (workspace headers + visible plan rows)
 	scroll      int
+	lastBodyH   int
 	fromRailKey string
 	expandedWS  map[string]bool
 	initialized bool
@@ -840,7 +894,33 @@ func (pl *PlansListModel) Open(fromRailKey string) {
 
 func (pl *PlansListModel) FromRailKey() string { return pl.fromRailKey }
 
+func (pl PlansListModel) HandleClick(y int, store *Store) (PlansListModel, tea.Cmd) {
+	if y < 2 {
+		return pl, nil
+	}
+	rowIdx := y - 2
+	if pl.lastBodyH > 0 && rowIdx >= pl.lastBodyH {
+		return pl, nil
+	}
+	rows := pl.buildRows(store)
+	idx := pl.scroll + rowIdx
+	if idx < 0 || idx >= len(rows) {
+		return pl, nil
+	}
+	pl.cursor = idx
+	return pl.Update(tea.KeyPressMsg{Code: tea.KeyEnter}, store)
+}
+
 func (pl PlansListModel) Update(msg tea.Msg, store *Store) (PlansListModel, tea.Cmd) {
+	if wm, ok := msg.(tea.MouseWheelMsg); ok {
+		switch wm.Mouse().Button {
+		case tea.MouseWheelUp:
+			return pl.Update(tea.KeyPressMsg{Code: tea.KeyUp}, store)
+		case tea.MouseWheelDown:
+			return pl.Update(tea.KeyPressMsg{Code: tea.KeyDown}, store)
+		}
+		return pl, nil
+	}
 	k, ok := msg.(tea.KeyPressMsg)
 	if !ok {
 		return pl, nil
@@ -921,6 +1001,7 @@ func (pl *PlansListModel) ViewLines(store *Store, pal *theme.Palette, width, hei
 
 	footerH := min(2, max(0, height-2))
 	bodyH := max(0, height-2-footerH)
+	pl.lastBodyH = bodyH
 	if bodyH > 0 {
 		if len(rows) == 0 {
 			lines = append(lines, text.Fit("  "+pal.Ink(theme.RoleQuiet, "No plans saved yet."), width))
@@ -1022,6 +1103,8 @@ type AgentLogModel struct {
 func NewAgentLogModel(keys AgentLogKeys, pal *theme.Palette) AgentLogModel {
 	vp := viewport.New(viewport.WithWidth(80), viewport.WithHeight(16))
 	vp.MouseWheelEnabled = true
+	vp.MouseWheelDelta = 3
+	vp.SetHorizontalStep(0)
 	h := help.New()
 	h.ShortSeparator = "  "
 	if pal != nil {
@@ -1042,11 +1125,37 @@ func (al *AgentLogModel) FromRailKey() string { return al.fromRailKey }
 func (al AgentLogModel) Update(msg tea.Msg) (AgentLogModel, tea.Cmd) {
 	switch m := msg.(type) {
 	case tea.MouseWheelMsg:
+		btn := m.Mouse().Button
+		if btn != tea.MouseWheelUp && btn != tea.MouseWheelDown {
+			return al, nil
+		}
 		var cmd tea.Cmd
 		al.vp, cmd = al.vp.Update(m)
 		al.atBottom = al.vp.AtBottom()
 		return al, cmd
 	case tea.KeyPressMsg:
+		switch m.String() {
+		case "pgup":
+			al.vp.PageUp()
+			al.atBottom = al.vp.AtBottom()
+			return al, nil
+		case "pgdown":
+			al.vp.PageDown()
+			al.atBottom = al.vp.AtBottom()
+			return al, nil
+		case "home":
+			al.vp.GotoTop()
+			al.atBottom = al.vp.AtBottom()
+			return al, nil
+		case "k":
+			al.vp.ScrollUp(3)
+			al.atBottom = al.vp.AtBottom()
+			return al, nil
+		case "j":
+			al.vp.ScrollDown(3)
+			al.atBottom = al.vp.AtBottom()
+			return al, nil
+		}
 		switch {
 		case key.Matches(m, al.keys.Back):
 			return al, func() tea.Msg { return CloseAgentLogMsg{} }

@@ -1,0 +1,24 @@
+ waypoint › 5-second timeout                                    ◐1   tab ▸ rail 
+────────────────────────────────────────────────────────────────────────────────
+  │ Make the fetch timeout configurable without changing the default.           
+                                                                                
+  A configurable timeout                                                        
+                                                                                
+  NewClient() still uses 5 seconds.                                             
+                                                                                
+  ── go ─ copy ─────────────────────────────────────                            
+    func NewClient() *http.Client {                                             
+     return NewClientWithTimeout(defaultTimeout)                                
+    }                                                                           
+  ──────────────────────────────────────────────────                            
+                                                                                
+                                                                                
+                                                                                
+ Archive thread?                                                             #1 
+────────────────────────────────────────────────────────────────────────────────
+  5-second timeout                                                              
+  Hide from lists; keep history and files                                       
+────────────────────────────────────────────────────────────────────────────────
+ ↵ Archive thread  esc back                                                     
+───────────────────────────────────────────────────────────── claude-opus-4 max 
+ you › Message…                                                                 

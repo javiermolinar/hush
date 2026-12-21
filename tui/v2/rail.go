@@ -538,14 +538,31 @@ func (r *RailModel) activateItem(it railItem, clickX, width int, isClick bool, s
 	case railAgentsHeader:
 		return func() tea.Msg { return ToggleAgentsSectionMsg{} }
 	case railWorkspaceRow:
-		if isClick && it.workspaceID == store.ExpandedWorkspaceID && clickX >= width-3 {
-			ws := store.WorkspaceByID(it.workspaceID)
-			cwd := ""
-			if ws != nil {
-				cwd = ws.CWD
+		if isClick && it.workspaceID == store.ExpandedWorkspaceID {
+			plusShown := !r.plusSelectedOnly
+			if plusShown && clickX >= width-3 {
+				ws := store.WorkspaceByID(it.workspaceID)
+				cwd := ""
+				if ws != nil {
+					cwd = ws.CWD
+				}
+				wsID := it.workspaceID
+				return func() tea.Msg { return CreateThreadMsg{WorkspaceID: wsID, CWD: cwd} }
 			}
-			wsID := it.workspaceID
-			return func() tea.Msg { return CreateThreadMsg{WorkspaceID: wsID, CWD: cwd} }
+			// Clicking the "±N" badge on the focused expanded workspace opens /diff.
+			if it.workspaceID == store.FocusedWorkspaceID {
+				if n := store.ChangedFileCount(); n > 0 {
+					badgeW := text.Width(fmt.Sprintf("±%d", n))
+					badgeEnd := width - 1
+					if plusShown {
+						badgeEnd = width - 3 // before " + "
+					}
+					badgeStart := badgeEnd - badgeW
+					if clickX >= badgeStart && clickX < badgeEnd {
+						return func() tea.Msg { return RunPaletteActionMsg{ActionID: "diff"} }
+					}
+				}
+			}
 		}
 		expanded := store.ExpandedWorkspaceID != it.workspaceID
 		wsID := it.workspaceID
@@ -820,28 +837,35 @@ func (r *RailModel) allocateSectionHeights(bodyHeight int) [3]int {
 	if totalWant <= budget {
 		return want
 	}
-	// Reserve fair caps for AGENTS (up to 25%) and PLANS (up to 38%), leaving
-	// the remainder for WORKSPACES, then redistribute any unused surplus.
-	if want[2] > 0 {
-		alloc[2] = min(want[2], max(2, budget*25/100))
+	// Reserve at least 1 row for WORKSPACES when open, then cap AGENTS (25%)
+	// and PLANS (38%) without exceeding budget, and redistribute any surplus.
+	rem := budget
+	if want[0] > 0 && rem > 0 {
+		alloc[0] = 1
+		rem--
 	}
-	if want[1] > 0 {
-		alloc[1] = min(want[1], max(3, budget*38/100))
+	if want[2] > 0 && rem > 0 {
+		capA := min(rem, max(1, min(2, budget*25/100)))
+		if budget*25/100 > capA {
+			capA = min(rem, budget*25/100)
+		}
+		alloc[2] = min(want[2], capA)
+		rem -= alloc[2]
 	}
-	rem := max(0, budget-alloc[1]-alloc[2])
-	if want[0] > 0 {
-		alloc[0] = min(want[0], rem)
+	if want[1] > 0 && rem > 0 {
+		capP := min(rem, max(1, budget*38/100))
+		alloc[1] = min(want[1], capP)
+		rem -= alloc[1]
 	}
-	leftover := max(0, budget-alloc[0]-alloc[1]-alloc[2])
 	for _, i := range []int{0, 1, 2} {
-		if leftover <= 0 {
+		if rem <= 0 {
 			break
 		}
 		need := want[i] - alloc[i]
 		if need > 0 {
-			give := min(need, leftover)
+			give := min(need, rem)
 			alloc[i] += give
-			leftover -= give
+			rem -= give
 		}
 	}
 	return alloc

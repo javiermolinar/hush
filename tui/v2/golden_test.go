@@ -108,6 +108,9 @@ func newGoldenFixtureModel(t *testing.T, opts Options) (*Model, *fakeBackend) {
 	if opts.CWD == "" {
 		opts.CWD = "/work/hush"
 	}
+	if opts.ImageMode == "" {
+		opts.ImageMode = "blocks"
+	}
 	opts.NoSaveTheme = true
 	m := New(context.Background(), fb, opts)
 	m.now = t0
@@ -157,6 +160,21 @@ func TestGoldenFrames(t *testing.T) {
 		defer m.Close()
 		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
 		assertGolden(t, "wide", m.View().Content, 140, 34)
+	})
+
+	t.Run("folded-paste", func(t *testing.T) {
+		m, _ := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "panther"})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+		m.Update(tea.PasteMsg{Content: "Review this: "})
+		m.Update(tea.PasteMsg{Content: strings.Repeat("a pasted line\n", 11) + "final line"})
+		assertGolden(t, "folded-paste", m.View().Content, 80, 24)
+	})
+
+	t.Run("archive-confirmation", func(t *testing.T) {
+		m, _ := newArchiveTestModel(t, false)
+		openArchiveSlash(t, m)
+		assertGolden(t, "archive-confirmation", m.View().Content, 80, 24)
 	})
 
 	t.Run("wide-rail-focused", func(t *testing.T) {
@@ -298,6 +316,28 @@ func TestV2ThemeCapturesDarkAndLight(t *testing.T) {
 			capture("narrow-drawer", 80, 24)
 			m.setFocus(FocusComposer)
 			capture("tiny", 50, 20)
+			m.Update(tea.PasteMsg{Content: strings.Repeat("a pasted line\n", 11) + "final line"})
+			capture("folded-paste", 80, 24)
+
+			archive, _ := newArchiveTestModel(t, false)
+			archive.palette = m.palette
+			openArchiveSlash(t, archive)
+			for _, surface := range []theme.SurfaceMode{theme.SurfaceTransparent, theme.SurfaceTinted, theme.SurfaceSolid} {
+				named := theme.ResolveNamed("panther")
+				named.Surface = surface
+				archive.palette.Refresh(named, FillOn)
+				frame := archive.View().Content
+				assertFrameGeometry(t, frame, 80, 24)
+				if !strings.Contains(ansi.Strip(frame), "↵ Archive thread") {
+					t.Fatalf("archive confirmation not visible on %s surface", surface)
+				}
+				if dir := os.Getenv("HUSH_V2_FRAMES"); dir != "" {
+					name := p.name + "-archive-" + string(surface) + ".ansi"
+					if err := os.WriteFile(filepath.Join(dir, name), []byte(frame+"\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 		})
 	}
 }
@@ -905,6 +945,208 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 			if !strings.Contains(plainAll, want) {
 				t.Fatalf("expected %q header still visible with all 3 sections open:\n%s", want, plainAll)
 			}
+		}
+	})
+
+	t.Run("clicking_diff_badge_and_diff_file_rows_opens_diff_and_patch", func(t *testing.T) {
+		m, _ := newGoldenFixtureModel(t, Options{})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+		_ = m.View() // populate diff badge hit-box
+
+		// 1. Clicking "± 2 files +195 -126" on status rule opens OverlayDiff.
+		clickX := RailWidth + 1 + m.threadView.diffBadgeStartX + 2
+		clickY := m.threadView.diffBadgeY
+		if clickY < 0 {
+			t.Fatal("expected diffBadgeY populated after View")
+		}
+		_, cmd := m.Update(tea.MouseClickMsg{X: clickX, Y: clickY, Button: tea.MouseLeft})
+		drainCmds(t, m, cmd, 3)
+		if m.Overlay() != OverlayDiff {
+			t.Fatalf("expected clicking diff badge to open OverlayDiff, got %v", m.Overlay())
+		}
+		_ = m.View() // populate overlay list geometry
+
+		// 2. Clicking the first file row (Y = 2) inside OverlayDiff opens its patch.
+		_, patchCmd := m.Update(tea.MouseClickMsg{X: RailWidth + 10, Y: 2, Button: tea.MouseLeft})
+		drainCmds(t, m, patchCmd, 3)
+		if m.overlay.diffPatch == nil {
+			t.Fatal("expected clicking file row in OverlayDiff to load its patch")
+		}
+
+		// 3. Close diff overlay, then click "±2" on expanded hush row (Y = 3, col 21) in the rail.
+		m.overlay.Close()
+		_ = m.View()
+		_, railDiffCmd := m.Update(tea.MouseClickMsg{X: RailWidth - 4, Y: 3, Button: tea.MouseLeft})
+		drainCmds(t, m, railDiffCmd, 4)
+		if m.Overlay() != OverlayDiff {
+			t.Fatalf("expected clicking ±N on rail workspace row to open OverlayDiff, got %v", m.Overlay())
+		}
+	})
+
+	t.Run("clicking_links_code_copy_and_bursts_in_transcript", func(t *testing.T) {
+		var openedURL, openedFile, copiedCode string
+		var openedLine int
+		m, fb := newGoldenFixtureModel(t, Options{
+			CopyText: func(s string) error { copiedCode = s; return nil },
+			OpenURL:  func(_ context.Context, u string) error { openedURL = u; return nil },
+			OpenFile: func(_ context.Context, p string, l int) error { openedFile, openedLine = p, l; return nil },
+		})
+		defer m.Close()
+
+		// Populate an entry with a web URL, workspace file link, and fenced Go code block.
+		st := fb.states["3"]
+		st.Window.Entries = []sdk.Entry{
+			{
+				ID: "40", ThreadID: "3", Kind: "model",
+				Messages: []sdk.Message{{
+					Role: "assistant", TimestampMS: 1700000020000,
+					Blocks: []sdk.Block{{
+						Type: "text",
+						Text: "See https://example.com/docs and `tui/v2/model.go:12`.\n\n```go\nfunc Hello() {}\n```",
+					}},
+				}},
+			},
+		}
+		m.store.SetActiveThread("3")
+		m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 10, State: st}, m.now)
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+		_ = m.View()
+
+		findCoords := func(substr string) (int, int) {
+			for y, line := range m.threadView.renderedLines {
+				plain := ansi.Strip(line)
+				if idx := strings.Index(plain, substr); idx >= 0 {
+					col := ansi.StringWidth(plain[:idx])
+					return RailWidth + 1 + col + 1, y
+				}
+			}
+			t.Fatalf("substring %q not found in rendered main pane", substr)
+			return 0, 0
+		}
+
+		// 1. Click URL -> invokes OpenURL.
+		ux, uy := findCoords("https://example.com/docs")
+		_, uCmd := m.Update(tea.MouseClickMsg{X: ux, Y: uy, Button: tea.MouseLeft})
+		drainCmds(t, m, uCmd, 4)
+		if openedURL != "https://example.com/docs" {
+			t.Fatalf("expected OpenURL called with https://example.com/docs, got %q", openedURL)
+		}
+
+		// 2. Click workspace file link -> invokes OpenFile with path and line 12.
+		fx, fy := findCoords("tui/v2/model.go:12")
+		_, fCmd := m.Update(tea.MouseClickMsg{X: fx, Y: fy, Button: tea.MouseLeft})
+		drainCmds(t, m, fCmd, 4)
+		if openedFile != "/work/hush/tui/v2/model.go" || openedLine != 12 {
+			t.Fatalf("expected OpenFile(/work/hush/tui/v2/model.go, 12), got (%q, %d)", openedFile, openedLine)
+		}
+
+		// 2b. When active thread runs in a managed worktree, file links resolve to the worktree CWD, not the shared repo root.
+		st.Agent.CWD = "/worktrees/wt-v2"
+		m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 11, State: st}, m.now)
+		clear(m.threadView.cache)
+		m.threadView.lastRenderedSig = ""
+		_ = m.View()
+		fx2, fy2 := findCoords("tui/v2/model.go:12")
+		_, f2Cmd := m.Update(tea.MouseClickMsg{X: fx2, Y: fy2, Button: tea.MouseLeft})
+		drainCmds(t, m, f2Cmd, 4)
+		if openedFile != "/worktrees/wt-v2/tui/v2/model.go" || openedLine != 12 {
+			t.Fatalf("expected worktree OpenFile(/worktrees/wt-v2/tui/v2/model.go, 12), got (%q, %d)", openedFile, openedLine)
+		}
+
+		// 3. Click first code block's "─ copy" (entry 31) and second code block's "─ copy" (entry 40).
+		cx1, cy1 := findCoords("─ copy")
+		_, c1Cmd := m.Update(tea.MouseClickMsg{X: cx1, Y: cy1, Button: tea.MouseLeft})
+		drainCmds(t, m, c1Cmd, 4)
+		if !strings.Contains(copiedCode, "func VerifyGrant") {
+			t.Fatalf("expected entry 31 code block copied, got %q", copiedCode)
+		}
+		var cx2, cy2 int
+		for y := len(m.threadView.renderedLines) - 1; y >= 0; y-- {
+			plain := ansi.Strip(m.threadView.renderedLines[y])
+			if idx := strings.Index(plain, "─ copy"); idx >= 0 {
+				cx2, cy2 = RailWidth+1+ansi.StringWidth(plain[:idx])+1, y
+				break
+			}
+		}
+		_, c2Cmd := m.Update(tea.MouseClickMsg{X: cx2, Y: cy2, Button: tea.MouseLeft})
+		drainCmds(t, m, c2Cmd, 4)
+		if strings.TrimSpace(copiedCode) != "func Hello() {}" {
+			t.Fatalf("expected entry 40 code block copied, got %q", copiedCode)
+		}
+	})
+
+	t.Run("subagent_scroll_up_no_horizontal_scroll_and_security_fixes", func(t *testing.T) {
+		m, fb := newGoldenFixtureModel(t, Options{})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 24})
+
+		// 1. Subagent log scrolls UP with mouse wheel and pgup.
+		var bigLog strings.Builder
+		for i := range 60 {
+			bigLog.WriteString("- Line " + string(rune('A'+i%26)) + " of worker public log\n")
+		}
+		fb.subagents["3"] = []sdk.Subagent{{
+			ID: "777", Title: "reviewer", CWD: "/work/hush", Status: "ok", Text: bigLog.String(),
+		}}
+		m.store.ApplySubagents("3", sdk.SubagentUpdate{Workers: fb.subagents["3"]}, m.now)
+		m.mainMode = MainAgentLog
+		m.agentLog.Open("777", "")
+		_ = m.View()
+		bottomOffset := m.agentLog.vp.YOffset()
+		if bottomOffset == 0 {
+			t.Fatal("expected long subagent log scrolled to bottom initially")
+		}
+		m.Update(tea.MouseWheelMsg{X: RailWidth + 10, Y: 10, Button: tea.MouseWheelUp})
+		if m.agentLog.vp.YOffset() >= bottomOffset {
+			t.Fatalf("expected mouse wheel up to scroll subagent log up: %d -> %d", bottomOffset, m.agentLog.vp.YOffset())
+		}
+		afterWheel := m.agentLog.vp.YOffset()
+		m.Update(tea.KeyPressMsg{Code: tea.KeyPgUp})
+		if m.agentLog.vp.YOffset() >= afterWheel {
+			t.Fatalf("expected pgup to scroll subagent log further up: %d -> %d", afterWheel, m.agentLog.vp.YOffset())
+		}
+		m.closeSubViews()
+
+		// 2. Horizontal wheel is ignored when thinking is exposed via ctrl+o (no horizontal scroll).
+		m.Update(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+		beforeHoriz := m.View().Content
+		m.Update(tea.MouseWheelMsg{X: RailWidth + 10, Y: 10, Button: tea.MouseWheelRight})
+		if afterHoriz := m.View().Content; afterHoriz != beforeHoriz {
+			t.Fatal("expected horizontal mouse wheel to have no effect on transcript viewport")
+		}
+
+		// 3. M-5: clicking while ? help is open closes help without firing underlying diff badge.
+		m.showHelp = true
+		_ = m.View()
+		m.Update(tea.MouseClickMsg{X: RailWidth + 1 + m.threadView.diffBadgeStartX + 1, Y: m.threadView.diffBadgeY, Button: tea.MouseLeft})
+		if m.showHelp {
+			t.Fatal("expected click to close help overlay")
+		}
+		if m.Overlay() != OverlayNone {
+			t.Fatalf("expected click while help open NOT to trigger underlying overlay, got %v", m.Overlay())
+		}
+
+		// 4. H-1: validateRegularWorkspaceFile blocks symlink escaping workspace.
+		wsDir := t.TempDir()
+		outside := filepath.Join(t.TempDir(), "secret.txt")
+		_ = os.WriteFile(outside, []byte("nope"), 0o600)
+		link := filepath.Join(wsDir, "escape.txt")
+		_ = os.Symlink(outside, link)
+		if _, _, err := validateRegularWorkspaceFile(link, wsDir); err == nil {
+			t.Fatal("expected symlink escaping workspace to be rejected")
+		}
+
+		// 5. M-3: unknown editors default to terminal=true, and quoted paths parse cleanly.
+		args := parseCommandArgs(`"/Applications/My Editor/bin/ed" --wait`)
+		if len(args) != 2 || args[0] != "/Applications/My Editor/bin/ed" || args[1] != "--wait" {
+			t.Fatalf("unexpected parsed editor args: %#v", args)
+		}
+		if _, terminal := editorExecCmd(context.Background(), []string{"lvim"}, "/tmp/a.go", 5); !terminal {
+			t.Fatal("expected unknown editor lvim to default to terminal=true")
+		}
+		if _, terminal := editorExecCmd(context.Background(), []string{"code"}, "/tmp/a.go", 5); terminal {
+			t.Fatal("expected GUI editor code to use terminal=false")
 		}
 	})
 }

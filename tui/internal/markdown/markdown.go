@@ -1,11 +1,14 @@
 package markdown
 
 import (
+	"bytes"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/javiermolinar/hush/tui/internal/syntax"
@@ -26,21 +29,51 @@ const (
 	oscST        = "\x1b\\"
 )
 
+var bareRefs = regexp.MustCompile(`https?://[^\s<>"'\x{2400}-\x{2426}]+|@"[^"\r\n]+"|@[A-Za-z0-9_./-]+(?::[0-9]+)?|/?(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.[A-Za-z0-9_-]+:[1-9][0-9]*`)
+var ipv4Port = regexp.MustCompile(`^\d{1,3}(?:\.\d{1,3}){3}:\d+$`)
+
 // Renderer renders GFM Markdown and syntax-highlighted code blocks using a shared Palette.
 type Renderer struct {
 	Palette   *theme.Palette
 	Workspace string // optional absolute workspace root for validated file:// OSC 8 links
 }
 
+// ExtractCodeBlocks returns the raw source of every code block in source in document order,
+// using the exact same SafeText normalization as Renderer.Render.
+func ExtractCodeBlocks(source string) []string {
+	b := []byte(text.SafeText(source))
+	root := parser.Parser().Parse(gtext.NewReader(b))
+	var out []string
+	_ = ast.Walk(root, func(n ast.Node, enter bool) (ast.WalkStatus, error) {
+		if enter && (n.Kind() == ast.KindCodeBlock || n.Kind() == ast.KindFencedCodeBlock) {
+			var s bytes.Buffer
+			for i := 0; i < n.Lines().Len(); i++ {
+				seg := n.Lines().At(i)
+				s.Write(seg.Value(b))
+			}
+			out = append(out, strings.TrimSuffix(s.String(), "\n"))
+		}
+		return ast.WalkContinue, nil
+	})
+	return out
+}
+
 // Render lays out Markdown source to lines bounded by width cells.
 func (r Renderer) Render(source string, width int, quiet bool) []string {
+	lines, _ := r.RenderAnnotated(source, width, quiet)
+	return lines
+}
+
+// RenderAnnotated lays out Markdown and returns line-index -> code-block-index
+// positions for every framed code block top rule (without emitting private OSC 8 schemes).
+func (r Renderer) RenderAnnotated(source string, width int, quiet bool) ([]string, map[int]int) {
 	if width <= 0 {
-		return nil
+		return nil, nil
 	}
 	src := []byte(text.SafeText(source))
 	root := parser.Parser().Parse(gtext.NewReader(src))
 	d := doc{r: r, src: src, quiet: quiet}
-	return d.children(root, width)
+	return d.childrenAnnotated(root, width)
 }
 
 // RenderCode lays out a framed syntax-highlighted code block.
@@ -57,6 +90,7 @@ type doc struct {
 	r     Renderer
 	src   []byte
 	quiet bool
+	codes int
 }
 
 func (d *doc) ink(role theme.Role, s string) string {
@@ -74,16 +108,30 @@ func (d *doc) meta(s string) string {
 }
 
 func (d *doc) children(parent ast.Node, w int) []string {
+	lines, _ := d.childrenAnnotated(parent, w)
+	return lines
+}
+
+func (d *doc) childrenAnnotated(parent ast.Node, w int) ([]string, map[int]int) {
 	var out []string
+	var codeRows map[int]int
 	for n := parent.FirstChild(); n != nil; n = n.NextSibling() {
-		if rows := d.block(n, w); len(rows) > 0 {
+		beforeCodes := d.codes
+		rows := d.block(n, w)
+		if len(rows) > 0 {
 			if len(out) > 0 {
 				out = append(out, "")
+			}
+			if !d.quiet && d.codes > beforeCodes && (n.Kind() == ast.KindFencedCodeBlock || n.Kind() == ast.KindCodeBlock) {
+				if codeRows == nil {
+					codeRows = make(map[int]int)
+				}
+				codeRows[len(out)] = beforeCodes
 			}
 			out = append(out, rows...)
 		}
 	}
-	return out
+	return out, codeRows
 }
 
 func (d *doc) block(n ast.Node, w int) []string {
@@ -92,17 +140,17 @@ func (d *doc) block(n ast.Node, w int) []string {
 	case *ast.ThematicBreak:
 		return []string{d.meta("· · ·")}
 	case *ast.Heading:
-		s := d.inline(n)
+		s := d.inline(n, true)
 		if !d.quiet {
 			s = d.ink(theme.RoleStrong, s)
 		}
 		return text.Wrap(s, w)
 	case *ast.Paragraph, *ast.TextBlock:
-		return text.Wrap(d.inline(n), w)
+		return text.Wrap(d.inline(n, true), w)
 	case *ast.FencedCodeBlock:
-		return d.code(d.codeSource(n), strings.ToLower(string(v.Language(d.src))), w, true)
+		return d.code(d.codeSource(n), strings.ToLower(string(v.Language(d.src))), w, !d.quiet)
 	case *ast.CodeBlock:
-		return d.code(d.codeSource(n), "", w, true)
+		return d.code(d.codeSource(n), "", w, !d.quiet)
 	case *ast.Blockquote:
 		if w < 4 {
 			return d.children(n, w)
@@ -159,27 +207,46 @@ func (d *doc) block(n ast.Node, w int) []string {
 		}
 		return text.Wrap(d.meta(s), w)
 	default:
-		return text.Wrap(d.inline(n), w)
+		return text.Wrap(d.inline(n, true), w)
 	}
 }
 
-func (d *doc) inline(n ast.Node) string {
+func (d *doc) inline(n ast.Node, links bool) string {
 	var b strings.Builder
 	for c := n.FirstChild(); c != nil; c = c.NextSibling() {
 		s := ""
 		switch v := c.(type) {
 		case *ast.Text:
-			s = text.SafeText(string(v.Segment.Value(d.src)))
-			if v.HardLineBreak() {
-				s += "\n"
-			} else if v.SoftLineBreak() {
-				s += " "
+			var run strings.Builder
+			for {
+				tv := c.(*ast.Text)
+				run.WriteString(text.SafeText(string(tv.Segment.Value(d.src))))
+				if tv.HardLineBreak() {
+					run.WriteByte('\n')
+					break
+				}
+				if tv.SoftLineBreak() {
+					run.WriteByte(' ')
+					break
+				}
+				next, ok := c.NextSibling().(*ast.Text)
+				if !ok || next == nil {
+					break
+				}
+				c = next
+			}
+			s = run.String()
+			if links {
+				s = d.linkify(s)
 			}
 		case *ast.String:
 			s = text.SafeText(string(v.Value))
+			if links {
+				s = d.linkify(s)
+			}
 		case *ast.CodeSpan:
-			s = strings.TrimSpace(strings.ReplaceAll(d.inline(v), "\n", " "))
-			if !d.quiet && s != "" && !strings.ContainsAny(s, " \t") && (strings.ContainsRune(s, '/') || filepath.Ext(s) != "") {
+			s = strings.TrimSpace(strings.ReplaceAll(d.inline(v, false), "\n", " "))
+			if links && !d.quiet && s != "" && !strings.ContainsAny(s, " \t") && (strings.ContainsRune(s, '/') || filepath.Ext(s) != "") {
 				if params, uri := fileLink(d.r.Workspace, s); uri != "" {
 					s = d.hyperlink(s, params, uri, true)
 					break
@@ -189,36 +256,42 @@ func (d *doc) inline(n ast.Node) string {
 				s = theme.Surface(s, d.r.Palette.SoftInk)
 			}
 		case *ast.Link:
-			s = d.inline(v)
-			params, uri, isPath := markdownLink(d.r.Workspace, string(v.Destination))
-			if uri != "" {
-				s = d.hyperlink(s, params, uri, isPath)
-			} else if !d.quiet {
-				s = d.ink(theme.RoleLink, s)
+			s = d.inline(v, false)
+			if links {
+				params, uri, isPath := markdownLink(d.r.Workspace, string(v.Destination))
+				if uri != "" {
+					s = d.hyperlink(s, params, uri, isPath)
+				} else if !d.quiet {
+					s = d.ink(theme.RoleLink, s)
+				}
 			}
 		case *ast.Image:
-			s = "▣ " + d.inline(v)
-			if params, uri, isPath := markdownLink(d.r.Workspace, string(v.Destination)); uri != "" {
-				s = d.hyperlink(s, params, uri, isPath)
+			s = "▣ " + d.inline(v, false)
+			if links {
+				if params, uri, isPath := markdownLink(d.r.Workspace, string(v.Destination)); uri != "" {
+					s = d.hyperlink(s, params, uri, isPath)
+				}
 			}
 		case *ast.AutoLink:
 			s = text.SafeText(string(v.Label(d.src)))
-			dest := string(v.URL(d.src))
-			if v.AutoLinkType == ast.AutoLinkEmail && !strings.HasPrefix(dest, "mailto:") {
-				dest = "mailto:" + dest
-			}
-			if u := safeURL(dest); u != "" {
-				s = d.hyperlink(s, "", u, false)
-			} else if !d.quiet {
-				s = d.ink(theme.RoleLink, s)
+			if links {
+				dest := string(v.URL(d.src))
+				if v.AutoLinkType == ast.AutoLinkEmail && !strings.HasPrefix(dest, "mailto:") {
+					dest = "mailto:" + dest
+				}
+				if u := safeURL(dest); u != "" {
+					s = d.hyperlink(s, "", u, false)
+				} else if !d.quiet {
+					s = d.ink(theme.RoleLink, s)
+				}
 			}
 		case *ast.Emphasis:
-			s = d.inline(v)
+			s = d.inline(v, links)
 			if v.Level == 2 && !d.quiet {
 				s = d.ink(theme.RoleStrong, s)
 			}
 		case *table.Strikethrough:
-			s = d.inline(v)
+			s = d.inline(v, links)
 			if !d.quiet {
 				s = theme.StrikeInk.Paint(s)
 			}
@@ -235,7 +308,7 @@ func (d *doc) inline(n ast.Node) string {
 				s = d.meta(s)
 			}
 		default:
-			s = d.inline(c)
+			s = d.inline(c, links)
 		}
 		b.WriteString(s)
 	}
@@ -247,7 +320,7 @@ func (d *doc) layoutTable(n *table.Table, w int) []string {
 	for row := n.FirstChild(); row != nil; row = row.NextSibling() {
 		var cells []string
 		for cell := row.FirstChild(); cell != nil; cell = cell.NextSibling() {
-			cells = append(cells, d.inline(cell))
+			cells = append(cells, d.inline(cell, true))
 		}
 		data = append(data, cells)
 	}
@@ -333,6 +406,7 @@ func (d *doc) code(source []string, lang string, w int, copyable bool) []string 
 	actionWidth := text.Width(action)
 	title = text.Cut(title, max(0, width-actionWidth-1))
 	top := d.meta(title + action + strings.Repeat("─", max(0, width-text.Width(title)-actionWidth)))
+	d.codes++
 	bottom := d.meta(strings.Repeat("─", width))
 
 	out := []string{top}
@@ -396,6 +470,82 @@ func (d *doc) diffRows(s string, w int) []string {
 		rows[i] = d.ink(role, r)
 	}
 	return rows
+}
+
+func (d *doc) linkify(s string) string {
+	locs := bareRefs.FindAllStringIndex(s, -1)
+	if len(locs) == 0 {
+		return s
+	}
+	var b strings.Builder
+	last := 0
+	for _, loc := range locs {
+		i, j := loc[0], loc[1]
+		if i > 0 {
+			p, _ := utf8.DecodeLastRuneInString(s[:i])
+			if unicode.IsLetter(p) || unicode.IsNumber(p) || p == '_' {
+				continue
+			}
+		}
+		match := trimURLTrailing(s[i:j])
+		if match == "" {
+			continue
+		}
+		var params, uri string
+		isPath := false
+		switch match[0] {
+		case '@':
+			raw := match[1:]
+			if strings.HasPrefix(raw, `"`) && strings.HasSuffix(raw, `"`) && len(raw) >= 2 {
+				raw = raw[1 : len(raw)-1]
+			}
+			// Require a path separator or extension so @mentions like @param don't link as files.
+			if !strings.ContainsAny(raw, "/.") {
+				continue
+			}
+			params, uri = fileLink(d.r.Workspace, raw)
+			isPath = uri != ""
+		default:
+			if strings.HasPrefix(match, "http://") || strings.HasPrefix(match, "https://") {
+				uri = safeURL(match)
+			} else if !ipv4Port.MatchString(match) && (i == 0 || !strings.ContainsRune(":/", rune(s[i-1]))) {
+				params, uri = fileLink(d.r.Workspace, match)
+				isPath = uri != ""
+			}
+		}
+		if uri == "" {
+			continue
+		}
+		b.WriteString(s[last:i])
+		b.WriteString(d.hyperlink(match, params, uri, isPath))
+		last = i + len(match)
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+// trimURLTrailing removes trailing prose punctuation while keeping balanced
+// parentheses (e.g. Wikipedia links ending in "_(Go)").
+func trimURLTrailing(s string) string {
+	for s != "" {
+		last := s[len(s)-1]
+		switch last {
+		case '.', ',', ';', ':', '!', '?', ']', '}':
+			s = s[:len(s)-1]
+		case ')':
+			if strings.Count(s, ")") > strings.Count(s, "(") {
+				s = s[:len(s)-1]
+			} else {
+				return s
+			}
+		default:
+			return s
+		}
+	}
+	return s
 }
 
 func (d *doc) hyperlink(label, params, uri string, isPath bool) string {

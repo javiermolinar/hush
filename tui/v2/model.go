@@ -88,6 +88,8 @@ type Options struct {
 	ImageMode                 string // "auto" (default), "kitty", "blocks", or "none"
 	NoSaveTheme               bool   // skip writing ~/.hush/theme and ~/.hush/fills (used in tests)
 	CopyText                  func(string) error
+	OpenURL                   func(context.Context, string) error
+	OpenFile                  func(context.Context, string, int) error
 }
 
 // Model is the root Bubble Tea v2 model owning terminal size, layout mode,
@@ -118,10 +120,10 @@ type Model struct {
 	cKeys      ComposerKeys
 	rKeys      RailKeys
 
+	archivePending    sdk.ID
 	showHelp          bool
 	leaderPending     string // "", "ctrl+x", or "ctrl+x i"
 	detailsOverridden bool   // true after explicit Ctrl+O so /config load does not reset it
-	disambiguated     bool   // true when terminal reports KeyboardEnhancementsMsg
 	useKittyImages    bool
 	nextKittyID       int
 	now               time.Time
@@ -661,12 +663,19 @@ func (m *Model) uploadKittyImageCmd(ref sdk.ImageRef) tea.Cmd {
 	return tea.Raw(payload)
 }
 
-func (m *Model) syncKittyImagesOnResize() tea.Cmd {
-	if !m.useKittyImages || len(m.store.Images) == 0 {
+func (m *Model) syncKittyImagesOnResize(forceReupload bool) tea.Cmd {
+	if !m.useKittyImages || len(m.store.Images) == 0 || !m.store.ActiveThreadID.Valid() {
 		return nil
 	}
 	var cmds []tea.Cmd
-	for ref := range m.store.Images {
+	for ref, asset := range m.store.Images {
+		if ref.ThreadID != m.store.ActiveThreadID {
+			continue
+		}
+		if forceReupload && asset != nil {
+			asset.KittyUploaded = false
+			asset.KittyID = 0
+		}
 		if cmd := m.uploadKittyImageCmd(ref); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
@@ -802,6 +811,8 @@ func (m *Model) executeAction(id string) tea.Cmd {
 	case "threads":
 		m.overlay.OpenThreadSwitcher(m.store)
 		return m.setFocus(FocusComposer)
+	case "archive":
+		return m.openThreadArchive()
 	case "plans":
 		m.closeSubViews()
 		m.mainMode = MainPlansList
@@ -872,6 +883,8 @@ func (m *Model) executeAction(id string) tea.Cmd {
 		m.showHelp = true
 		m.store.Notice = ""
 		return nil
+	case "next-input":
+		return m.jumpAttentionInput(1)
 	case "quit":
 		return tea.Quit
 	}
@@ -1077,15 +1090,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	switch msg := msg.(type) {
-	case tea.KeyboardEnhancementsMsg:
-		m.disambiguated = msg.SupportsKeyDisambiguation()
-		return m, nil
-
 	case tea.WindowSizeMsg:
+		m.overlay.archiveVisible = false
 		m.width = msg.Width
 		m.height = msg.Height
 		m.applySize()
-		return m, m.syncKittyImagesOnResize()
+		return m, m.syncKittyImagesOnResize(false)
 
 	case tickMsg:
 		m.now = msg.now
@@ -1124,14 +1134,26 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.token != m.dirWatch.token {
 			return m, nil
 		}
+		var refresh tea.Cmd
 		if msg.update.Err == nil {
-			m.store.ApplyDirectoryWatch(msg.update.Report, m.now)
+			// A queued report can predate our write. Rebuild the lease when
+			// the reply arrives rather than applying it to the target mid-write.
+			report := msg.update.Report
+			if m.archivePending.Valid() {
+				report.Threads = slices.DeleteFunc(slices.Clone(report.Threads), func(row sdk.ThreadDirectoryRow) bool {
+					return row.ID == m.archivePending
+				})
+			}
+			if m.store.ApplyDirectoryWatch(report, m.now) {
+				refresh = m.loadDirectoryCmd()
+			}
 			m.rail.Sync(m.store)
 		}
-		return m, nextFromChan(m.ctx, msg.token, m.dirWatch.ch,
+		next := nextFromChan(m.ctx, msg.token, m.dirWatch.ch,
 			func(t uint64, u sdk.ThreadDirectoryUpdate) tea.Msg { return dirWatchMsg{token: t, update: u} },
 			func(t uint64) tea.Msg { return dirWatchClosedMsg{token: t} },
 		)
+		return m, tea.Batch(next, refresh)
 
 	case dirWatchClosedMsg:
 		if msg.token == m.dirWatch.token {
@@ -1183,6 +1205,25 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.store.ApplyImage(msg.ref, msg.img, msg.err)
 		return m, m.uploadKittyImageCmd(msg.ref)
 
+	case composerClipboardMsg:
+		if msg.threadID != m.store.ActiveThreadID {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.store.Notice = "Clipboard unavailable: " + text.OneLine(msg.err.Error())
+			m.store.NoticeRole = theme.RoleWarning
+			return m, nil
+		}
+		return m.Update(tea.PasteMsg{Content: msg.content})
+
+	case tea.PasteMsg:
+		if m.focus != FocusComposer || m.mainMode != MainThread || m.overlay.Active() || m.showHelp {
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.threadView, cmd = m.threadView.Update(msg, m.store, true)
+		return m, cmd
+
 	case PasteImagePathMsg:
 		return m, m.loadPastedImageCmd(msg.Path)
 
@@ -1199,6 +1240,29 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.store.Notice = "Attached " + msg.label
 		m.store.NoticeRole = theme.RoleQuiet
+		return m, nil
+
+	case CopyCodeBlockMsg:
+		code := CodeBlockByRef(m.store, msg.EntryID, msg.MsgIdx, msg.Index)
+		return m, m.copyToClipboard(code, "No code block found to copy", "✓ Copied code block")
+
+	case OpenURLLinkMsg:
+		return m, openURLCmd(m.ctx, msg.URL, m.opts.OpenURL)
+
+	case OpenFileLinkMsg:
+		return m, openFileCmd(m.ctx, msg.Path, msg.Line, m.store.ActiveThreadCWD(), m.opts.OpenFile)
+
+	case linkOpenResultMsg:
+		if msg.err != nil {
+			m.store.Notice = "Open failed: " + text.OneLine(msg.err.Error())
+			m.store.NoticeRole = theme.RoleWarning
+		} else if msg.label != "" {
+			m.store.Notice = "Opened " + text.Truncate(text.OneLine(msg.label), 40)
+			m.store.NoticeRole = theme.RoleQuiet
+		}
+		if msg.returnedFromUI {
+			return m, m.syncKittyImagesOnResize(true)
+		}
 		return m, nil
 
 	case gitDiffMsg:
@@ -1251,6 +1315,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, m.submitCmd(msg.row.ID, msg.autoSubmit, false, nil))
 		}
 		return m, tea.Batch(cmds...)
+
+	case threadArchiveResultMsg:
+		return m, m.finishThreadArchive(msg)
 
 	case submitResultMsg:
 		if msg.err != nil {
@@ -1617,6 +1684,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.executeAction("help")
 		case "/threads":
 			return m, m.executeAction("threads")
+		case "/archive":
+			return m, m.executeAction("archive")
 		case "/plan", "/plans":
 			return m, m.executeAction("plans")
 		case "/diff":
@@ -1665,19 +1734,38 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	// Mouse routing: rail column scrolls & clicks independently of focus zone.
 	case tea.MouseWheelMsg:
+		if m.overlay.Kind() == OverlayThreadArchive {
+			return m, nil
+		}
 		mouse := msg.Mouse()
 		railW := m.visibleRailWidth()
 		if railW > 0 && mouse.X < railW {
-			delta := 3
-			if mouse.Button == tea.MouseWheelUp {
-				delta = -3
+			if mouse.Button == tea.MouseWheelUp || mouse.Button == tea.MouseWheelDown {
+				delta := 3
+				if mouse.Button == tea.MouseWheelUp {
+					delta = -3
+				}
+				m.rail.ScrollByAt(delta, mouse.Y)
 			}
-			m.rail.ScrollByAt(delta, mouse.Y)
 			return m, nil
 		}
 		if m.overlay.Active() {
 			var cmd tea.Cmd
 			m.overlay, cmd = m.overlay.Update(msg, m.store, &m.palette)
+			return m, cmd
+		}
+		switch m.mainMode {
+		case MainAgentLog:
+			var cmd tea.Cmd
+			m.agentLog, cmd = m.agentLog.Update(msg)
+			return m, cmd
+		case MainPlan:
+			var cmd tea.Cmd
+			m.planView, cmd = m.planView.Update(msg, m.store)
+			return m, cmd
+		case MainPlansList:
+			var cmd tea.Cmd
+			m.plansList, cmd = m.plansList.Update(msg, m.store)
 			return m, cmd
 		}
 		var cmd tea.Cmd
@@ -1686,7 +1774,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.MouseClickMsg:
 		mouse := msg.Mouse()
-		if mouse.Button != tea.MouseLeft {
+		if mouse.Button != tea.MouseLeft || m.overlay.Kind() == OverlayThreadArchive {
+			return m, nil
+		}
+		if m.showHelp {
+			m.showHelp = false
 			return m, nil
 		}
 		railW := m.visibleRailWidth()
@@ -1696,6 +1788,31 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.focus == FocusRail {
 			return m, m.setFocus(FocusComposer)
+		}
+		localX := mouse.X
+		if m.layout == LayoutWide {
+			localX -= RailWidth + 1
+		}
+		if localX < 0 {
+			return m, nil
+		}
+		if m.overlay.Active() {
+			var cmd tea.Cmd
+			m.overlay, cmd = m.overlay.HandleClick(mouse.Y, m.store, &m.palette)
+			return m, cmd
+		}
+		if m.mainMode == MainPlansList {
+			var cmd tea.Cmd
+			m.plansList, cmd = m.plansList.HandleClick(mouse.Y, m.store)
+			return m, cmd
+		}
+		if m.mainMode == MainPlan {
+			var cmd tea.Cmd
+			m.planView, cmd = m.planView.HandleClick(localX, mouse.Y, m.store)
+			return m, cmd
+		}
+		if m.mainMode == MainThread {
+			return m, m.threadView.HandleClick(localX, mouse.Y, m.store)
 		}
 		return m, nil
 
@@ -1711,15 +1828,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.overlay.Close()
 				return m, nil
 			}
-			if m.focus == FocusComposer && m.mainMode == MainThread && !m.threadView.ComposerEmpty() {
+			if m.mainMode == MainThread && !m.threadView.ComposerEmpty() {
 				m.threadView.ClearComposer()
 				m.store.Notice = "Draft cleared · ctrl+c again to quit"
 				m.store.NoticeRole = theme.RoleQuiet
-				return m, nil
+				return m, m.setFocus(FocusComposer)
 			}
 			return m, tea.Quit
 		}
-		if msg.String() == "ctrl+d" && m.focus == FocusComposer && m.threadView.ComposerEmpty() {
+		if msg.String() == "ctrl+d" && m.focus == FocusComposer && m.threadView.ComposerEmpty() && m.overlay.Kind() != OverlayThreadArchive {
 			return m, tea.Quit
 		}
 		if m.showHelp {
@@ -1729,6 +1846,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.overlay.Active() {
+			if m.overlay.Kind() == OverlayThreadArchive && msg.String() == "enter" {
+				return m, m.confirmThreadArchive()
+			}
 			var cmd tea.Cmd
 			m.overlay, cmd = m.overlay.Update(msg, m.store, &m.palette)
 			return m, cmd
@@ -1751,6 +1871,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				case "s", "shift+s":
 					return m, m.executeAction("threads")
+				case "v":
+					return m, m.executeAction("archive")
 				case "n":
 					return m, m.executeAction("new")
 				case "m":
@@ -1885,8 +2007,8 @@ func (m *Model) View() tea.View {
 	v := tea.NewView(content)
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
-	if m.width >= MinCols && m.height >= MinRows &&
-		m.focus == FocusComposer && m.mainMode == MainThread && !m.overlay.Active() && !m.showHelp {
+	if m.width >= MinCols && m.height >= MinRows && m.focus == FocusComposer && m.mainMode == MainThread &&
+		(!m.overlay.Active() || m.overlay.Kind() == OverlayThreadArchive) && !m.showHelp {
 		offsetX := 0
 		if m.layout == LayoutWide {
 			offsetX = RailWidth + 1
@@ -1902,6 +2024,9 @@ func (m *Model) renderTooSmall() string {
 }
 
 func (m *Model) renderMainPane(width, height int, layout LayoutMode, focus FocusZone) []string {
+	if m.overlay.Kind() == OverlayThreadArchive {
+		return m.renderThreadArchive(width, height, layout)
+	}
 	if m.overlay.Active() {
 		return m.overlay.ViewLines(m.store, &m.palette, width, height)
 	}

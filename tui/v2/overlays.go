@@ -3,7 +3,6 @@ package v2
 import (
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 
 	"charm.land/bubbles/v2/viewport"
@@ -25,6 +24,7 @@ const (
 	OverlaySettings
 	OverlayDiff
 	OverlayThemePicker
+	OverlayThreadArchive
 )
 
 type themePreview struct {
@@ -51,6 +51,7 @@ var defaultPaletteActions = []paletteAction{
 	{id: "agents", slash: "/agents", aliases: []string{"/subagents"}, title: "Toggle agents rail section", keys: "ctrl+x i g"},
 	{id: "usage", slash: "/usage", title: "Show token usage & spend", keys: "ctrl+x i u"},
 	{id: "new", slash: "/new", title: "New thread in focused workspace", keys: "ctrl+n"},
+	{id: "archive", slash: "/archive", title: "Archive or unarchive current thread", keys: "ctrl+x v"},
 	{id: "details", slash: "/details", aliases: []string{"/reasoning"}, title: "Toggle thinking & tool details", keys: "ctrl+o"},
 	{id: "copy", slash: "/copy", title: "Copy last assistant answer", keys: "ctrl+x y"},
 	{id: "copy-code", slash: "/copy-code", title: "Copy last code block", keys: "ctrl+x c"},
@@ -114,6 +115,10 @@ type OverlayModel struct {
 	cursor int
 	scroll int
 
+	archive        threadArchiveRequest
+	archiveVisible bool
+	archiveNote    string
+
 	// Model & settings state
 	catalog        *sdk.ModelCatalog
 	catalogLoading bool
@@ -135,6 +140,10 @@ type OverlayModel struct {
 	diffPatch    *sdk.GitDiffPatch
 	diffFileIdx  int
 	diffPatchVP  viewport.Model
+
+	// Track last rendered list geometry for exact mouse hit-testing.
+	lastBodyH   int
+	lastItemLen int
 
 	// Theme picker state
 	themeChoices  []theme.NamedTheme
@@ -160,6 +169,11 @@ func (o *OverlayModel) Close() {
 	o.cursor = 0
 	o.scroll = 0
 	o.diffPatch = nil
+	o.lastBodyH = 0
+	o.lastItemLen = 0
+	o.archive = threadArchiveRequest{}
+	o.archiveVisible = false
+	o.archiveNote = ""
 }
 
 func (o *OverlayModel) OpenPalette() {
@@ -326,6 +340,26 @@ func (o *OverlayModel) syncDiffPatchViewport(pal *theme.Palette) {
 	o.diffPatchVP.GotoTop()
 }
 
+// HandleClick selects and activates a clicked row inside the active list overlay.
+func (o OverlayModel) HandleClick(y int, store *Store, pal *theme.Palette) (OverlayModel, tea.Cmd) {
+	if !o.Active() || o.kind == OverlayThreadArchive || y < 2 {
+		return o, nil
+	}
+	if o.kind == OverlayDiff && o.diffPatch != nil {
+		return o, nil
+	}
+	rowIdx := y - 2
+	if o.lastBodyH > 0 && rowIdx >= o.lastBodyH {
+		return o, nil
+	}
+	idx := o.scroll + rowIdx
+	if idx < 0 || idx >= o.lastItemLen {
+		return o, nil
+	}
+	o.cursor = idx
+	return o.Update(tea.KeyPressMsg{Code: tea.KeyEnter}, store, pal)
+}
+
 func (o OverlayModel) Update(msg tea.Msg, store *Store, pal *theme.Palette) (OverlayModel, tea.Cmd) {
 	if !o.Active() {
 		return o, nil
@@ -355,6 +389,10 @@ func (o OverlayModel) Update(msg tea.Msg, store *Store, pal *theme.Palette) (Ove
 		return o.updateDiff(k, pal)
 	case OverlayThemePicker:
 		return o.updateThemePicker(k)
+	case OverlayThreadArchive:
+		if k.String() == "esc" {
+			o.Close()
+		}
 	}
 	return o, nil
 }
@@ -881,6 +919,8 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 	if !o.Active() || width <= 0 || height <= 0 {
 		return nil
 	}
+	o.lastItemLen = 0
+	o.lastBodyH = 0
 	var title, rightMeta, footer string
 	var body []string
 
@@ -908,7 +948,11 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 		}
 		title = "Threads · " + scope
 		rows := o.buildThreadTree(store)
-		rightMeta = fmt.Sprintf("%d threads", len(store.Threads))
+		var visibleThreads int
+		for _, ws := range store.Workspaces {
+			visibleThreads += len(ws.Threads)
+		}
+		rightMeta = fmt.Sprintf("%d threads", visibleThreads)
 		if o.query != "" {
 			title = "Threads (" + scope + ") · " + text.OneLine(o.query)
 		}
@@ -1066,6 +1110,9 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 			}
 		}
 
+	case OverlayThreadArchive:
+		title, rightMeta, footer, body = o.archivePanelContent(store, pal, width, height)
+
 	case OverlayThemePicker:
 		title = "Themes"
 		rightMeta = string(allFillModes[o.themeFillsIdx]) + " fills"
@@ -1116,6 +1163,8 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 }
 
 func (o *OverlayModel) renderListBody(count, bodyH, width int, pal *theme.Palette, rowFn func(i int) (string, string)) []string {
+	o.lastBodyH = bodyH
+	o.lastItemLen = count
 	if count == 0 {
 		return []string{"  " + pal.Ink(theme.RoleQuiet, "No matching items.")}
 	}
@@ -1179,5 +1228,3 @@ func cycleString(values []string, cur string, delta int) string {
 	}
 	return values[next]
 }
-
-var _ = strconv.Itoa
