@@ -185,6 +185,8 @@ type Store struct {
 	GitDiff    *sdk.GitDiffSummary
 	GitDiffErr error
 	Intro      *sdk.IntroReport
+	IntroRev   uint64
+	IntroErr   string
 
 	RunTaskID     sdk.ID
 	RunStartedAt  time.Time
@@ -192,7 +194,7 @@ type Store struct {
 	StoppedAt     time.Time
 
 	initialDirLoaded   bool
-	selectionSeq       uint64 // zero while the directory may still choose a default
+	selectionSeq       uint64 // invalidates late thread-creation replies
 	lastSeenMS         map[sdk.ID]uint64
 	unread             map[sdk.ID]bool
 	openThreads        []sdk.ID
@@ -758,14 +760,6 @@ func (s *Store) DismissOpenThread(id sdk.ID) bool {
 	return true
 }
 
-// A pending clipboard or file read already belongs to the new-thread
-// composer, even though no text or attachment is visible yet.
-func (s *Store) keepStartupDraft() {
-	if s.selectionSeq == 0 {
-		s.selectionSeq++
-	}
-}
-
 // Reserve the target when the user asks for a new thread, not when the
 // command or backend reply eventually comes back to the event loop.
 func (s *Store) newThreadRequest(wsID, cwd string) CreateThreadMsg {
@@ -1020,6 +1014,8 @@ func (s *Store) ApplyHistory(threadID sdk.ID, page sdk.HistoryPage) {
 func (s *Store) ApplyIntro(report sdk.IntroReport) {
 	s.Connected = true
 	s.ConnectErr = ""
+	s.IntroErr = ""
+	s.IntroRev++
 	cp := report
 	s.Intro = &cp
 	if report.StartedAtMS > 0 {
@@ -1050,6 +1046,17 @@ func (s *Store) ApplyIntro(report sdk.IntroReport) {
 		}
 	}
 	s.invalidateOpen()
+}
+
+// ApplyIntroErr records a transient intro watch diagnostic without clearing the
+// last observed intro snapshot.
+func (s *Store) ApplyIntroErr(err error) {
+	s.IntroRev++
+	if err == nil {
+		s.IntroErr = ""
+		return
+	}
+	s.IntroErr = text.OneLine(err.Error())
 }
 
 // ApplyGitDiff updates the focused checkout's changed file summary.
@@ -1118,6 +1125,16 @@ func (s *Store) IsRunning() bool {
 		return true
 	}
 	return false
+}
+
+// HasRunningAgent reports whether the active thread, any of its subagents, or
+// any thread in this session's `open` working set is currently running.
+func (s *Store) HasRunningAgent() bool {
+	if s.IsRunning() || s.LiveSubagentCount() > 0 {
+		return true
+	}
+	_, running, _ := s.AttentionCounts()
+	return running > 0
 }
 
 func (s *Store) ActiveThreadArchived() bool {
@@ -2211,23 +2228,6 @@ func (s *Store) workspaceLastMS(ws *Workspace) uint64 {
 		}
 	}
 	return best
-}
-
-func (s *Store) DefaultThreadChoice() sdk.ID {
-	if ws := s.workspaceByID[s.FocusedWorkspaceID]; ws != nil {
-		if len(ws.Threads) > 0 {
-			return ws.Threads[0]
-		}
-		if s.workspaceMatchesLaunchCWD(ws) {
-			return ""
-		}
-	}
-	for _, ws := range s.Workspaces {
-		if len(ws.Threads) > 0 {
-			return ws.Threads[0]
-		}
-	}
-	return ""
 }
 
 func (s *Store) matchesLaunchCWD(p string) bool {

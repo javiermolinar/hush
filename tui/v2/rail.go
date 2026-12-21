@@ -2,6 +2,7 @@ package v2
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,7 +24,11 @@ const (
 	defaultVisibleThreads   = 5
 	defaultVisibleOpen      = 8
 	minWorkspacesScrollRows = 6
+	brandWaveMaxCols        = 6
+	brandWavePeriod         = 80 * time.Millisecond
 )
+
+var brandWaveGlyphs = [...]string{"▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"}
 
 // RailWidthFor returns the responsive rail width for a given terminal width:
 // 26 columns below 150 total columns, growing smoothly to 32 at >= 180 columns.
@@ -218,10 +223,12 @@ type RailModel struct {
 	filterActive     bool
 	filterQuery      string
 
-	syncRev     uint64
-	cacheKey    railCacheKey
-	cachedLines []string
-	cacheValid  bool
+	syncRev       uint64
+	waveFrame     uint64
+	reducedMotion bool
+	cacheKey      railCacheKey
+	cachedLines   []string
+	cacheValid    bool
 }
 
 func NewRailModel(keys RailKeys) RailModel {
@@ -250,6 +257,17 @@ func (r *RailModel) SetHeight(height int) {
 
 func (r *RailModel) SetPlusSelectedOnly(v bool) {
 	r.plusSelectedOnly = v
+}
+
+func (r *RailModel) SetReducedMotion(v bool) {
+	if r.reducedMotion != v {
+		r.reducedMotion = v
+		r.brandCacheOK = false
+	}
+}
+
+func (r *RailModel) SetWaveFrame(frame uint64) {
+	r.waveFrame = frame
 }
 
 func (r *RailModel) SetActiveOverlay(planID string, agentID sdk.ID) {
@@ -1561,7 +1579,29 @@ func (r *RailModel) ensureVisible(bodyHeight int) {
 	r.clampScrollAllocated()
 }
 
+func renderBrandWave(cols int, frame uint64, reducedMotion bool, pal *theme.Palette) string {
+	if cols <= 0 {
+		return ""
+	}
+	phase := float64(frame) * 0.35
+	if reducedMotion {
+		phase = 0
+	}
+	var b strings.Builder
+	for i := range cols {
+		x := float64(i)
+		v := 0.5 + 0.32*math.Sin(phase-x*0.9) + 0.18*math.Sin(phase*1.7+x*1.4)
+		taper := 1.0 - 0.35*(x/float64(max(1, cols)))
+		level := int(math.Round(v * taper * float64(len(brandWaveGlyphs)-1)))
+		level = max(0, min(len(brandWaveGlyphs)-1, level))
+		b.WriteString(brandWaveGlyphs[level])
+	}
+	return pal.Ink(theme.RoleAccent, b.String())
+}
+
 type railBrandCacheKey struct {
+	running      bool
+	waveFrame    uint64
 	width        int
 	drawer       bool
 	themeRev     uint64
@@ -1583,6 +1623,8 @@ func (r *RailModel) RenderBrand(store *Store, pal *theme.Palette, width int, dra
 		uptimeLabel = FormatShortElapsed(now.Sub(store.StartedAt))
 	}
 	bk := railBrandCacheKey{
+		running:      store.HasRunningAgent(),
+		waveFrame:    r.waveFrame,
 		width:        width,
 		drawer:       drawer,
 		themeRev:     themeRev,
@@ -1617,6 +1659,12 @@ func (r *RailModel) RenderBrand(store *Store, pal *theme.Palette, width int, dra
 				right = pal.Ink(theme.RoleAccent, "●") + " " + pal.Ink(theme.RoleQuiet, "up "+uptimeLabel) + " "
 			default:
 				right = pal.Ink(theme.RoleAccent, "●") + " " + pal.Ink(theme.RoleQuiet, "online") + " "
+			}
+		}
+		if bk.running {
+			room := width - text.Width(left) - text.Width(right) - 3
+			if cols := min(brandWaveMaxCols, room); cols >= 3 {
+				left += " " + renderBrandWave(cols, r.waveFrame, r.reducedMotion, pal)
 			}
 		}
 		line = joinLeftRight(left, right, width)

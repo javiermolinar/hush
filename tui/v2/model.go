@@ -91,6 +91,7 @@ type Options struct {
 	DisableSpinner            bool   // disable ~2 fps rotating running glyphs (◐ ◓ ◑ ◒) in rail & status bar
 	StatusInComposerBorder    bool   // optional (off by default): draw status line inside the composer box's top border
 	ImageMode                 string // "auto" (default), "kitty", "blocks", or "none"
+	ReducedMotion             bool   // disable the brand wave animation and running spinners
 	NoSaveTheme               bool   // skip writing ~/.hush/theme and ~/.hush/fills (used in tests)
 	WorkspaceTrust            *WorkspaceTrustOptions
 	CopyText                  func(string) error
@@ -137,6 +138,10 @@ type Model struct {
 	kittyResizeGen    uint64
 	tickGen           uint64
 	tickFast          bool
+	reducedMotion     bool
+	waveGen           uint64
+	waveFrame         uint64
+	waveRunning       bool
 	now               time.Time
 
 	// Progressive directory pagination accumulator for current dirSeq.
@@ -199,6 +204,9 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 	store.StripPlanAlways = opts.StripPlanAlways
 	rail := NewRailModel(rKeys)
 	rail.SetPlusSelectedOnly(opts.PlusSelectedOnly)
+	reducedMotion := opts.ReducedMotion || os.Getenv("HUSH_NO_ANIM") == "1" || os.Getenv("TERM") == "dumb"
+	rail.SetReducedMotion(reducedMotion)
+	opts.DisableSpinner = opts.DisableSpinner || reducedMotion
 	rail.disableSpinner = opts.DisableSpinner
 
 	useKitty := false
@@ -235,6 +243,7 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 		rKeys:          rKeys,
 		useKittyImages: useKitty,
 		nextKittyID:    1 + rand.IntN(0x7fffff),
+		reducedMotion:  reducedMotion,
 		now:            time.Now(),
 	}
 	if strings.EqualFold(strings.TrimSpace(opts.ImageMode), "none") {
@@ -393,6 +402,9 @@ func (m *Model) Init() tea.Cmd {
 	if trustCmd := m.syncWorkspaceTrust(); trustCmd != nil {
 		cmds = append(cmds, trustCmd)
 	}
+	if wCmd := m.ensureWaveTick(); wCmd != nil {
+		cmds = append(cmds, wCmd)
+	}
 	return tea.Batch(cmds...)
 }
 
@@ -456,6 +468,30 @@ func (m *Model) ensureFastTick() tea.Cmd {
 		return nil
 	}
 	return m.scheduleNextTick()
+}
+
+func (m *Model) needsWaveTick() bool {
+	if m.reducedMotion || m.store == nil || !m.store.HasRunningAgent() {
+		return false
+	}
+	return m.layout == LayoutWide || (m.focus == FocusRail && m.mainMode == MainThread)
+}
+
+func (m *Model) ensureWaveTick() tea.Cmd {
+	if !m.needsWaveTick() {
+		if m.waveRunning {
+			m.waveGen++
+			m.waveRunning = false
+		}
+		return nil
+	}
+	if m.waveRunning {
+		return nil
+	}
+	m.waveGen++
+	gen := m.waveGen
+	m.waveRunning = true
+	return tea.Tick(brandWavePeriod, func(time.Time) tea.Msg { return waveTickMsg{gen: gen} })
 }
 
 func dirRefreshEvery() tea.Cmd {
@@ -665,6 +701,9 @@ func (m *Model) switchThread(id sdk.ID) tea.Cmd {
 	m.closeSubViews()
 	if trustCmd := m.syncWorkspaceTrust(); trustCmd != nil {
 		cmds = append(cmds, trustCmd)
+	}
+	if wCmd := m.ensureWaveTick(); wCmd != nil {
+		cmds = append(cmds, wCmd)
 	}
 	return tea.Batch(cmds...)
 }
@@ -1341,9 +1380,8 @@ func (m *Model) setFocus(zone FocusZone) tea.Cmd {
 	m.focus = zone
 	if zone == FocusRail {
 		m.rail.Sync(m.store)
-		return m.threadView.SetFocused(false)
 	}
-	return m.threadView.SetFocused(true)
+	return tea.Batch(m.threadView.SetFocused(zone == FocusComposer), m.ensureWaveTick())
 }
 
 func (m *Model) jumpOpenThread(delta int) tea.Cmd {
@@ -1450,12 +1488,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		m.applySize()
+		wCmd := m.ensureWaveTick()
 		if m.useKittyImages && len(m.store.Images) > 0 && m.store.ActiveThreadID.Valid() {
 			m.kittyResizeGen++
 			gen := m.kittyResizeGen
-			return m, tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg { return kittyResizeMsg{gen: gen} })
+			kCmd := tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg { return kittyResizeMsg{gen: gen} })
+			if wCmd != nil {
+				return m, tea.Batch(kCmd, wCmd)
+			}
+			return m, kCmd
 		}
-		return m, nil
+		return m, wCmd
 
 	case kittyResizeMsg:
 		if msg.gen != m.kittyResizeGen {
@@ -1469,6 +1512,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.now = msg.now
 		return m, m.scheduleNextTick()
+
+	case waveTickMsg:
+		if msg.gen != m.waveGen || !m.waveRunning {
+			return m, nil
+		}
+		if !m.needsWaveTick() {
+			m.waveRunning = false
+			return m, nil
+		}
+		m.waveFrame++
+		m.rail.SetWaveFrame(m.waveFrame)
+		gen := m.waveGen
+		return m, tea.Tick(brandWavePeriod, func(time.Time) tea.Msg { return waveTickMsg{gen: gen} })
 
 	case dirRefreshTickMsg:
 		return m, tea.Batch(m.loadDirectoryCmd(), dirRefreshEvery())
@@ -1524,20 +1580,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		prevOpen := m.snapshotOpenAttention()
 		m.store.applyDirectory(m.dirAccRows, m.dirAccWS, m.now, msg.indexing)
 		m.rail.SyncPreserveScroll(m.store)
-		cmds = append(cmds, m.notifyOpenTransition(prevOpen))
-		var initial sdk.ID
-		if !msg.indexing && m.store.selectionSeq == 0 && !m.store.ActiveThreadID.Valid() && m.threadView.ComposerEmpty() {
-			initial = m.store.DefaultThreadChoice()
-		}
-		if initial.Valid() {
-			cmds = append(cmds, m.switchThread(initial))
-		} else {
-			cmds = append(cmds, m.syncDirectoryWatch(), m.syncWorkspaceTrust())
-		}
+		// Directory updates populate the rail; startup stays on the intro until
+		// the user opens a thread or submits the first prompt.
+		cmds = append(cmds, m.notifyOpenTransition(prevOpen), m.syncDirectoryWatch(), m.syncWorkspaceTrust(), m.ensureFastTick(), m.ensureWaveTick())
 		if !msg.indexing && msg.nextCursor != "" && msg.page > 0 && msg.page < 5 {
 			cmds = append(cmds, m.loadDirectoryPageCmd(msg.seq, msg.page+1, msg.nextCursor))
 		}
-		return m, tea.Batch(append(cmds, m.ensureFastTick())...)
+		return m, tea.Batch(cmds...)
 
 	case dirWatchMsg:
 		if msg.token != m.dirWatch.token {
@@ -1564,7 +1613,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			func(t uint64, u sdk.ThreadDirectoryUpdate) tea.Msg { return dirWatchMsg{token: t, update: u} },
 			func(t uint64) tea.Msg { return dirWatchClosedMsg{token: t} },
 		)
-		return m, tea.Batch(next, refresh, notify, m.ensureFastTick())
+		return m, tea.Batch(next, refresh, notify, m.ensureFastTick(), m.ensureWaveTick())
 
 	case dirWatchClosedMsg:
 		if msg.token == m.dirWatch.token {
@@ -1587,6 +1636,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if tCmd := m.ensureFastTick(); tCmd != nil {
 				cmds = append(cmds, tCmd)
+			}
+			if wCmd := m.ensureWaveTick(); wCmd != nil {
+				cmds = append(cmds, wCmd)
 			}
 			if imgCmd := m.fetchMissingImagesCmd(); imgCmd != nil {
 				cmds = append(cmds, imgCmd)
@@ -1715,11 +1767,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.update.Err == nil {
 			prevOpen := m.snapshotOpenAttention()
 			m.store.ApplyIntro(msg.update.Report)
-			cmds = append(cmds, m.notifyOpenTransition(prevOpen))
 			m.rail.SyncPreserveScroll(m.store)
-			if tCmd := m.ensureFastTick(); tCmd != nil {
-				cmds = append(cmds, tCmd)
-			}
+			cmds = append(cmds, m.notifyOpenTransition(prevOpen), m.ensureFastTick(), m.ensureWaveTick())
+		} else {
+			m.store.ApplyIntroErr(msg.update.Err)
 		}
 		cmds = append(cmds, nextFromChan(m.ctx, msg.token, m.introFeed.ch,
 			func(t uint64, u sdk.IntroUpdate) tea.Msg { return introMsg{token: t, update: u} },
@@ -1881,7 +1932,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.store.ApplySubagents(msg.threadID, msg.update, m.now)
 		m.rail.SyncPreserveScroll(m.store)
-		return m, tea.Batch(m.ensureFastTick(), nextFromChan(m.ctx, msg.token, m.subagentsFeed.ch,
+		return m, tea.Batch(m.ensureFastTick(), m.ensureWaveTick(), nextFromChan(m.ctx, msg.token, m.subagentsFeed.ch,
 			func(t uint64, u sdk.SubagentUpdate) tea.Msg {
 				return subagentsMsg{token: t, threadID: msg.threadID, update: u}
 			},
@@ -1900,12 +1951,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.store.ApplyPlanSubagents(msg.threadID, msg.update, m.now)
 		m.rail.SyncPreserveScroll(m.store)
-		return m, nextFromChan(m.ctx, msg.token, m.planSubagentsFeed.ch,
+		return m, tea.Batch(m.ensureFastTick(), m.ensureWaveTick(), nextFromChan(m.ctx, msg.token, m.planSubagentsFeed.ch,
 			func(t uint64, u sdk.SubagentUpdate) tea.Msg {
 				return planSubagentsMsg{token: t, threadID: msg.threadID, update: u}
 			},
 			func(t uint64) tea.Msg { return planSubagentsClosedMsg{token: t} },
-		)
+		))
 
 	case planSubagentsClosedMsg:
 		if msg.token == m.planSubagentsFeed.token {
@@ -2717,6 +2768,8 @@ func (m *Model) renderFrame() string {
 		if m.mainMode != MainThread {
 			prefix = brand + m.palette.PaintChrome(div)
 		}
+	} else if m.focus == FocusRail && m.mainMode == MainThread && m.store.HasRunningAgent() {
+		brand = renderBrandWave(brandWaveMaxCols, m.waveFrame, m.reducedMotion, &m.palette)
 	}
 	var headerLines []string
 	m.headerHits = m.headerHits[:0]

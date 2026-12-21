@@ -192,6 +192,10 @@ type mainPaneCacheKey struct {
 	failureDetail   string
 	stoppedAtUnix   int64
 	subagentsRev    uint64
+	introRev        uint64
+	introConnected  bool
+	introThreads    int
+	introMinute     int64
 }
 
 // ThreadViewModel owns the transcript, status, composer and help.
@@ -256,8 +260,8 @@ type ThreadViewModel struct {
 	mainFrameRev     uint64
 
 	// Exact rendered hit-boxes & last rendered lines for mouse click hit-testing.
-
 	hitRegions      []hitRegion
+	introHits       []introHitRegion
 	selectableRects []selRect
 	slashPopupY     int
 	slashPopupEndY  int
@@ -676,7 +680,6 @@ func (tv ThreadViewModel) Update(msg tea.Msg, store *Store, focused bool) (Threa
 			return tv, nil
 		}
 		if p := detectPastedImagePath(m.Content); p != "" {
-			store.keepStartupDraft()
 			id := store.ActiveThreadID
 			return tv, func() tea.Msg { return PasteImagePathMsg{ThreadID: id, Path: p} }
 		}
@@ -813,7 +816,6 @@ func (tv ThreadViewModel) Update(msg tea.Msg, store *Store, focused bool) (Threa
 				return tv, nil
 			}
 		case key.Matches(m, tv.composer.KeyMap.Paste):
-			store.keepStartupDraft()
 			return tv, readComposerClipboard(store.ActiveThreadID)
 		case m.String() == "alt+enter":
 			return tv, tv.submitComposer(store, true)
@@ -849,7 +851,7 @@ func (tv ThreadViewModel) Update(msg tea.Msg, store *Store, focused bool) (Threa
 // SyncTranscript refreshes only the visible viewport rows lazily from the
 // newest block back (or from the current scroll anchor), reusing cached entry
 // layouts across streaming tokens and thread switches.
-func (tv *ThreadViewModel) SyncTranscript(store *Store, pal *theme.Palette) {
+func (tv *ThreadViewModel) SyncTranscript(store *Store, pal *theme.Palette, now time.Time) {
 	tv.SyncTheme(pal)
 	if tv.cacheThreadID != store.ActiveThreadID {
 		tv.cacheThreadID = store.ActiveThreadID
@@ -861,16 +863,16 @@ func (tv *ThreadViewModel) SyncTranscript(store *Store, pal *theme.Palette) {
 	}
 
 	entries := store.Entries()
-	sig := transcriptSignature(store, len(entries), tv.width, tv.vpHeight, pal.Revision, tv.showReasoning, &tv.vp)
+	sig := transcriptSignature(store, len(entries), tv.width, tv.vpHeight, pal.Revision, tv.showReasoning, &tv.vp, now)
 	if sig == tv.lastRenderedSig {
 		return
 	}
 	tv.lastRenderedSig = sig
 
-	tv.renderVisibleTranscript(store, entries, pal)
+	tv.renderVisibleTranscript(store, entries, pal, now)
 }
 
-func transcriptSignature(store *Store, entryCount, width, vpHeight int, themeRev uint64, showReasoning bool, vp *transcriptViewport) string {
+func transcriptSignature(store *Store, entryCount, width, vpHeight int, themeRev uint64, showReasoning bool, vp *transcriptViewport, now time.Time) string {
 	var b strings.Builder
 	b.WriteString(string(store.ActiveThreadID))
 	b.WriteByte('|')
@@ -883,6 +885,24 @@ func transcriptSignature(store *Store, entryCount, width, vpHeight int, themeRev
 	b.WriteString(strconv.Itoa(vpHeight))
 	b.WriteByte('|')
 	b.WriteString(strconv.FormatUint(themeRev, 10))
+	if !store.ActiveThreadID.Valid() {
+		b.WriteString("|intro:")
+		b.WriteString(strconv.FormatUint(store.IntroRev, 10))
+		if store.Connected {
+			b.WriteString(":1:")
+		} else {
+			b.WriteString(":0:")
+		}
+		b.WriteString(strconv.Itoa(len(store.Threads)))
+		b.WriteByte(':')
+		b.WriteString(strconv.FormatInt(introAgeMinute(store, now), 10))
+		b.WriteByte(':')
+		b.WriteString(store.ActiveWorkspaceName())
+		b.WriteByte(':')
+		b.WriteString(store.ConnectErr)
+		b.WriteByte(':')
+		b.WriteString(store.IntroErr)
+	}
 	if vp != nil {
 		if vp.atBottom {
 			b.WriteString("|bot")
@@ -1087,7 +1107,7 @@ func entryHasImage(e sdk.Entry) bool {
 	return false
 }
 
-func (tv *ThreadViewModel) renderVisibleTranscript(store *Store, entries []sdk.Entry, pal *theme.Palette) {
+func (tv *ThreadViewModel) renderVisibleTranscript(store *Store, entries []sdk.Entry, pal *theme.Palette, now time.Time) {
 	vpH := max(1, tv.vpHeight)
 	bodyW := max(10, tv.width-3) // 2-cell left margin + 1 right margin
 	cwd := store.ActiveThreadCWD()
@@ -1103,6 +1123,20 @@ func (tv *ThreadViewModel) renderVisibleTranscript(store *Store, entries []sdk.E
 		tv.lastCacheEnv = env
 	}
 	md := markdown.Renderer{Palette: pal, Workspace: cwd}
+
+	if !store.ActiveThreadID.Valid() {
+		rows, hits := tv.renderStartupIntro(store, pal, now, vpH)
+		tv.introHits = hits
+		tv.blocks = nil
+		tv.blockState = blockIndexState{}
+		tv.lastBlockKey = blockIndexKey{}
+		tv.vp.atBottom = true
+		tv.atBottom = true
+		tv.vp.pendingScroll = 0
+		tv.vp.setVisibleRows(rows, tv.width, vpH, false)
+		return
+	}
+	tv.introHits = tv.introHits[:0]
 
 	if len(entries) == 0 && (store.ActiveState == nil || store.ActiveState.Streaming == nil) {
 		wsName := store.ActiveWorkspaceName()
@@ -1853,7 +1887,7 @@ func (tv *ThreadViewModel) buildMainCacheKey(store *Store, pal *theme.Palette, f
 	if isRunning {
 		spinFrame = SpinnerFrame(now, tv.disableSpinner)
 	}
-	return mainPaneCacheKey{
+	key := mainPaneCacheKey{
 		width:           tv.width,
 		height:          tv.height,
 		layout:          layout,
@@ -1922,6 +1956,13 @@ func (tv *ThreadViewModel) buildMainCacheKey(store *Store, pal *theme.Palette, f
 		stoppedAtUnix:   store.StoppedAt.UnixMilli(),
 		subagentsRev:    store.subagentsRev,
 	}
+	if !key.threadID.Valid() {
+		key.introRev = store.IntroRev
+		key.introConnected = store.Connected
+		key.introThreads = len(store.Threads)
+		key.introMinute = introAgeMinute(store, now)
+	}
+	return key
 }
 
 // FrameRev returns a monotonic counter bumped whenever renderedLines actually changed.
@@ -1949,7 +1990,7 @@ func (tv *ThreadViewModel) ViewBodyLines(store *Store, pal *theme.Palette, focus
 	tv.slashPopupEndY = -1
 	tv.slashPopupIDs = nil
 
-	tv.SyncTranscript(store, pal)
+	tv.SyncTranscript(store, pal, now)
 
 	vpH := tv.vpHeight
 	lines := make([]string, 0, bodyH)
@@ -2101,9 +2142,21 @@ func (tv *ThreadViewModel) HandleClick(localX, y int, store *Store) tea.Cmd {
 			return func() tea.Msg { return OpenURLLinkMsg{URL: target.url} }
 		}
 	}
-	// 4. Transcript-internal interactive rows: subagent cards, code-block copy rules & burst/thought toggles.
+	// 4. Transcript-internal interactive rows: startup links, subagent cards, code-block copy rules & burst/thought toggles.
 	if y >= tv.vpStartY && y < tv.vpStartY+tv.vpHeight {
 		row := y - tv.vpStartY
+		for _, ih := range tv.introHits {
+			if row == ih.row && localX >= ih.startX && localX < ih.endX {
+				if ih.threadID.Valid() {
+					tid := ih.threadID
+					return func() tea.Msg { return SwitchThreadMsg{ThreadID: tid} }
+				}
+				if ih.action != "" {
+					act := ih.action
+					return func() tea.Msg { return RunPaletteActionMsg{ActionID: act} }
+				}
+			}
+		}
 		if row >= 0 && row < len(tv.vp.visibleCardOpenLog) && tv.vp.visibleCardOpenLog[row].Valid() {
 			wid := tv.vp.visibleCardOpenLog[row]
 			return func() tea.Msg { return OpenAgentLogMsg{WorkerID: wid} }
@@ -2238,9 +2291,9 @@ func (tv *ThreadViewModel) RenderHeaderBand(store *Store, pal *theme.Palette, la
 	var lines []string
 	switch layout {
 	case LayoutNarrow:
-		lines = tv.renderNarrowStripAt(store, pal, totalW, &hits)
+		lines = tv.renderNarrowStripAt(store, pal, totalW, brandLeft, &hits)
 	case LayoutTiny:
-		lines = []string{tv.renderTinyHeaderAt(store, pal, totalW)}
+		lines = []string{tv.renderTinyHeaderAt(store, pal, totalW, brandLeft)}
 	default:
 		rightW := max(1, totalW-railW-1)
 		rightSeg := tv.renderWideHeaderAt(store, pal, rightW, railW+1, &hits)
@@ -2358,7 +2411,7 @@ func formatHeaderBreadcrumb(ws, title, branch string, room int, pal *theme.Palet
 	return out
 }
 
-func (tv *ThreadViewModel) renderNarrowStripAt(store *Store, pal *theme.Palette, totalW int, hits *[]hitRegion) []string {
+func (tv *ThreadViewModel) renderNarrowStripAt(store *Store, pal *theme.Palette, totalW int, wave string, hits *[]hitRegion) []string {
 	st := pal.V2()
 	ws := store.ActiveWorkspaceName()
 	title := store.ActiveThreadTitle()
@@ -2370,6 +2423,9 @@ func (tv *ThreadViewModel) renderNarrowStripAt(store *Store, pal *theme.Palette,
 		dot = pal.Ink(theme.RoleAccent, "●")
 	}
 	leftCell := "  " + st.BrandBadge.Render("HUSH") + " " + dot + "  "
+	if wave != "" {
+		leftCell += wave + "  "
+	}
 	leftCellW := text.Width(leftCell)
 	remW := max(1, totalW-leftCellW)
 
@@ -2434,7 +2490,7 @@ func (tv *ThreadViewModel) renderNarrowStripAt(store *Store, pal *theme.Palette,
 	return []string{line1, line2}
 }
 
-func (tv *ThreadViewModel) renderTinyHeaderAt(store *Store, pal *theme.Palette, totalW int) string {
+func (tv *ThreadViewModel) renderTinyHeaderAt(store *Store, pal *theme.Palette, totalW int, wave string) string {
 	st := pal.V2()
 	ws := store.ActiveWorkspaceName()
 	title := store.ActiveThreadTitle()
@@ -2445,6 +2501,9 @@ func (tv *ThreadViewModel) renderTinyHeaderAt(store *Store, pal *theme.Palette, 
 	right := ""
 	if counts := renderAttentionCountsInline(store, pal); counts != "" {
 		right = counts + " "
+	}
+	if wave != "" {
+		right = wave + " " + right
 	}
 	leftRoom := max(4, totalW-text.Width(right)-2)
 	return pal.PaintChrome(joinLeftRight(" "+st.HeaderTitle.Render(text.Truncate(crumb, leftRoom)), right, totalW))

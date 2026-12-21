@@ -557,8 +557,8 @@ func TestProgressiveDirectoryLoad(t *testing.T) {
 		workspaces: []*sdk.ThreadWorkspace{{ID: "ws-0", Name: "ws-0"}},
 		nextCursor: "cur-2",
 	})
-	if len(m.store.Workspaces) != 1 || m.store.ActiveThreadID != "1" {
-		t.Fatalf("expected page 1 to populate workspace and activate thread 1, got ws=%d active=%q", len(m.store.Workspaces), m.store.ActiveThreadID)
+	if len(m.store.Workspaces) != 1 || m.store.ActiveThreadID.Valid() || m.store.FocusedWorkspaceID != "ws-0" {
+		t.Fatalf("expected page 1 to populate launch workspace without auto-selecting a thread, got ws=%d active=%q focused=%q", len(m.store.Workspaces), m.store.ActiveThreadID, m.store.FocusedWorkspaceID)
 	}
 	// Page 2 arrives -> appends without losing page 1.
 	m.Update(dirLoadedMsg{
@@ -604,7 +604,7 @@ func TestDirectoryIndexRetry(t *testing.T) {
 		if !slices.Contains(m.dirWatchID, sdk.ID("9")) {
 			t.Fatal("partial directory not watched")
 		}
-		want := sdk.ID("7")
+		var want sdk.ID // startup stays on the intro until an explicit selection
 		if explicit {
 			want = "9"
 			m.Update(tea.PasteMsg{Content: "startup draft"})

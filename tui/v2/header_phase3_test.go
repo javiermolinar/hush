@@ -188,7 +188,7 @@ func TestPhase3HeaderStatusFooterAndTitle(t *testing.T) {
 func TestAttentionNotificationOnceInEitherWatchOrder(t *testing.T) {
 	t.Setenv("TERM_PROGRAM", "test")
 	for _, snapshotFirst := range []bool{false, true} {
-		m, fb := newGoldenFixtureModel(t, Options{NotifyOnAttention: true})
+		m, fb := newGoldenFixtureModel(t, Options{NotifyOnAttention: true, ReducedMotion: true})
 		t.Cleanup(m.Close)
 		m.Update(tea.BlurMsg{})
 		// No follow-on poll commands: only OSC 9 should be emitted.

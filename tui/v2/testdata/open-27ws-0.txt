@@ -1,9 +1,9 @@
    HUSH          ● up 18m │ New thread · hush                                                                                 ctx ▰▰▱▱▱ 31% 
  ▾ WORKSPACES          27 │                                                                                                                 
- ▾ hush ·               + │  Start a conversation in hush or press Tab to open the rail.                                                    
-   ◐ code look         5m │                                                                                                                 
+ ▾ hush ·               + │  sessions    135 listed                                                                                         
+   ◐ code look         5m │  context     ▰▰▰▰▱▱▱▱▱▱▱▱ 62k of 200k                                                                           
    ✓ hush hist 1          │                                                                                                                 
-   ✓ hush hist 2          │                                                                                                                 
+   ✓ hush hist 2          │  Start a conversation in hush or press Tab to open the rail.                                                    
    ✓ hush hist 3          │                                                                                                                 
    ✓ hush hist 4          │                                                                                                                 
  ▸ tempo ·                │                                                                                                                 

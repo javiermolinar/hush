@@ -3,6 +3,8 @@ import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import type { AgentState } from "@earendil-works/pi-durable";
 import type { NativeHost } from "../../server/src/durable.js";
 import { planThinkingLevels, type PlanThinking } from "../../server/src/plan.js";
+import { catalogAvailability } from "./model-catalog.js";
+import { bestModelMatch, modelWords } from "./model-search.js";
 
 type ModelRef = NonNullable<AgentState["model"]>;
 type Installed = { provider: string; id: string; name?: string };
@@ -46,21 +48,51 @@ function distance(a: string, b: string) {
   return row[b.length]!;
 }
 
+const refOf = (model: Installed): ModelRef => ({ provider: model.provider, modelId: model.id });
+const sortedWords = (tokens: readonly string[]) => [...tokens].sort().join(" ");
+
+function fuzzyScore(term: string, terms: readonly string[], sortedTerm: string, candidate: string) {
+  const low = candidate.trim().toLowerCase();
+  if (!term || !low) return Number.POSITIVE_INFINITY;
+  if (low.includes(term) || term.includes(low)) return 0;
+  const tokens = modelWords(low);
+  if (!tokens.length) return Number.POSITIVE_INFINITY;
+  let best = distance(term, low);
+  if (sortedTerm) {
+    best = Math.min(best, distance(sortedTerm, sortedWords(tokens)));
+    if (terms.length >= 2 && tokens.length > terms.length) {
+      best = Math.min(best, distance(sortedTerm, sortedWords(tokens.slice(tokens.length - terms.length))));
+    }
+  }
+  return best;
+}
+
 // Only close matches, never the whole catalog, so an unknown name stays a
 // short correction instead of a prompt-sized list.
-function closeMatches(text: string, installed: readonly Installed[]) {
-  const term = text.toLowerCase();
-  return installed.map(model => {
-    const name = model.name?.trim().toLowerCase() ?? "", id = model.id.toLowerCase();
-    const contained = id.includes(term) || name !== "" && (name.includes(term) || term.includes(name));
-    return { model, score: contained ? 0 : Math.min(distance(term, name), distance(term, id)) };
-  }).filter(({ score }) => score <= Math.max(2, Math.floor(term.length / 3)))
-    .sort((a, b) => a.score - b.score).slice(0, 3)
-    .map(({ model }) => named({ provider: model.provider, modelId: model.id }, model.name));
+function rankCloseMatches(query: string, terms: readonly string[], pool: readonly Installed[]) {
+  if (!query) return [];
+  const sortedTerm = sortedWords(terms);
+  const threshold = Math.max(2, Math.floor(query.length / 3));
+  return pool.map(model => {
+    const tokenMatch = bestModelMatch(model.id, model.name, query, terms);
+    const score = tokenMatch ? 0 : Math.min(
+      fuzzyScore(query, terms, sortedTerm, model.id),
+      fuzzyScore(query, terms, sortedTerm, model.name ?? ""),
+    );
+    return { model, score, idTokens: modelWords(model.id.toLowerCase()).length };
+  }).filter(({ score }) => score <= threshold)
+    .sort((a, b) => a.score - b.score || a.idTokens - b.idTokens);
 }
 
 function installedModels(models: Models): Installed[] {
-  return models.getModels().map(model => ({ provider: model.provider, id: model.id, ...(model.name ? { name: model.name } : {}) }));
+  const seen = new Set<string>(), list: Installed[] = [];
+  for (const model of models.getModels()) {
+    const key = `${model.provider}/${model.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    list.push({ provider: model.provider, id: model.id, ...(model.name ? { name: model.name } : {}) });
+  }
+  return list;
 }
 
 function find(installed: readonly Installed[], text: string) {
@@ -69,12 +101,12 @@ function find(installed: readonly Installed[], text: string) {
     model.id.toLowerCase() === lower || model.name?.trim().toLowerCase() === lower);
 }
 
-// true/false is a definitive answer; undefined means the check itself failed,
-// which must not be mistaken for "not signed in".
-async function signedIn(models: Models, provider: string, signal: AbortSignal): Promise<boolean | undefined> {
-  const budget = AbortSignal.any([signal, AbortSignal.timeout(2_000)]);
-  try { return !!(await models.checkAuth(provider, { signal: budget })); }
-  catch { signal.throwIfAborted(); return undefined; }
+function formatRefs(items: readonly Installed[]) {
+  return items.slice(0, 3).map(model => refText(refOf(model))).join(", ");
+}
+
+function formatNamed(items: readonly Installed[]) {
+  return items.slice(0, 3).map(model => named(refOf(model), model.name)).join(", ");
 }
 
 async function match(text: string, models: Models, signal: AbortSignal): Promise<{ model: ModelRef } | { error: string }> {
@@ -82,27 +114,71 @@ async function match(text: string, models: Models, signal: AbortSignal): Promise
   const slash = text.indexOf("/");
   if (slash > 0) {
     const exact = find(installed, text).find(model => model.provider === text.slice(0, slash) && model.id === text.slice(slash + 1));
-    if (exact) return { model: { provider: exact.provider, modelId: exact.id } };
+    if (exact) return { model: refOf(exact) };
   }
-  const candidates = [...new Map(find(installed, text).map(model => [`${model.provider}/${model.id}`, model])).values()];
-  if (candidates.length === 1) return { model: { provider: candidates[0]!.provider, modelId: candidates[0]!.id } };
-  if (candidates.length > 1) {
-    const usable: Installed[] = [], unchecked: string[] = [];
-    for (const candidate of candidates) {
-      const state = await signedIn(models, candidate.provider, signal);
-      if (state === true) usable.push(candidate);
-      else if (state === undefined) unchecked.push(candidate.provider);
+  const literal = text.toLowerCase();
+  const prefix = slash > 0 ? literal.slice(0, slash) : undefined;
+  const scope = prefix && models.getProviders().some(p => p.id.toLowerCase() === prefix) ? prefix : undefined;
+  const query = scope !== undefined ? literal.slice(slash + 1).trim() : literal;
+  const terms = modelWords(query);
+  const availability = catalogAvailability(models, signal);
+  const partition = async (items: readonly Installed[]) => {
+    const checked = await Promise.all(items.map(async model => ({ model, reason: await availability(model.provider) })));
+    signal.throwIfAborted();
+    const usable: Installed[] = [], unchecked: Installed[] = [], unavailable: Installed[] = [];
+    for (const { model, reason } of checked) {
+      if (reason === null) usable.push(model);
+      else if (reason === "availability_unknown") unchecked.push(model);
+      else unavailable.push(model);
     }
-    if (usable.length === 1) return { model: { provider: usable[0]!.provider, modelId: usable[0]!.id } };
-    if (!usable.length && unchecked.length) {
-      return { error: `Could not check the credentials for ${[...new Set(unchecked)].join(", ")}. ` +
+    return { usable, unchecked, unavailable };
+  };
+  const resolveCandidates = async (items: readonly Installed[], fallbackSingle?: Installed) => {
+    const { usable, unchecked } = await partition(items);
+    if (usable.length === 1) return { model: refOf(usable[0]!) };
+    if (usable.length > 1) {
+      return { error: `Model "${text}" is ambiguous. Use a provider/modelId: ${formatRefs(usable)}.` };
+    }
+    if (fallbackSingle) return { model: refOf(fallbackSingle) };
+    if (unchecked.length) {
+      const providers = [...new Set(unchecked.map(model => model.provider))];
+      return { error: `Could not check the credentials for ${providers.join(", ")}. ` +
         `Try again, or name the model as provider/modelId.` };
     }
-    return { error: `Model "${text}" is ambiguous. Use a provider/modelId: ` +
-      `${candidates.slice(0, 3).map(model => refText({ provider: model.provider, modelId: model.id })).join(", ")}.` };
+    return { error: `No signed-in provider has credentials for "${text}" (installed on: ${formatRefs(items)}). ` +
+      `Check credentials on the backend host or choose another model.` };
+  };
+
+  const candidates = [...new Map(find(installed, text).map(model => [`${model.provider}/${model.id}`, model])).values()];
+  let unsignedExact: Installed | undefined;
+  if (candidates.length === 1) {
+    const only = candidates[0]!;
+    if (scope !== undefined || await availability(only.provider) !== "credentials_required") {
+      signal.throwIfAborted();
+      return { model: refOf(only) };
+    }
+    signal.throwIfAborted();
+    unsignedExact = only;
+  } else if (candidates.length > 1) {
+    return resolveCandidates(candidates);
   }
-  const near = closeMatches(text, installed);
-  return { error: `Unknown model "${text}"${near.length ? `. Close matches: ${near.join(", ")}` : ""}.` };
+
+  const pool = scope !== undefined ? installed.filter(model => model.provider.toLowerCase() === scope) : installed;
+  const suffixMatches = query ? pool.flatMap(model => {
+    const hit = bestModelMatch(model.id, model.name, query, terms);
+    return hit && hit.kind !== "variant" && (terms.length >= 2 || hit.extra === 0)
+      ? [{ model, rank: hit.rank, extra: hit.extra, idTokens: modelWords(model.id.toLowerCase()).length }]
+      : [];
+  }).sort((a, b) => a.rank - b.rank || a.extra - b.extra || a.idTokens - b.idTokens).map(({ model }) => model) : [];
+  if (suffixMatches.length) return resolveCandidates(suffixMatches, unsignedExact);
+  if (unsignedExact) return { model: refOf(unsignedExact) };
+
+  const near = rankCloseMatches(query, terms, pool).map(({ model }) => model);
+  if (!near.length) return { error: `Unknown model "${text}".` };
+  const { usable, unchecked, unavailable } = await partition(near);
+  if (usable.length) return { error: `Unknown model "${text}". Close matches: ${formatNamed(usable)}.` };
+  if (unchecked.length) return { error: `Unknown model "${text}". Close matches (credentials unchecked): ${formatNamed(unchecked)}.` };
+  return { error: `Unknown model "${text}". No signed-in provider matches (unavailable without credentials: ${formatNamed(unavailable)}).` };
 }
 
 // Model selection for delegated work. An omitted model keeps the caller's

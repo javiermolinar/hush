@@ -212,6 +212,10 @@ type tickMsg struct {
 	now time.Time
 }
 
+type waveTickMsg struct {
+	gen uint64
+}
+
 type dirRefreshTickMsg struct{}
 
 type kittyResizeMsg struct{ gen uint64 }

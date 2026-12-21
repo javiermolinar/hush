@@ -1,4 +1,4 @@
-   HUSH  ●  code look · hush · ⌥ main        ctx ▰▰▱▱▱ 31% · 38.3M tok · $25.12 
+   HUSH  ●  ▅▄▃▂▄▆  code look · hush         ctx ▰▰▱▱▱ 31% · 38.3M tok · $25.12 
  ◐ Apply review simplifications to workspace trust, plan tools … 7/8  ↳ 1 agent 
  ▾ WORKSPACES           5 │simplifications touch workspace trust.               
  ▾ open                 1 │                                                     

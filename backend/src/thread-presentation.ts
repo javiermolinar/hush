@@ -147,14 +147,14 @@ export function failureDetail({ reason, detail }: RunFailure, faux: boolean): st
     if (faux && detail === "synthetic failure") return detail;
     const text = detail.slice(0, 4096);
     const status = /(?:^\s*|\b(?:HTTP|status(?: code)?)[ :]+|\()([45]\d\d)\b/i.exec(text)?.[1];
-    if (/\binsufficient[_ ]quota\b|\bquota exceeded\b|\bcredit balance is too low\b/i.test(text)) return "provider quota exhausted";
+    if (status === "402" || /\binsufficient[_ ]quota\b|\bquota exceeded\b|\bcredit balance is too low\b|\binsufficient credits\b/i.test(text)) return "provider quota exhausted";
     if (status === "429") return "rate limited (429)";
     if (/\brate[_ -]?limit|\btoo many requests\b/i.test(text)) return "provider rate limited the request";
     if (/\bcontext[_ ]length[_ ]exceeded\b|\bmaximum context length\b|\bprompt is too long\b/i.test(text)) return "model context limit exceeded";
     if (/\bno (?:api key|credentials|authentication)\b/i.test(text)) return "provider credentials not configured";
     if (status === "401" || /\binvalid[_ ]api[_ ]key\b|\bunauthorized\b/i.test(text)) return "provider authentication failed";
     if (status === "403" || /\bforbidden\b|\bpermission denied\b/i.test(text)) return "provider denied access";
-    if (/\bmodel[_ ]not[_ ]found\b/i.test(text)) return "provider could not find the model";
+    if (/\bmodel[_ ]not[_ ]found\b|\bno endpoints found\b|\bnot a valid model\b/i.test(text)) return "provider could not find the model";
     if (/\b(?:timed? ?out|timeout|ETIMEDOUT)\b/i.test(text)) return "model request timed out";
     if (/\b(?:fetch failed|connection refused|ECONNRESET|ECONNREFUSED|ENOTFOUND)\b/i.test(text)) return "could not reach the model provider";
     if (status?.startsWith("5") || /\boverloaded\b/i.test(text)) return "model provider unavailable";

@@ -129,6 +129,7 @@ func newGoldenFixtureModel(t *testing.T, opts Options) (*Model, *fakeBackend) {
 	// Advance clock 4 minutes so canvas shows "◐ 4m" and active run shows "4m 00s".
 	m.now = t0.Add(4 * time.Minute)
 	m.rail.Sync(m.store)
+	m.rail.FocusActiveThread("3")
 	return m, fb
 }
 
