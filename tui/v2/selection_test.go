@@ -1,6 +1,7 @@
 package v2
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -83,6 +84,16 @@ func TestMouseDragSelectionCopiesText(t *testing.T) {
 		t.Fatalf("notice = %q, want %q", m.store.Notice, "Copied selection")
 	}
 
+	// Status notice re-render must not clear the selection highlight on release.
+	afterRelease := m.View().Content
+	if !strings.Contains(afterRelease, closeLinkAndStyle+theme.ReverseSelection.Start+"Waiting on the reviewer"+theme.ReverseSelection.End) {
+		t.Fatalf("expected selection highlight to persist after mouse release despite notice update")
+	}
+	m.Update(tea.FocusMsg{})
+	if !m.selection.active() {
+		t.Fatal("expected selection to stay active across non-transcript updates")
+	}
+
 	// Streaming frame change clears stale screen-cell selection highlight.
 	st := *m.store.ActiveState
 	st.Streaming = &sdk.Streaming{
@@ -95,7 +106,103 @@ func TestMouseDragSelectionCopiesText(t *testing.T) {
 	}
 	m.Update(tea.FocusMsg{})
 	if m.selection.active() {
-		t.Fatal("expected transcript FrameRev change to clear stale selection highlight")
+		t.Fatal("expected transcript TranscriptRev change to clear stale selection highlight")
+	}
+}
+
+func TestMouseDragSelectionFromRailFocusAndClickableRows(t *testing.T) {
+	var copied, openedURL string
+	m, fb := newGoldenFixtureModel(t, Options{
+		CopyText: func(s string) error {
+			copied = s
+			return nil
+		},
+		OpenURL: func(_ context.Context, u string) error {
+			openedURL = u
+			return nil
+		},
+	})
+	defer m.Close()
+
+	st := fb.states["3"]
+	st.Window.Entries = append(st.Window.Entries, sdk.Entry{
+		ID: "40", ThreadID: "3", Kind: "model",
+		Messages: []sdk.Message{{
+			Role: "assistant", TimestampMS: 1700000020000,
+			Blocks: []sdk.Block{{
+				Type: "text",
+				Text: "Visit https://example.com/docs for details.",
+			}},
+		}},
+	})
+	m.store.SetActiveThread("3")
+	m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 10, State: st}, m.now)
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	_ = m.View()
+
+	findSpan := func(substr string) (y, startX, endX int) {
+		originX := m.mainPaneOriginX()
+		for row, line := range m.lastMainLines {
+			plain := ansi.Strip(line)
+			if idx := strings.Index(plain, substr); idx >= 0 {
+				s := originX + ansi.StringWidth(plain[:idx])
+				return m.lastTopH + row, s, s + ansi.StringWidth(substr) - 1
+			}
+		}
+		t.Fatalf("substring %q not found in rendered transcript", substr)
+		return 0, 0, 0
+	}
+
+	// 1. Wide mode with FocusRail: dragging in transcript switches focus and copies on the first try.
+	m.setFocus(FocusRail)
+	_ = m.View()
+	ty, sx, ex := findSpan("Waiting on the reviewer")
+	m.Update(tea.MouseClickMsg{X: sx, Y: ty, Button: tea.MouseLeft})
+	if m.Focus() != FocusComposer {
+		t.Fatalf("expected wide-mode transcript press from FocusRail to focus composer, got %v", m.Focus())
+	}
+	if !m.selection.dragging {
+		t.Fatal("expected wide-mode transcript press from FocusRail to start drag selection")
+	}
+	m.Update(tea.MouseMotionMsg{X: ex, Y: ty, Button: tea.MouseLeft})
+	m.Update(tea.MouseReleaseMsg{X: ex, Y: ty, Button: tea.MouseLeft})
+	if copied != "Waiting on the reviewer" {
+		t.Fatalf("copied from FocusRail = %q, want %q", copied, "Waiting on the reviewer")
+	}
+
+	// 2. Starting a drag on a URL link selects text without opening the link.
+	copied, openedURL = "", ""
+	ly, lsx, lex := findSpan("https://example.com/docs")
+	_, pressCmd := m.Update(tea.MouseClickMsg{X: lsx, Y: ly, Button: tea.MouseLeft})
+	drainCmds(t, m, pressCmd, 3)
+	if openedURL != "" {
+		t.Fatalf("expected mouse-down on link not to open URL immediately, got %q", openedURL)
+	}
+	m.Update(tea.MouseMotionMsg{X: lex, Y: ly, Button: tea.MouseLeft})
+	_, relCmd := m.Update(tea.MouseReleaseMsg{X: lex, Y: ly, Button: tea.MouseLeft})
+	drainCmds(t, m, relCmd, 3)
+	if openedURL != "" {
+		t.Fatalf("expected dragging across link not to open URL, got %q", openedURL)
+	}
+	if copied != "https://example.com/docs" {
+		t.Fatalf("copied link = %q, want %q", copied, "https://example.com/docs")
+	}
+
+	// 3. Stationary click on the same URL link still opens it on release.
+	_, pressCmd = m.Update(tea.MouseClickMsg{X: lsx + 2, Y: ly, Button: tea.MouseLeft})
+	_, relCmd = m.Update(tea.MouseReleaseMsg{X: lsx + 2, Y: ly, Button: tea.MouseLeft})
+	drainCmds(t, m, tea.Batch(pressCmd, relCmd), 4)
+	if openedURL != "https://example.com/docs" {
+		t.Fatalf("expected stationary click on link to open URL, got %q", openedURL)
+	}
+
+	// 4. X10 mouse release (Button: MouseNone) completes drag and copies text.
+	copied = ""
+	m.Update(tea.MouseClickMsg{X: sx, Y: ty, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: ex, Y: ty, Button: tea.MouseLeft})
+	m.Update(tea.MouseReleaseMsg{X: ex, Y: ty, Button: tea.MouseNone})
+	if copied != "Waiting on the reviewer" {
+		t.Fatalf("X10 release copied = %q, want %q", copied, "Waiting on the reviewer")
 	}
 }
 

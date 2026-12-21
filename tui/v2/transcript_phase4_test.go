@@ -102,6 +102,7 @@ func TestPhase4TranscriptFeatures(t *testing.T) {
 			t.Fatal("could not find subagent card row")
 		}
 		m.Update(tea.MouseClickMsg{X: m.railWidth() + 10, Y: cardY, Button: tea.MouseLeft})
+		m.Update(tea.MouseReleaseMsg{X: m.railWidth() + 10, Y: cardY, Button: tea.MouseLeft})
 		expPlain := ansi.Strip(m.View().Content)
 		for _, want := range []string{"▾ reviewer · opus 4.5 · ok", "click to fold", "archive.go:226", "+15 more · alt+f full report"} {
 			if !strings.Contains(expPlain, want) {
@@ -120,7 +121,8 @@ func TestPhase4TranscriptFeatures(t *testing.T) {
 		if fullY < 0 {
 			t.Fatal("could not find full report row")
 		}
-		_, openCmd := m.Update(tea.MouseClickMsg{X: m.railWidth() + 10, Y: fullY, Button: tea.MouseLeft})
+		m.Update(tea.MouseClickMsg{X: m.railWidth() + 10, Y: fullY, Button: tea.MouseLeft})
+		_, openCmd := m.Update(tea.MouseReleaseMsg{X: m.railWidth() + 10, Y: fullY, Button: tea.MouseLeft})
 		drainCmds(t, m, openCmd, 3)
 		if m.mainMode != MainAgentLog || m.agentLog.workerID != "166718" {
 			t.Fatalf("expected full report click to open AgentLog 166718, got mode=%v worker=%q", m.mainMode, m.agentLog.workerID)

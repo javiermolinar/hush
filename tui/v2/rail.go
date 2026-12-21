@@ -1599,8 +1599,15 @@ func renderBrandWave(cols int, frame uint64, reducedMotion bool, pal *theme.Pale
 	return pal.Ink(theme.RoleAccent, b.String())
 }
 
+func renderBrandActivity(cols, running int, frame uint64, reducedMotion bool, pal *theme.Palette) string {
+	if cols <= 0 || running <= 0 {
+		return ""
+	}
+	return renderBrandWave(cols, frame, reducedMotion, pal) + " " + pal.Ink(theme.RoleRunning, strconv.Itoa(running))
+}
+
 type railBrandCacheKey struct {
-	running      bool
+	runningCount int
 	waveFrame    uint64
 	width        int
 	drawer       bool
@@ -1623,7 +1630,7 @@ func (r *RailModel) RenderBrand(store *Store, pal *theme.Palette, width int, dra
 		uptimeLabel = FormatShortElapsed(now.Sub(store.StartedAt))
 	}
 	bk := railBrandCacheKey{
-		running:      store.HasRunningAgent(),
+		runningCount: store.RunningThreadCount(),
 		waveFrame:    r.waveFrame,
 		width:        width,
 		drawer:       drawer,
@@ -1661,10 +1668,11 @@ func (r *RailModel) RenderBrand(store *Store, pal *theme.Palette, width int, dra
 				right = pal.Ink(theme.RoleAccent, "●") + " " + pal.Ink(theme.RoleQuiet, "online") + " "
 			}
 		}
-		if bk.running {
-			room := width - text.Width(left) - text.Width(right) - 3
-			if cols := min(brandWaveMaxCols, room); cols >= 3 {
-				left += " " + renderBrandWave(cols, r.waveFrame, r.reducedMotion, pal)
+		if bk.runningCount > 0 {
+			countW := len(strconv.Itoa(bk.runningCount)) + 1
+			room := width - text.Width(left) - text.Width(right) - 3 - countW
+			if cols := min(brandWaveMaxCols, room); cols >= 2 {
+				left += " " + renderBrandActivity(cols, bk.runningCount, r.waveFrame, r.reducedMotion, pal)
 			}
 		}
 		line = joinLeftRight(left, right, width)
@@ -1945,6 +1953,8 @@ func (r *RailModel) renderRow(idx int, it railItem, store *Store, pal *theme.Pal
 			right = pal.Ink(theme.RoleRunning, fmt.Sprintf("%s %d", spin, liveCount)) + " "
 		} else if len(store.Subagents) > 0 {
 			right = pal.Ink(theme.RoleQuiet, strconv.Itoa(len(store.Subagents))) + " "
+		} else {
+			right = pal.Ink(theme.RoleQuiet, "none") + " "
 		}
 		left := " " + pal.Ink(theme.RoleQuiet, arrow) + " " + pal.Ink(theme.RoleSecondary, it.label)
 		row := joinLeftRight(left, right, width)

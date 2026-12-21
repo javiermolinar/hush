@@ -666,6 +666,7 @@ func (m *Model) switchThread(id sdk.ID) tea.Cmd {
 		m.threadView.RestoreDraftFor(id)
 	}
 	m.store.Notice = ""
+	m.selection = paneSelection{}
 	m.rail.Sync(m.store)
 	m.rail.FocusActiveThread(id)
 
@@ -1481,7 +1482,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.layout == LayoutNarrow {
 		defer m.applySize()
 	}
-	if m.selection.selected && m.mainMode == MainThread && m.selection.frameRev != m.threadView.FrameRev() {
+	if m.selection.selected && m.mainMode == MainThread && !m.overlay.Active() && m.selection.frameRev != m.threadView.TranscriptRev() {
 		m.selection = paneSelection{}
 	}
 
@@ -2351,7 +2352,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		mouse := msg.Mouse()
-		if mouse.Button != tea.MouseLeft {
+		if mouse.Button != tea.MouseLeft && mouse.Button != tea.MouseNone {
 			m.selection.dragging = false
 			return m, nil
 		}
@@ -2361,6 +2362,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.selection.selected = true
 			if picked := m.pickedSelection(); strings.TrimSpace(picked) != "" {
 				return m, m.copyToClipboard(picked, "", "Copied selection")
+			}
+			return m, nil
+		}
+		click := m.selection.from
+		clickRev := m.selection.frameRev
+		m.selection = paneSelection{}
+		if m.mainMode == MainThread && !m.overlay.Active() && clickRev == m.threadView.TranscriptRev() {
+			if cmd := m.threadView.HandleClick(click.x, click.y, m.store); cmd != nil {
+				return m, cmd
 			}
 		}
 		return m, nil
@@ -2394,12 +2404,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			intent := m.rail.handleClickIntent(mouse.X, bodyY, railW, m.store)
 			return m.dispatchRailIntent(intent)
 		}
+		var focusCmd tea.Cmd
 		if m.focus == FocusRail {
-			return m, m.setFocus(FocusComposer)
+			focusCmd = m.setFocus(FocusComposer)
+			if m.layout != LayoutWide {
+				return m, focusCmd
+			}
 		}
 		localX := mouse.X - m.mainPaneOriginX()
 		if localX < 0 {
-			return m, nil
+			return m, focusCmd
 		}
 		startDrag := func() {
 			if rect, ok := m.selectableRectAt(localX, bodyY); ok {
@@ -2407,7 +2421,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.selection = paneSelection{
 					from: c, to: c, dragging: true,
 					rect:     rect,
-					frameRev: m.threadView.FrameRev(),
+					frameRev: m.threadView.TranscriptRev(),
 				}
 			}
 		}
@@ -2417,12 +2431,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if cmd == nil {
 				startDrag()
 			}
-			return m, cmd
+			return m, tea.Batch(focusCmd, cmd)
 		}
 		if m.mainMode == MainPlansList {
 			var cmd tea.Cmd
 			m.plansList, cmd = m.plansList.HandleClick(bodyY, m.store)
-			return m, cmd
+			return m, tea.Batch(focusCmd, cmd)
 		}
 		if m.mainMode == MainPlan {
 			prevCursor := m.planView.stepCursor
@@ -2431,17 +2445,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if cmd == nil && m.planView.stepCursor == prevCursor {
 				startDrag()
 			}
-			return m, cmd
+			return m, tea.Batch(focusCmd, cmd)
 		}
 		if m.mainMode == MainThread {
-			if cmd := m.threadView.HandleClick(localX, bodyY, m.store); cmd != nil {
-				return m, cmd
+			if m.threadView.InSlashPopup(bodyY) {
+				return m, tea.Batch(focusCmd, m.threadView.HandleClick(localX, bodyY, m.store))
 			}
-			startDrag()
-			return m, nil
+			if _, ok := m.selectableRectAt(localX, bodyY); ok {
+				startDrag()
+				return m, focusCmd
+			}
+			return m, tea.Batch(focusCmd, m.threadView.HandleClick(localX, bodyY, m.store))
 		}
 		startDrag()
-		return m, nil
+		return m, focusCmd
 
 	// Global keyboard handling before delegating to focused child.
 	case tea.KeyPressMsg:
@@ -2803,8 +2820,10 @@ func (m *Model) renderFrame() string {
 		if m.mainMode != MainThread {
 			prefix = brand + m.palette.PaintChrome(div)
 		}
-	} else if m.focus == FocusRail && m.mainMode == MainThread && m.store.HasRunningAgent() {
-		brand = renderBrandWave(brandWaveMaxCols, m.waveFrame, m.reducedMotion, &m.palette)
+	} else if m.focus == FocusRail && m.mainMode == MainThread {
+		if running := m.store.RunningThreadCount(); running > 0 {
+			brand = renderBrandActivity(brandWaveMaxCols, running, m.waveFrame, m.reducedMotion, &m.palette)
+		}
 	}
 	var headerLines []string
 	m.headerHits = m.headerHits[:0]
@@ -2824,7 +2843,7 @@ func (m *Model) renderFrame() string {
 		headerLines = headerLines[:topH]
 	}
 	mainLines := m.renderMainBody(mainW, bodyH, m.layout, m.focus)
-	stale := m.selection.selected && m.mainMode == MainThread && m.threadView.FrameRev() != m.selection.frameRev
+	stale := m.selection.selected && m.mainMode == MainThread && !m.overlay.Active() && m.threadView.TranscriptRev() != m.selection.frameRev
 	if !stale && m.selection.active() && !(m.layout != LayoutWide && m.focus == FocusRail) {
 		mainLines = m.paintSelection(mainLines, mainW)
 	}

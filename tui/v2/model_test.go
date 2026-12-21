@@ -922,7 +922,7 @@ func TestFooterBarAndHeaderDeduplication(t *testing.T) {
 				t.Fatalf("expected composer prompt + placeholder on row %d in %s mode, got %q\nfull:\n%s", tc.h-2, tc.name, composerPromptLine, plainComposer)
 			}
 
-			wantBodyH := tc.h - 5 // Header(1) + status(1) + framedComposer(3) = 5
+			wantBodyH := tc.h - 6 // Header(1) + gap(1) + status(1) + framedComposer(3) = 6
 			if m.threadView.vpHeight != wantBodyH || m.threadView.vp.Height() != wantBodyH {
 				t.Fatalf("composer body viewport height = (%d, vp=%d), want %d", m.threadView.vpHeight, m.threadView.vp.Height(), wantBodyH)
 			}
@@ -974,13 +974,13 @@ func TestFooterBarAndHeaderDeduplication(t *testing.T) {
 		})
 	}
 
-	// Verify multi-line composer dynamically accounts for Header (1) + status (1) + 5 framed composer rows = 7.
+	// Verify multi-line composer dynamically accounts for Header (1) + gap (1) + status (1) + 5 framed composer rows = 8.
 	m.setFocus(FocusComposer)
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m.Update(tea.PasteMsg{Content: "line one\nline two\nline three"})
 	vMulti := m.View()
 	assertFrameGeometry(t, vMulti.Content, 80, 24)
-	if want := 24 - 1 - 6; m.threadView.vpHeight != want {
+	if want := 24 - 1 - 7; m.threadView.vpHeight != want {
 		t.Fatalf("multi-line composer vpHeight = %d, want %d", m.threadView.vpHeight, want)
 	}
 	multiLines := strings.Split(ansi.Strip(vMulti.Content), "\n")
@@ -990,7 +990,7 @@ func TestFooterBarAndHeaderDeduplication(t *testing.T) {
 	m.setFocus(FocusRail)
 	vMultiRail := m.View()
 	assertFrameGeometry(t, vMultiRail.Content, 80, 24)
-	if want := 24 - 1 - 6; m.threadView.vpHeight != want {
+	if want := 24 - 1 - 7; m.threadView.vpHeight != want {
 		t.Fatalf("multi-line composer + rail vpHeight = %d, want %d", m.threadView.vpHeight, want)
 	}
 }

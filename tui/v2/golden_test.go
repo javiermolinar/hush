@@ -156,12 +156,59 @@ func assertGolden(t *testing.T, name string, frame string, width, height int) {
 	}
 }
 
+func firstContentColumn(paneRow string, skipBorder bool) int {
+	col := 0
+	for _, r := range paneRow {
+		if skipBorder && col == 0 && r == '│' {
+			col++
+			continue
+		}
+		if r != ' ' {
+			return col
+		}
+		col++
+	}
+	return -1
+}
+
+// assertContentColumnAlignment verifies that header breadcrumb, transcript text,
+// and composer share the exact same first content column inside the main pane.
+func assertContentColumnAlignment(t *testing.T, label, frame string, originX int, transcriptSubstr, composerSubstr string) {
+	t.Helper()
+	lines := strings.Split(ansi.Strip(frame), "\n")
+	if len(lines) < 4 {
+		t.Fatalf("%s: frame too short (%d lines)", label, len(lines))
+	}
+	headerSeg := ansi.Cut(lines[0], originX, ansi.StringWidth(lines[0]))
+	headerCol := firstContentColumn(headerSeg, false)
+
+	transcriptCol := -1
+	composerCol := -1
+	for _, line := range lines[1:] {
+		seg := ansi.Cut(line, originX, ansi.StringWidth(line))
+		if transcriptCol < 0 && strings.Contains(seg, transcriptSubstr) {
+			transcriptCol = firstContentColumn(seg, false)
+		}
+		if composerCol < 0 && strings.Contains(seg, composerSubstr) {
+			composerCol = firstContentColumn(seg, true)
+		}
+	}
+	if headerCol < 0 || transcriptCol < 0 || composerCol < 0 {
+		t.Fatalf("%s: failed to locate rows (headerCol=%d transcriptCol=%d composerCol=%d)", label, headerCol, transcriptCol, composerCol)
+	}
+	if headerCol != transcriptCol || headerCol != composerCol {
+		t.Fatalf("%s: first content column mismatch: header=%d transcript=%d composer=%d (want all equal)", label, headerCol, transcriptCol, composerCol)
+	}
+}
+
 func TestGoldenFrames(t *testing.T) {
 	t.Run("wide", func(t *testing.T) {
 		m, _ := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "panther"})
 		defer m.Close()
 		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
-		assertGolden(t, "wide", m.View().Content, 140, 34)
+		frame := m.View().Content
+		assertGolden(t, "wide", frame, 140, 34)
+		assertContentColumnAlignment(t, "wide", frame, m.mainPaneOriginX(), "Waiting on the reviewer", "steer ›")
 	})
 
 	t.Run("folded-paste", func(t *testing.T) {
@@ -187,7 +234,9 @@ func TestGoldenFrames(t *testing.T) {
 		m.store.AgentsSectionExpanded = true
 		m.rail.Sync(m.store)
 		m.setFocus(FocusRail)
-		assertGolden(t, "wide-rail-focused", m.View().Content, 140, 34)
+		frame := m.View().Content
+		assertGolden(t, "wide-rail-focused", frame, 140, 34)
+		assertContentColumnAlignment(t, "wide-rail-focused", frame, m.mainPaneOriginX(), "Waiting on the reviewer", "steer ›")
 	})
 
 	t.Run("wide-plan-view", func(t *testing.T) {
@@ -225,7 +274,9 @@ func TestGoldenFrames(t *testing.T) {
 		m, _ := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "panther"})
 		defer m.Close()
 		m.Update(tea.WindowSizeMsg{Width: 50, Height: 20})
-		assertGolden(t, "tiny", m.View().Content, 50, 20)
+		frame := m.View().Content
+		assertGolden(t, "tiny", frame, 50, 20)
+		assertContentColumnAlignment(t, "tiny", frame, m.mainPaneOriginX(), "Waiting on the reviewer", "steer ›")
 	})
 
 	t.Run("tiny-drawer", func(t *testing.T) {
@@ -1012,17 +1063,31 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 	})
 
 	t.Run("clicking_links_code_copy_and_bursts_in_transcript", func(t *testing.T) {
+		wsDir := t.TempDir()
+		wtDir := t.TempDir()
+		for _, dir := range []string{wsDir, wtDir} {
+			target := filepath.Join(dir, "tui", "v2", "model.go")
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(target, []byte("package v2\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
 		var openedURL, openedFile, copiedCode string
 		var openedLine int
 		m, fb := newGoldenFixtureModel(t, Options{
+			CWD:      wsDir,
 			CopyText: func(s string) error { copiedCode = s; return nil },
 			OpenURL:  func(_ context.Context, u string) error { openedURL = u; return nil },
 			OpenFile: func(_ context.Context, p string, l int) error { openedFile, openedLine = p, l; return nil },
 		})
 		defer m.Close()
 
-		// Populate an entry with a web URL, workspace file link, and fenced Go code block.
+		// Populate an entry with a web URL, workspace file link, non-file identifiers, and fenced Go code block.
 		st := fb.states["3"]
+		st.Agent.CWD = wsDir
 		st.Window.Entries = []sdk.Entry{
 			{
 				ID: "40", ThreadID: "3", Kind: "model",
@@ -1030,7 +1095,7 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 					Role: "assistant", TimestampMS: 1700000020000,
 					Blocks: []sdk.Block{{
 						Type: "text",
-						Text: "See https://example.com/docs and `tui/v2/model.go:12`.\n\n```go\nfunc Hello() {}\n```",
+						Text: "See https://example.com/docs, `tui/v2/model.go:12`, `tui/v2`, `sdk.Client`, and `ext.paneControl.bind`.\n\n```go\nfunc Hello() {}\n```",
 					}},
 				}},
 			},
@@ -1052,9 +1117,15 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 			return 0, 0
 		}
 
+		clickTranscript := func(x, y int) tea.Cmd {
+			_, pressCmd := m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+			_, relCmd := m.Update(tea.MouseReleaseMsg{X: x, Y: y, Button: tea.MouseLeft})
+			return tea.Batch(pressCmd, relCmd)
+		}
+
 		// 1. Click URL -> invokes OpenURL.
 		ux, uy := findCoords("https://example.com/docs")
-		_, uCmd := m.Update(tea.MouseClickMsg{X: ux, Y: uy, Button: tea.MouseLeft})
+		uCmd := clickTranscript(ux, uy)
 		drainCmds(t, m, uCmd, 4)
 		if openedURL != "https://example.com/docs" {
 			t.Fatalf("expected OpenURL called with https://example.com/docs, got %q", openedURL)
@@ -1062,28 +1133,41 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 
 		// 2. Click workspace file link -> invokes OpenFile with path and line 12.
 		fx, fy := findCoords("tui/v2/model.go:12")
-		_, fCmd := m.Update(tea.MouseClickMsg{X: fx, Y: fy, Button: tea.MouseLeft})
+		fCmd := clickTranscript(fx, fy)
 		drainCmds(t, m, fCmd, 4)
-		if openedFile != "/work/hush/tui/v2/model.go" || openedLine != 12 {
-			t.Fatalf("expected OpenFile(/work/hush/tui/v2/model.go, 12), got (%q, %d)", openedFile, openedLine)
+		wantFile := filepath.Join(wsDir, "tui", "v2", "model.go")
+		if openedFile != wantFile || openedLine != 12 {
+			t.Fatalf("expected OpenFile(%s, 12), got (%q, %d)", wantFile, openedFile, openedLine)
+		}
+
+		// 2a. Clicking non-file identifiers (`tui/v2`, `sdk.Client`, `ext.paneControl.bind`) must not open a file.
+		openedFile, openedLine = "", 0
+		for _, ident := range []string{"sdk.Client", "ext.paneControl.bind"} {
+			ix, iy := findCoords(ident)
+			iCmd := clickTranscript(ix, iy)
+			drainCmds(t, m, iCmd, 2)
+			if openedFile != "" {
+				t.Fatalf("identifier %q unexpectedly opened file %q", ident, openedFile)
+			}
 		}
 
 		// 2b. When active thread runs in a managed worktree, file links resolve to the worktree CWD, not the shared repo root.
-		st.Agent.CWD = "/worktrees/wt-v2"
+		st.Agent.CWD = wtDir
 		m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 11, State: st}, m.now)
 		clear(m.threadView.cache)
 		m.threadView.lastRenderedSig = ""
 		_ = m.View()
 		fx2, fy2 := findCoords("tui/v2/model.go:12")
-		_, f2Cmd := m.Update(tea.MouseClickMsg{X: fx2, Y: fy2, Button: tea.MouseLeft})
+		f2Cmd := clickTranscript(fx2, fy2)
 		drainCmds(t, m, f2Cmd, 4)
-		if openedFile != "/worktrees/wt-v2/tui/v2/model.go" || openedLine != 12 {
-			t.Fatalf("expected worktree OpenFile(/worktrees/wt-v2/tui/v2/model.go, 12), got (%q, %d)", openedFile, openedLine)
+		wantWTFile := filepath.Join(wtDir, "tui", "v2", "model.go")
+		if openedFile != wantWTFile || openedLine != 12 {
+			t.Fatalf("expected worktree OpenFile(%s, 12), got (%q, %d)", wantWTFile, openedFile, openedLine)
 		}
 
 		// 3. Click first code block's "─ copy" (entry 31) and second code block's "─ copy" (entry 40).
 		cx1, cy1 := findCoords("─ copy")
-		_, c1Cmd := m.Update(tea.MouseClickMsg{X: cx1, Y: cy1, Button: tea.MouseLeft})
+		c1Cmd := clickTranscript(cx1, cy1)
 		drainCmds(t, m, c1Cmd, 4)
 		if !strings.Contains(copiedCode, "func VerifyGrant") {
 			t.Fatalf("expected entry 31 code block copied, got %q", copiedCode)
@@ -1096,7 +1180,7 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 				break
 			}
 		}
-		_, c2Cmd := m.Update(tea.MouseClickMsg{X: cx2, Y: cy2, Button: tea.MouseLeft})
+		c2Cmd := clickTranscript(cx2, cy2)
 		drainCmds(t, m, c2Cmd, 4)
 		if strings.TrimSpace(copiedCode) != "func Hello() {}" {
 			t.Fatalf("expected entry 40 code block copied, got %q", copiedCode)
@@ -1174,6 +1258,133 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 		}
 		if _, terminal := editorExecCmd(context.Background(), []string{"code"}, "/tmp/a.go", 5); terminal {
 			t.Fatal("expected GUI editor code to use terminal=false")
+		}
+	})
+}
+
+func TestPolishItems3To6(t *testing.T) {
+	t.Run("blank_row_above_status_when_transcript_overflows_and_composer_focus_styling", func(t *testing.T) {
+		m, fb := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "terminal"})
+		defer m.Close()
+		m.Update(tea.ColorProfileMsg{Profile: colorprofile.TrueColor})
+		m.Update(tea.BackgroundColorMsg{Color: theme.RGB(0x0e1116)})
+		m.Update(tea.ForegroundColorMsg{Color: theme.RGB(0xe7edf2)})
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 24})
+
+		var lines []string
+		for i := range 40 {
+			lines = append(lines, "Transcript line "+string(rune('A'+i%26)))
+		}
+		st := fb.states["3"]
+		st.Window.Entries = []sdk.Entry{{
+			ID: "90", ThreadID: "3", Kind: "model",
+			Messages: []sdk.Message{{
+				Role:   "assistant",
+				Blocks: []sdk.Block{{Type: "text", Text: strings.Join(lines, "\n\n")}},
+			}},
+		}}
+		m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 20, State: st}, m.now)
+
+		// Focused composer: accent prompt + visible cursor + blank gap row directly above status.
+		m.setFocus(FocusComposer)
+		vFocused := m.View()
+		assertFrameGeometry(t, vFocused.Content, 140, 24)
+		rawFocused := strings.Split(vFocused.Content, "\n")
+		plainFocused := strings.Split(ansi.Strip(vFocused.Content), "\n")
+		originX := m.mainPaneOriginX()
+		mainW := m.mainWidth()
+
+		statusY := 24 - m.threadView.composerOuterHeight() - 1
+		gapSeg := ansi.Cut(plainFocused[statusY-1], originX, originX+mainW)
+		if strings.TrimSpace(gapSeg) != "" {
+			t.Fatalf("expected blank row directly above status (row %d), got %q", statusY-1, gapSeg)
+		}
+		if vFocused.Cursor == nil {
+			t.Fatal("expected visible hardware cursor when composer is focused")
+		}
+		wantCursorX := originX + mainContentInset + ansi.StringWidth("steer › ")
+		if vFocused.Cursor.Position.X != wantCursorX {
+			t.Fatalf("focused cursor X = %d, want %d", vFocused.Cursor.Position.X, wantCursorX)
+		}
+		compRow := rawFocused[24-2]
+		wantAccentPrompt := m.palette.Ink(theme.RoleAccent, "steer › ")
+		if !strings.Contains(compRow, wantAccentPrompt) {
+			t.Fatalf("focused composer prompt must use RoleAccent ink, got %q", compRow)
+		}
+
+		// Unfocused composer: dimmed prompt + no hardware cursor.
+		m.setFocus(FocusRail)
+		vUnfocused := m.View()
+		assertFrameGeometry(t, vUnfocused.Content, 140, 24)
+		if vUnfocused.Cursor != nil {
+			t.Fatalf("expected nil cursor when composer is unfocused, got %+v", vUnfocused.Cursor)
+		}
+		unfocusedCompRow := strings.Split(vUnfocused.Content, "\n")[24-2]
+		wantDimPrompt := m.palette.Ink(theme.RoleQuiet, "steer › ")
+		if !strings.Contains(unfocusedCompRow, wantDimPrompt) {
+			t.Fatalf("unfocused composer prompt must dim with RoleQuiet ink, got %q", unfocusedCompRow)
+		}
+	})
+
+	t.Run("collapsed_thinking_summary_strips_markdown_emphasis", func(t *testing.T) {
+		m, fb := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "terminal"})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 24})
+
+		st := fb.states["3"]
+		st.Streaming = &sdk.Streaming{
+			Attempt: 1,
+			Blocks: []sdk.Block{{
+				Type: "thinking",
+				Text: "**Inspecting the layout**\n\nChecking *alignment* and **partial bold",
+			}},
+		}
+		m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 21, State: st}, m.now)
+		plain := ansi.Strip(m.View().Content)
+		if !strings.Contains(plain, "▸ Thinking: Inspecting the layout Checking alignment and partial bold") {
+			t.Fatalf("expected cleaned collapsed Thinking summary without markdown markers:\n%s", plain)
+		}
+		if strings.Contains(plain, "**") {
+			t.Fatalf("collapsed Thinking summary leaked literal **:\n%s", plain)
+		}
+	})
+
+	t.Run("empty_agents_shows_dim_none_and_activity_count_tracks_running_threads", func(t *testing.T) {
+		m, _ := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "terminal"})
+		defer m.Close()
+		m.Update(tea.ColorProfileMsg{Profile: colorprofile.TrueColor})
+		m.Update(tea.BackgroundColorMsg{Color: theme.RGB(0x0e1116)})
+		m.Update(tea.ForegroundColorMsg{Color: theme.RGB(0xe7edf2)})
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+
+		// Clear all subagents so AGENTS is empty -> shows dim "none".
+		m.store.ApplySubagents("3", sdk.SubagentUpdate{Workers: nil}, m.now)
+		m.rail.Sync(m.store)
+		raw := m.View().Content
+		wantDimNone := m.palette.Ink(theme.RoleQuiet, "none")
+		foundAgents := false
+		for _, line := range strings.Split(raw, "\n") {
+			if strings.Contains(ansi.Strip(line), "▸ AGENTS") {
+				foundAgents = true
+				if !strings.Contains(line, wantDimNone) {
+					t.Fatalf("expected dim RoleQuiet 'none' on empty AGENTS row, got %q", line)
+				}
+			}
+		}
+		if !foundAgents {
+			t.Fatal("AGENTS row not found")
+		}
+
+		// Open second running thread "6" -> brand activity count updates from 1 to 2.
+		row0One := strings.Split(ansi.Strip(raw), "\n")[0]
+		if !strings.Contains(ansi.Cut(row0One, 0, RailWidth), " 1 ") {
+			t.Fatalf("expected running thread count 1 next to HUSH, got %q", ansi.Cut(row0One, 0, RailWidth))
+		}
+		m.store.AddOpenThread("6")
+		m.rail.Sync(m.store)
+		row0Two := strings.Split(ansi.Strip(m.View().Content), "\n")[0]
+		if !strings.Contains(ansi.Cut(row0Two, 0, RailWidth), " 2 ") {
+			t.Fatalf("expected running thread count 2 next to HUSH, got %q", ansi.Cut(row0Two, 0, RailWidth))
 		}
 	})
 }

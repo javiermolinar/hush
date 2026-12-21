@@ -1,6 +1,8 @@
 package markdown
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -8,28 +10,66 @@ import (
 	"github.com/javiermolinar/hush/tui/internal/theme"
 )
 
+func makeTestWorkspace(t *testing.T, relFiles ...string) string {
+	t.Helper()
+	ws := t.TempDir()
+	for _, rel := range relFiles {
+		full := filepath.Join(ws, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("package test\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return ws
+}
+
 func TestMarkdownLinksOSC8AndSecurity(t *testing.T) {
-	pal := &theme.Palette{TrueColor: true}
-	pal.Refresh(theme.NamedTheme{Name: theme.TerminalName}, theme.FillOff)
-	r := Renderer{Palette: pal, Workspace: "/work/hush"}
+	ws := makeTestWorkspace(t, "tui/v2/model.go")
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Symlink(outside, filepath.Join(ws, "escape.txt"))
+
+	pal := &theme.Palette{TrueColor: true, Background: theme.RGB(0x0e1116)}
+	pal.Refresh(theme.NamedTheme{Name: theme.TerminalName}, theme.FillOn)
+	r := Renderer{Palette: pal, Workspace: ws}
 
 	src := "Visit [Hush](https://example.com/hush), bad [xss](javascript:alert(1)), and `tui/v2/model.go:12`."
-	lines := r.Render(src, 120, false)
+	lines := r.Render(src, 160, false)
 	joined := strings.Join(lines, "\n")
 
 	if !strings.Contains(joined, "\x1b]8;;https://example.com/hush\x1b\\") {
 		t.Fatalf("expected OSC 8 https link in %q", joined)
 	}
+	if !strings.Contains(joined, pal.DottedLinkInk.Start) {
+		t.Fatalf("expected dotted/Faint underline for resolved links in %q", joined)
+	}
 	if strings.Contains(joined, "javascript:") {
 		t.Fatalf("javascript: scheme must never be linked: %q", joined)
 	}
-	if !strings.Contains(joined, "\x1b]8;line=12;file:///work/hush/tui/v2/model.go\x1b\\") {
-		t.Fatalf("expected OSC 8 workspace file link in %q", joined)
+	wantFileURI := "file://" + filepath.ToSlash(filepath.Join(ws, "tui/v2/model.go"))
+	if !strings.Contains(joined, "\x1b]8;line=12;"+wantFileURI+"\x1b\\") {
+		t.Fatalf("expected OSC 8 workspace file link %q in %q", wantFileURI, joined)
 	}
-	// Traversal outside workspace must never become a file:// link.
-	escapeLines := r.Render("See [secret](../../etc/passwd) and `../outside.go`.", 120, false)
+	// Traversal outside workspace and escaping symlinks must never become file:// links.
+	escapeLines := r.Render("See [secret](../../etc/passwd), `../outside.go`, and `escape.txt`.", 160, false)
 	if strings.Contains(strings.Join(escapeLines, "\n"), "file://") {
-		t.Fatalf("path traversal outside workspace must not link: %#v", escapeLines)
+		t.Fatalf("path traversal or symlink escape must not link: %#v", escapeLines)
+	}
+	// Directories and dotted code identifiers must render as plain inline code without OSC 8 or underline.
+	identLines := r.Render("Inspect `tui/v2`, `sdk.Client`, `ext.paneControl.bind`, and `missing/file.go`.", 160, false)
+	identJoined := strings.Join(identLines, "\n")
+	if strings.Contains(identJoined, "\x1b]8;") {
+		t.Fatalf("non-resolving identifiers/directories must not emit OSC 8 links: %q", identJoined)
+	}
+	if strings.Contains(identJoined, pal.DottedLinkInk.Start) || strings.Contains(identJoined, theme.PathUnderline.Start) || strings.Contains(identJoined, theme.LinkUnderline.Start) {
+		t.Fatalf("non-resolving identifiers/directories must not be underlined: %q", identJoined)
+	}
+	if !strings.Contains(identJoined, pal.ChromeInk) {
+		t.Fatalf("expected plain inline code tint for identifiers: %q", identJoined)
 	}
 	// Nested links inside [label](url), @param, and IPv4:port must not create bogus file:// links;
 	// Wikipedia URLs ending in balanced ')' must preserve the closing paren.
@@ -40,6 +80,25 @@ func TestMarkdownLinksOSC8AndSecurity(t *testing.T) {
 	}
 	if !strings.Contains(edgeJoined, "https://en.wikipedia.org/wiki/Go_(programming_language)\x1b\\") {
 		t.Fatalf("expected balanced Wikipedia URL preserved: %q", edgeJoined)
+	}
+}
+
+func TestPlainSummaryStripsEmphasis(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"**Inspecting the layout**\n\nChecking *alignment* and `links.go`.", "Inspecting the layout Checking alignment and links.go."},
+		{"**Streaming partial bold", "Streaming partial bold"},
+		{"### Step 1: __Verify__ [docs](https://example.com) ~~old~~", "Step 1: Verify docs old"},
+	}
+	for _, tc := range cases {
+		got := PlainSummary(tc.in)
+		if got != tc.want {
+			t.Errorf("PlainSummary(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if strings.Contains(got, "**") {
+			t.Errorf("PlainSummary(%q) left literal **: %q", tc.in, got)
+		}
 	}
 }
 
@@ -56,9 +115,10 @@ func TestCodeBlockFramingAndTable(t *testing.T) {
 }
 
 func TestStreamEquivalenceAndLateRef(t *testing.T) {
+	ws := makeTestWorkspace(t, "tui/v2/model.go")
 	pal := &theme.Palette{TrueColor: true}
 	pal.Refresh(theme.NamedTheme{Name: theme.TerminalName}, theme.FillOff)
-	r := Renderer{Palette: pal, Workspace: "/work/hush"}
+	r := Renderer{Palette: pal, Workspace: ws}
 
 	doc := "## Title\n\nFirst paragraph with `tui/v2/model.go` and [link][ref].\n\n```go\nfunc main() {\n\tprintln(42)\n}\n```\n\nSecond paragraph.\n\n[ref]: https://example.org/ref\n"
 	var st Stream
@@ -77,11 +137,13 @@ func TestStreamEquivalenceAndLateRef(t *testing.T) {
 }
 
 func TestHeadingLinksAndQuietCode(t *testing.T) {
+	ws := makeTestWorkspace(t, "Foo/main.go")
 	p := &theme.Palette{TrueColor: true, Background: theme.RGB(0x101010)}
 	p.Refresh(theme.NamedTheme{}, theme.FillOn)
-	r := Renderer{Palette: p, Workspace: "/Work/Repo"}
+	r := Renderer{Palette: p, Workspace: ws}
 	heading := strings.Join(r.Render("## [Docs](https://example.net/fooBar) `Foo/main.go:12`", 100, false), "\n")
-	for _, want := range []string{"\x1b]8;;https://example.net/fooBar\x1b\\", "\x1b]8;line=12;file:///Work/Repo/Foo/main.go\x1b\\", p.AccentBoldInk.Start} {
+	wantFile := "\x1b]8;line=12;file://" + filepath.ToSlash(filepath.Join(ws, "Foo/main.go")) + "\x1b\\"
+	for _, want := range []string{"\x1b]8;;https://example.net/fooBar\x1b\\", wantFile, p.AccentBoldInk.Start} {
 		if !strings.Contains(heading, want) {
 			t.Fatalf("heading lost %q: %q", want, heading)
 		}

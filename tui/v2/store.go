@@ -1142,14 +1142,32 @@ func (s *Store) IsRunning() bool {
 	return false
 }
 
+// RunningThreadCount returns the number of currently running threads in this
+// session's active scope (`open` working set plus the active thread if it has
+// an active run or live subagent and is not already counted in `open`).
+func (s *Store) RunningThreadCount() int {
+	_, running, _ := s.AttentionCounts()
+	if s.IsRunning() || s.LiveSubagentCount() > 0 {
+		counted := false
+		if s.ActiveThreadID.Valid() {
+			for _, o := range s.OpenThreads() {
+				if o.ThreadID == s.ActiveThreadID && o.Attention == AttentionRunning {
+					counted = true
+					break
+				}
+			}
+		}
+		if !counted {
+			running++
+		}
+	}
+	return running
+}
+
 // HasRunningAgent reports whether the active thread, any of its subagents, or
 // any thread in this session's `open` working set is currently running.
 func (s *Store) HasRunningAgent() bool {
-	if s.IsRunning() || s.LiveSubagentCount() > 0 {
-		return true
-	}
-	_, running, _ := s.AttentionCounts()
-	return running > 0
+	return s.RunningThreadCount() > 0
 }
 
 func (s *Store) ActiveThreadArchived() bool {

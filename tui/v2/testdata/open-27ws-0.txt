@@ -1,4 +1,4 @@
-   HUSH          ● up 18m │ New thread · hush                                                                                 ctx ▰▰▱▱▱ 31% 
+   HUSH          ● up 18m │  New thread · hush                                                                                ctx ▰▰▱▱▱ 31% 
  ▾ WORKSPACES          27 │                                                                                                                 
  ▾ hush ·               + │  sessions    135 listed                                                                                         
    ◐ code look         5m │  context     ▰▰▰▰▱▱▱▱▱▱▱▱ 62k of 200k                                                                           
@@ -26,5 +26,5 @@
                           │                                                                                                                 
  ▸ PLANS     ◐ 2 · 9 open │                                                                                                                 
                           │╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
- ▸ AGENTS                 ││ you › Message…  ·  ? keys                                                                                     │
+ ▸ AGENTS            none ││ you › Message…  ·  ? keys                                                                                     │
                           │╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

@@ -1,4 +1,4 @@
-   HUSH  ▅▄▃▂▄▆   ● up 4m │ code look · hush · ⌥ main  ↳ 1                                               ctx ▰▰▱▱▱ 31% · 38.3M tok · $25.12 
+   HUSH  ▅▄▂▂▄ 1  ● up 4m │  code look · hush · ⌥ main  ↳ 1                                              ctx ▰▰▱▱▱ 31% · 38.3M tok · $25.12 
  ▾ WORKSPACES           5 │╭─ Diff · internal/trust/policy.go ─────────────────────────────────────────────────────────────────────  1/2  ─╮
  ▾ open                 1 ││          @@ -10,4 +10,5 @@ func NewClient() *http.Client {                                                    │
 ▎  ◐ code look         4m ││  10   10  func NewClient() *http.Client {                                                                     │

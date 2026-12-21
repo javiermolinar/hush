@@ -3,6 +3,7 @@ package markdown
 import (
 	"bytes"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -58,6 +59,71 @@ func ExtractCodeBlocks(source string) []string {
 	return out
 }
 
+// PlainSummary strips Markdown syntax (emphasis, inline code, links, headings)
+// and collapses whitespace into a single-line plain summary suitable for
+// collapsed reasoning previews. Any unclosed streaming "**" delimiters are also
+// removed so literal emphasis markers never leak into the summary.
+func PlainSummary(source string) string {
+	safe := text.SafeText(source)
+	if strings.TrimSpace(safe) == "" {
+		return ""
+	}
+	b := []byte(safe)
+	root := parser.Parser().Parse(gtext.NewReader(b))
+	var out strings.Builder
+	out.Grow(len(safe))
+	writeSep := func() {
+		if out.Len() == 0 {
+			return
+		}
+		s := out.String()
+		if s[len(s)-1] != ' ' {
+			out.WriteByte(' ')
+		}
+	}
+	var walk func(n ast.Node)
+	walk = func(n ast.Node) {
+		switch v := n.(type) {
+		case *ast.Text:
+			out.Write(v.Segment.Value(b))
+			if v.SoftLineBreak() || v.HardLineBreak() {
+				writeSep()
+			}
+			return
+		case *ast.String:
+			out.Write(v.Value)
+			return
+		case *ast.RawHTML:
+			return
+		case *ast.HTMLBlock:
+			return
+		case *table.TaskCheckBox:
+			return
+		case *ast.FencedCodeBlock, *ast.CodeBlock:
+			for i := 0; i < n.Lines().Len(); i++ {
+				seg := n.Lines().At(i)
+				writeSep()
+				out.Write(seg.Value(b))
+			}
+			writeSep()
+			return
+		}
+		isBlock := n.Type() == ast.TypeBlock && n != root
+		if isBlock {
+			writeSep()
+		}
+		for c := n.FirstChild(); c != nil; c = c.NextSibling() {
+			walk(c)
+		}
+		if isBlock {
+			writeSep()
+		}
+	}
+	walk(root)
+	summary := strings.ReplaceAll(out.String(), "**", "")
+	return strings.TrimSpace(text.OneLine(summary))
+}
+
 // Render lays out Markdown source to lines bounded by width cells.
 func (r Renderer) Render(source string, width int, quiet bool) []string {
 	lines, _ := r.RenderAnnotated(source, width, quiet)
@@ -87,10 +153,13 @@ func (r Renderer) RenderCode(source, lang string, width int, copyLabel bool) []s
 }
 
 type doc struct {
-	r     Renderer
-	src   []byte
-	quiet bool
-	codes int
+	r            Renderer
+	src          []byte
+	quiet        bool
+	codes        int
+	resolvedWS   string
+	resolvedWSOK bool
+	fileExists   map[string]bool
 }
 
 func (d *doc) ink(role theme.Role, s string) string {
@@ -259,7 +328,7 @@ func (d *doc) inline(n ast.Node, links bool) string {
 		case *ast.CodeSpan:
 			s = strings.TrimSpace(strings.ReplaceAll(d.inline(v, false), "\n", " "))
 			if links && !d.quiet && s != "" && !strings.ContainsAny(s, " \t") && (strings.ContainsRune(s, '/') || filepath.Ext(s) != "") {
-				if params, uri := fileLink(d.r.Workspace, s); uri != "" {
+				if params, uri := d.fileLink(s); uri != "" {
 					s = d.hyperlink(s, params, uri, true)
 					break
 				}
@@ -270,7 +339,7 @@ func (d *doc) inline(n ast.Node, links bool) string {
 		case *ast.Link:
 			s = d.inline(v, false)
 			if links {
-				params, uri, isPath := markdownLink(d.r.Workspace, string(v.Destination))
+				params, uri, isPath := d.markdownLink(string(v.Destination))
 				if uri != "" {
 					s = d.hyperlink(s, params, uri, isPath)
 				} else if !d.quiet {
@@ -280,7 +349,7 @@ func (d *doc) inline(n ast.Node, links bool) string {
 		case *ast.Image:
 			s = "▣ " + d.inline(v, false)
 			if links {
-				if params, uri, isPath := markdownLink(d.r.Workspace, string(v.Destination)); uri != "" {
+				if params, uri, isPath := d.markdownLink(string(v.Destination)); uri != "" {
 					s = d.hyperlink(s, params, uri, isPath)
 				}
 			}
@@ -520,13 +589,13 @@ func (d *doc) linkify(s string) string {
 			if !strings.ContainsAny(raw, "/.") {
 				continue
 			}
-			params, uri = fileLink(d.r.Workspace, raw)
+			params, uri = d.fileLink(raw)
 			isPath = uri != ""
 		default:
 			if strings.HasPrefix(match, "http://") || strings.HasPrefix(match, "https://") {
 				uri = safeURL(match)
 			} else if !ipv4Port.MatchString(match) && (i == 0 || !strings.ContainsRune(":/", rune(s[i-1]))) {
-				params, uri = fileLink(d.r.Workspace, match)
+				params, uri = d.fileLink(match)
 				isPath = uri != ""
 			}
 		}
@@ -574,10 +643,8 @@ func (d *doc) hyperlink(label, params, uri string, isPath bool) string {
 		styled = d.ink(theme.RoleLink, styled)
 		if d.r.Palette != nil && d.r.Palette.DottedLinkInk.Start != "" {
 			styled = d.r.Palette.DottedLinkInk.Paint(styled)
-		} else if isPath {
-			styled = theme.PathUnderline.Paint(styled)
 		} else {
-			styled = theme.LinkUnderline.Paint(styled)
+			styled = theme.PathUnderline.Paint(styled)
 		}
 	}
 	return oscLinkStart + params + ";" + uri + oscST + styled + oscLinkEnd
@@ -613,7 +680,38 @@ func safeURL(raw string) string {
 	return u.String()
 }
 
-func fileLink(workspace, raw string) (string, string) {
+func (d *doc) workspaceFileExists(p string) bool {
+	if d.fileExists != nil {
+		if ok, seen := d.fileExists[p]; seen {
+			return ok
+		}
+	}
+	ok := false
+	if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
+		if !d.resolvedWSOK {
+			if resolved, err := filepath.EvalSymlinks(d.r.Workspace); err == nil {
+				d.resolvedWS = resolved
+			} else {
+				d.resolvedWS = filepath.Clean(d.r.Workspace)
+			}
+			d.resolvedWSOK = true
+		}
+		if resolvedTarget, err := filepath.EvalSymlinks(p); err == nil {
+			if rel, err := filepath.Rel(d.resolvedWS, resolvedTarget); err == nil &&
+				rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				ok = true
+			}
+		}
+	}
+	if d.fileExists == nil {
+		d.fileExists = make(map[string]bool, 8)
+	}
+	d.fileExists[p] = ok
+	return ok
+}
+
+func (d *doc) fileLink(raw string) (string, string) {
+	workspace := d.r.Workspace
 	if !filepath.IsAbs(workspace) || raw == "" || hasControl(raw) || len(raw) > 4096 || strings.Contains(raw, "://") {
 		return "", ""
 	}
@@ -633,6 +731,9 @@ func fileLink(workspace, raw string) (string, string) {
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", ""
 	}
+	if !d.workspaceFileExists(p) {
+		return "", ""
+	}
 	u := (&url.URL{Scheme: "file", Path: filepath.ToSlash(p)}).String()
 	params := ""
 	if line > 0 {
@@ -641,7 +742,7 @@ func fileLink(workspace, raw string) (string, string) {
 	return params, u
 }
 
-func markdownLink(workspace, dest string) (string, string, bool) {
+func (d *doc) markdownLink(dest string) (string, string, bool) {
 	if u := safeURL(dest); u != "" {
 		return "", u, false
 	}
@@ -661,6 +762,6 @@ func markdownLink(workspace, dest string) (string, string, bool) {
 			return "", "", false
 		}
 	}
-	params, uri := fileLink(workspace, dest)
+	params, uri := d.fileLink(dest)
 	return params, uri, uri != ""
 }

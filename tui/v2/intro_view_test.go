@@ -218,7 +218,8 @@ func TestStartupIntroLiveUpdatesAndClicks(t *testing.T) {
 		t.Fatalf("expected clickable intro hit regions, got %+v", m.threadView.introHits)
 	}
 
-	_, cmd := m.Update(tea.MouseClickMsg{X: reviewX, Y: reviewRow, Button: tea.MouseLeft})
+	m.Update(tea.MouseClickMsg{X: reviewX, Y: reviewRow, Button: tea.MouseLeft})
+	_, cmd := m.Update(tea.MouseReleaseMsg{X: reviewX, Y: reviewRow, Button: tea.MouseLeft})
 	drainCmds(t, m, cmd, 3)
 	if m.Overlay() != OverlayThreadSwitcher {
 		t.Fatalf("expected OverlayThreadSwitcher after clicking '/threads to review', got %v", m.Overlay())
@@ -230,7 +231,8 @@ func TestStartupIntroLiveUpdatesAndClicks(t *testing.T) {
 	}
 
 	// Clicking an attention row switches straight to that thread.
-	_, cmd = m.Update(tea.MouseClickMsg{X: attX, Y: attRow, Button: tea.MouseLeft})
+	m.Update(tea.MouseClickMsg{X: attX, Y: attRow, Button: tea.MouseLeft})
+	_, cmd = m.Update(tea.MouseReleaseMsg{X: attX, Y: attRow, Button: tea.MouseLeft})
 	drainCmds(t, m, cmd, 3)
 	if m.store.ActiveThreadID != "3" {
 		t.Fatalf("expected clicking attention row to switch to thread 3, got %q", m.store.ActiveThreadID)
@@ -322,8 +324,8 @@ func TestBrandWaveAnimationLifecycle(t *testing.T) {
 	}
 
 	frame0 := strings.Split(ansi.Strip(m.View().Content), "\n")[0]
-	if !strings.ContainsAny(frame0, "▁▂▃▄▅▆▇█") {
-		t.Fatalf("expected wave glyphs on running brand row, got %q", frame0)
+	if !strings.ContainsAny(frame0, "▁▂▃▄▅▆▇█") || !strings.Contains(frame0, " 1 ") {
+		t.Fatalf("expected wave glyphs + running count 1 on running brand row, got %q", frame0)
 	}
 
 	// Neither a brand tick nor startup-only diagnostics change the active thread body.

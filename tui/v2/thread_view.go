@@ -258,6 +258,7 @@ type ThreadViewModel struct {
 	mainCacheKey     mainPaneCacheKey
 	mainCacheValid   bool
 	mainFrameRev     uint64
+	transcriptRev    uint64
 
 	// Exact rendered hit-boxes & last rendered lines for mouse click hit-testing.
 	hitRegions      []hitRegion
@@ -563,6 +564,11 @@ func (tv *ThreadViewModel) renderSlashPopup(pal *theme.Palette, maxRows int) []s
 	return out
 }
 
+const (
+	mainContentInset = 2
+	mainContentPad   = "  "
+)
+
 func (tv *ThreadViewModel) composerPrompt(running bool) string {
 	if running {
 		return "steer › "
@@ -603,22 +609,34 @@ func (tv *ThreadViewModel) HeaderBandHeight(store *Store, layout LayoutMode) int
 func (tv *ThreadViewModel) resizeComposer() {
 	bodyW := max(1, tv.width)
 	bodyH := max(1, tv.height)
-	borderW := 0
+	rightBorder := 0
 	if tv.composerFramed() {
-		borderW = 2 // left + right rounded border glyphs
+		rightBorder = 1 // right rounded border glyph (left border + space share mainContentInset)
 	}
-	promptW := text.Width("steer › ") + 1
-	tv.composer.resize(max(8, bodyW-promptW-borderW-1), max(1, min(6, bodyH/4)))
+	promptW := mainContentInset + text.Width("steer › ")
+	tv.composer.resize(max(8, bodyW-promptW-rightBorder-1), max(1, min(6, bodyH/4)))
 }
 
-func (tv *ThreadViewModel) resizeInternal() {
-	tv.resizeComposer()
-	// Main column owns: transcript + status line (0 when embedded in composer border, else 1) + composer box.
+func (tv *ThreadViewModel) transcriptGapRows(bodyH int) int {
 	statusRows := 1
 	if tv.statusInComposerBorder && tv.composerFramed() {
 		statusRows = 0
 	}
-	vpH := max(0, tv.height-statusRows-tv.composerOuterHeight())
+	if bodyH-statusRows-tv.composerOuterHeight() >= 2 {
+		return 1
+	}
+	return 0
+}
+
+func (tv *ThreadViewModel) resizeInternal() {
+	tv.resizeComposer()
+	// Main column owns: transcript + 1 blank gap row + status line (0 when embedded in composer border, else 1) + composer box.
+	statusRows := 1
+	if tv.statusInComposerBorder && tv.composerFramed() {
+		statusRows = 0
+	}
+	gapRows := tv.transcriptGapRows(tv.height)
+	vpH := max(0, tv.height-statusRows-gapRows-tv.composerOuterHeight())
 	tv.vpHeight = vpH
 	if tv.vp.Width() != tv.width {
 		tv.vp.SetWidth(tv.width)
@@ -870,6 +888,7 @@ func (tv *ThreadViewModel) SyncTranscript(store *Store, pal *theme.Palette, now 
 	tv.lastRenderedSig = sig
 
 	tv.renderVisibleTranscript(store, entries, pal, now)
+	tv.transcriptRev++
 }
 
 func transcriptSignature(store *Store, entryCount, width, vpHeight int, themeRev uint64, showReasoning bool, vp *transcriptViewport, now time.Time) string {
@@ -1757,8 +1776,8 @@ func (tv *ThreadViewModel) renderLiveTail(st *sdk.State, alreadyAborted bool, st
 					out = append(out, "    "+pal.Ink(theme.RoleQuiet, text.Cut(line, thoughtW)))
 				}
 			} else if len(prose) == 0 {
-				preview := text.Truncate(text.OneLine(thinking[len(thinking)-1]), max(4, bodyW-12))
-				out = append(out, "  "+pal.Ink(theme.RoleQuiet, "▸ Thinking: "+preview))
+				preview := text.Truncate(markdown.PlainSummary(thinking[len(thinking)-1]), max(4, bodyW-12))
+				out = append(out, mainContentPad+pal.Ink(theme.RoleQuiet, "▸ Thinking: "+preview))
 			}
 		} else {
 			tv.liveThinkStream = markdown.Stream{}
@@ -1968,6 +1987,14 @@ func (tv *ThreadViewModel) buildMainCacheKey(store *Store, pal *theme.Palette, f
 // FrameRev returns a monotonic counter bumped whenever renderedLines actually changed.
 func (tv *ThreadViewModel) FrameRev() uint64 { return tv.mainFrameRev }
 
+// TranscriptRev returns a monotonic counter bumped only when the transcript viewport re-renders.
+func (tv *ThreadViewModel) TranscriptRev() uint64 { return tv.transcriptRev }
+
+// InSlashPopup reports whether body-relative row y lies inside the live "/" completion popup.
+func (tv *ThreadViewModel) InSlashPopup(y int) bool {
+	return tv.slashPopupY >= 0 && y >= tv.slashPopupY && y < tv.slashPopupEndY
+}
+
 // ViewBodyLines renders Band 2's main thread column (bodyW x bodyH):
 // top-to-bottom: transcript viewport, thread status bar, and thread composer
 // box — sharing bodyW and left/right edges exactly.
@@ -2037,6 +2064,13 @@ func (tv *ThreadViewModel) ViewBodyLines(store *Store, pal *theme.Palette, focus
 					})
 				}
 			}
+		}
+	}
+
+	if gapRows := tv.transcriptGapRows(bodyH); gapRows > 0 {
+		blank := text.Spaces(bodyW)
+		for range gapRows {
+			lines = append(lines, blank)
 		}
 	}
 
@@ -2505,8 +2539,8 @@ func (tv *ThreadViewModel) renderTinyHeaderAt(store *Store, pal *theme.Palette, 
 	if wave != "" {
 		right = wave + " " + right
 	}
-	leftRoom := max(4, totalW-text.Width(right)-2)
-	return pal.PaintChrome(joinLeftRight(" "+st.HeaderTitle.Render(text.Truncate(crumb, leftRoom)), right, totalW))
+	leftRoom := max(4, totalW-text.Width(right)-mainContentInset-1)
+	return pal.PaintChrome(joinLeftRight(mainContentPad+st.HeaderTitle.Render(text.Truncate(crumb, leftRoom)), right, totalW))
 }
 
 func (tv *ThreadViewModel) renderWideHeaderAt(store *Store, pal *theme.Palette, segW, offsetX int, hits *[]hitRegion) string {
@@ -2531,7 +2565,7 @@ func (tv *ThreadViewModel) renderWideHeaderAt(store *Store, pal *theme.Palette, 
 		agentChip = pal.Ink(theme.RoleSubagent, fmt.Sprintf("↳ %d", liveAgents))
 	}
 
-	leftRoom := max(6, segW-text.Width(right)-2)
+	leftRoom := max(6, segW-text.Width(right)-mainContentInset-1)
 	baseRoom := leftRoom
 	showPlanChip, showAgentChip := false, false
 	if planChip != "" && leftRoom-text.Width(planChip)-2 >= 12 {
@@ -2543,7 +2577,7 @@ func (tv *ThreadViewModel) renderWideHeaderAt(store *Store, pal *theme.Palette, 
 		baseRoom -= text.Width(agentChip) + 2
 	}
 
-	left := " " + formatHeaderBreadcrumb(ws, title, branch, baseRoom, pal)
+	left := mainContentPad + formatHeaderBreadcrumb(ws, title, branch, baseRoom, pal)
 	if showPlanChip {
 		startX := offsetX + text.Width(left) + 2
 		left += "  " + planChip
@@ -2861,12 +2895,11 @@ func (tv *ThreadViewModel) ComposerCursor(store *Store, offsetX, bodyTopY int) *
 	if c == nil {
 		return nil
 	}
-	leftPad, topPad := 0, 0
+	topPad := 0
 	if tv.composerFramed() {
-		leftPad = 1
 		topPad = 1
 	}
-	prefixW := leftPad + text.Width(" "+tv.composerPrompt(store.IsRunning()))
+	prefixW := mainContentInset + text.Width(tv.composerPrompt(store.IsRunning()))
 	composerTopY := bodyTopY + max(0, tv.height-tv.composerOuterHeight()) + topPad
 	c.Position.X += offsetX + prefixW
 	c.Position.Y += composerTopY
@@ -2876,12 +2909,17 @@ func (tv *ThreadViewModel) ComposerCursor(store *Store, offsetX, bodyTopY int) *
 }
 
 func (tv *ThreadViewModel) renderComposerAt(store *Store, pal *theme.Palette, totalW int) []string {
-	prefix := " " + pal.Ink(theme.RoleAccent, tv.composerPrompt(store.IsRunning()))
-	padPrefix := text.Spaces(text.Width(prefix))
+	promptRole := theme.RoleAccent
+	if !tv.composerFocused {
+		promptRole = theme.RoleQuiet
+	}
+	promptStr := pal.Ink(promptRole, tv.composerPrompt(store.IsRunning()))
 	raw := tv.composer.cachedViewLines()
 	cRows := tv.composer.Height()
 
 	if !tv.composerFramed() {
+		prefix := mainContentPad + promptStr
+		padPrefix := text.Spaces(text.Width(prefix))
 		out := make([]string, 0, cRows)
 		for i := range cRows {
 			line := ""
@@ -2896,6 +2934,9 @@ func (tv *ThreadViewModel) renderComposerAt(store *Store, pal *theme.Palette, to
 		}
 		return out
 	}
+
+	prefix := strings.Repeat(" ", max(0, mainContentInset-1)) + promptStr
+	padPrefix := text.Spaces(text.Width(prefix))
 
 	var themeRev uint64
 	if pal != nil {

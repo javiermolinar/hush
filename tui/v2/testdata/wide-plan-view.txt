@@ -1,4 +1,4 @@
-   HUSH  ▅▄▃▂▄▆   ● up 4m │  RUNNING  ◐ Apply review simplifications to workspace trust, plan tools and coding tools               7/8 · r3 
+   HUSH  ▅▄▂▂▄ 1  ● up 4m │  RUNNING  ◐ Apply review simplifications to workspace trust, plan tools and coding tools               7/8 · r3 
  ▾ WORKSPACES           5 │╭─ STEPS ───────────────────────── ▰▰▰▰▰▰▰▱ ─╮ ╭─ STEP 8 · RUNNING ────────────────  reviewer · claude-opus-4  ─╮
  ▾ open                 1 ││  ✓ Audit trust prompts                     │ │ Final review pass                                              │
    ◐ code look         4m ││  ✓ Merge duplicate plan tools              │ │ Check the diff against the plan before closing.                │
