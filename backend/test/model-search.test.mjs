@@ -73,3 +73,29 @@ test("model search ranks available matches before limiting results", async t => 
   assert.equal(uncheckedCount, 1, "truncation does not hide uncertainty about a candidate");
   assert.ok(!models.some(model => model.provider === "unchecked"));
 });
+
+test("model search matches reordered tokens without substituting versions", async t => {
+  const runtime = createModels();
+  install(runtime, "azure", [{ id: "gpt-6.3-astra", name: "GPT-6.3 Astra" }]);
+  install(runtime, "openai", [
+    { id: "gpt-6.2-astra", name: "GPT-6.2 Astra" },
+    { id: "gpt-6.3-astra", name: "GPT-6.3 Astra" },
+  ]);
+  install(runtime, "openrouter", [
+    { id: "openai/gpt-6.3-astra", name: "OpenAI: GPT-6.3 Astra" },
+    { id: "openai/gpt-6.3-astra:batch", name: "OpenAI: GPT-6.3 Astra (batch)" },
+  ]);
+  runtime.checkAuth = async provider => (provider === "openai" || provider === "openrouter")
+    ? { source: "fixture", type: "api_key" } : undefined;
+
+  const found = await searchModels(runtime, "gpt astra 6.3", undefined, t.signal);
+  assert.deepEqual(found.models.map(({ provider, modelId, match, available }) => [provider, modelId, match, available]), [
+    ["openai", "gpt-6.3-astra", "suffix", true],
+    ["openrouter", "openai/gpt-6.3-astra", "suffix", true],
+    ["openrouter", "openai/gpt-6.3-astra:batch", "variant", true],
+    ["azure", "gpt-6.3-astra", "suffix", false],
+  ]);
+  assert.equal(found.availableCount, 3);
+  assert.deepEqual(await searchModels(runtime, "gpt astra 6.4", undefined, t.signal),
+    { models: [], truncated: false, availableCount: 0, uncheckedCount: 0 });
+});

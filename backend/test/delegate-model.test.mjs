@@ -320,3 +320,102 @@ test("a subagent start with unavailable credentials fails clearly", { timeout: 1
   assert.equal((await f.h.commit(async tx => (await tx.scanTasks({ conversationId: f.parent.id, kind: "hush.subagent" }, 4)).items, f.ctx)).length, 0,
     "no worker is created");
 });
+
+test("model selection resolves shorthand and reordered tokens and filters suggestions by signed-in providers", { timeout: 10_000 }, async t => {
+  const ctx = withAbortSignal(t.signal, BACKGROUND_CONTEXT);
+  const models = createModels();
+  // Register unsigned providers earlier in catalog order to verify they never
+  // hide signed-in providers in resolution, ambiguity or close matches.
+  models.setProvider(fauxProvider({ provider: "github-copilot", models: [
+    { id: "claude-opus-5.5", name: "Claude Opus 5.5", reasoning: true },
+    { id: "gpt-6.3-astra", name: "GPT-6.3 Astra", reasoning: true },
+  ] }).provider);
+  models.setProvider(fauxProvider({ provider: "openrouter", models: [
+    { id: "anthropic/claude-opus-5.5", name: "Anthropic: Claude Opus 5.5", reasoning: true },
+    { id: "anthropic/claude-opus-5.5:batch", name: "Anthropic: Claude Opus 5.5 (batch)", reasoning: true },
+    { id: "openai/gpt-6.3-astra", name: "OpenAI: GPT-6.3 Astra", reasoning: true },
+    { id: "openai/gpt-6.3-astra:batch", name: "OpenAI: GPT-6.3 Astra (batch)", reasoning: true },
+  ] }).provider);
+  models.setProvider(fauxProvider({ provider: "anthropic", models: [
+    { id: "claude-opus-5-5", name: "Claude Opus 5.5", reasoning: true },
+  ] }).provider);
+  models.setProvider(fauxProvider({ provider: "openai", models: [
+    { id: "gpt-6.3-astra", name: "GPT-6.3 Astra", reasoning: true },
+  ] }).provider);
+  models.setProvider(fauxProvider({ provider: "openai-codex", models: [
+    { id: "gpt-6.3-astra", name: "GPT-6.3 Astra", reasoning: true },
+  ] }).provider);
+
+  const signed = new Set(["anthropic", "openai"]);
+  models.checkAuth = async provider => signed.has(provider) ? { source: "fixture", type: "api_key" } : undefined;
+  const validate = async ref => { if (!signed.has(ref.provider)) throw new Error("no credentials"); };
+  const resolver = delegateModels(() => models, validate);
+  const base = { model: { provider: "anthropic", modelId: "claude-opus-5-5" }, thinking: "high" };
+  const choose = argument => resolver.choose(argument, base, "high", ctx.abortSignal);
+
+  assert.deepEqual(await choose("opus-5.5"), { model: { provider: "anthropic", modelId: "claude-opus-5-5" }, thinking: "high" });
+  assert.deepEqual(await choose("claude-opus-5.5"), { model: { provider: "anthropic", modelId: "claude-opus-5-5" }, thinking: "high" },
+    "unqualified exact ID on an unsigned provider falls through to a signed-in normalized match");
+  assert.deepEqual(await choose("gpt astra 6.3"), { model: { provider: "openai", modelId: "gpt-6.3-astra" }, thinking: "high" });
+
+  // Explicit provider/modelId never switches providers.
+  const explicitUnsigned = await choose("github-copilot/claude-opus-5.5");
+  assert.match(explicitUnsigned.error, /credentials for Claude Opus 5\.5 \(github-copilot\/claude-opus-5\.5\) are unavailable/);
+
+  // Close matches filter to signed-in providers and handle separator/word-order differences.
+  const nearOpus = await choose("opus-5.6");
+  assert.match(nearOpus.error, /Close matches: Claude Opus 5\.5 \(anthropic\/claude-opus-5-5\)/);
+  assert.doesNotMatch(nearOpus.error, /github-copilot|openrouter/);
+
+  const nearGpt = await choose("gpt astra 6.4");
+  assert.match(nearGpt.error, /Close matches: GPT-6\.3 Astra \(openai\/gpt-6\.3-astra\)/);
+  assert.doesNotMatch(nearGpt.error, /github-copilot|openrouter/);
+
+  // When multiple providers are signed in, ambiguity lists only signed-in non-variant matches.
+  signed.add("openrouter");
+  const ambigOpus = await choose("opus-5.5");
+  assert.match(ambigOpus.error, /ambiguous/);
+  assert.match(ambigOpus.error, /anthropic\/claude-opus-5-5/);
+  assert.match(ambigOpus.error, /openrouter\/anthropic\/claude-opus-5\.5/);
+  assert.doesNotMatch(ambigOpus.error, /github-copilot|:batch/);
+
+  const ambigReordered = await choose("gpt astra 6.3");
+  assert.match(ambigReordered.error, /ambiguous/);
+  assert.match(ambigReordered.error, /openai\/gpt-6\.3-astra/);
+  assert.match(ambigReordered.error, /openrouter\/openai\/gpt-6\.3-astra/);
+  assert.doesNotMatch(ambigReordered.error, /github-copilot|:batch/);
+
+  signed.add("openai-codex");
+  const ambigExact = await choose("GPT-6.3 Astra");
+  assert.match(ambigExact.error, /ambiguous/);
+  assert.match(ambigExact.error, /openai\/gpt-6\.3-astra/);
+  assert.match(ambigExact.error, /openai-codex\/gpt-6\.3-astra/);
+  assert.doesNotMatch(ambigExact.error, /github-copilot/);
+
+  // When no signed-in provider matches, errors state that clearly instead of suggesting unsigned providers.
+  signed.clear();
+  const noneSigned = await choose("opus-5.5");
+  assert.match(noneSigned.error, /No signed-in provider has credentials/);
+  const noneNear = await choose("opus-5.6");
+  assert.match(noneNear.error, /No signed-in provider matches/);
+  assert.match(noneNear.error, /unavailable without credentials/);
+});
+
+test("subagent model_error reports a sanitized diagnostic without leaking secrets", { timeout: 15_000 }, async t => {
+  const f = await fixture(t, ({ messages }) => {
+    const last = messages.findLast(m => m.role !== "system"), text = textOf(last);
+    if (text === "go") return fauxAssistantMessage(fauxToolCall("subagent", { prompt: "Fail upstream.", read_only: true }), { stopReason: "toolUse" });
+    if (text === "Fail upstream.") return fauxAssistantMessage("", { stopReason: "error", errorMessage: "HTTP 402 insufficient credits: Bearer sk-secret-token-42" });
+    if (text === subagentMergeInput) {
+      const results = messages.filter(message => message.role === "user").at(-2);
+      const merged = textOf(results);
+      assert.match(merged, /The model request failed \(provider quota exhausted\)\./);
+      assert.ok(!merged.includes("sk-secret-token-42"), "raw provider error text must not leak");
+      return fauxAssistantMessage("Handled failure.");
+    }
+    return fauxAssistantMessage("Waiting.");
+  }, async () => {});
+  const settled = await (await f.parent.submit({ type: "input", content: "go" }, f.ctx)).wait(f.ctx);
+  assert.equal(settled.status, "done");
+  assert.equal(textOf((await f.h.commit(tx => tx.entry(settled.answer), f.ctx))?.model?.[0]), "Handled failure.");
+});

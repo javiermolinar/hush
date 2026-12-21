@@ -20,6 +20,7 @@ import { bindExecutionWorkspace, delegateDirectory, requireExecutionWorkspace, r
 import { admitToolProfile, type ToolPolicy } from "./tool-policy.js";
 import { ChangePulse, WorkspaceRevisions } from "./workspace-changes.js";
 import { isParentWriter, overlapping, subagentWorkerKind } from "./subagent-writers.js";
+import { failureDetail } from "./thread-presentation.js";
 import type { WorkspaceTrust } from "./workspace-trust.js";
 import { existingWorktree } from "./worktrees.js";
 
@@ -543,8 +544,14 @@ export class Subagents implements SubagentsHost {
           if (msg?.role === "assistant" && msg.stopReason === "stop") return complete("ok");
           return complete("failed", "The subagent did not finish its answer normally.");
         }
-        if (input.status === "unanswered") return complete("failed", input.reason === "model_error" ? "The model request failed."
-          : input.reason === "turn_limit" ? "The worker reached its tool-round limit." : "The subagent ended without an answer.");
+        if (input.status === "unanswered") {
+          if (input.reason === "model_error") {
+            const failure = (await tx.doc(LiveDoc, c.child)).runFailure;
+            const detail = failure && failureDetail(failure, false);
+            return complete("failed", detail ? `The model request failed (${detail}).` : "The model request failed.");
+          }
+          return complete("failed", input.reason === "turn_limit" ? "The worker reached its tool-round limit." : "The subagent ended without an answer.");
+        }
         return unresolved();
       }, ctx),
     }, abort: (task, runtime, ctx) => runtime.commit(async tx => {
