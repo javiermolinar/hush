@@ -887,8 +887,7 @@ func (s *Store) ApplySnapshot(snap sdk.Snapshot, now time.Time) bool {
 	if s.Transcript == nil {
 		s.Transcript = sdk.NewTranscript(s.ActiveThreadID)
 	}
-	_ = s.Transcript.MergeWindow(snap)
-	s.entriesCacheValid = false
+	s.mergeTranscriptWindow(snap)
 	s.syncToolActivity()
 	if len(st.Window.Entries) > 0 {
 		first := st.Window.Entries[0].ID
@@ -992,13 +991,12 @@ func (s *Store) ApplyHistory(threadID sdk.ID, page sdk.HistoryPage) {
 		return
 	}
 	// Merge via synthetic snapshot so Transcript's dedupe and sort apply.
-	_ = s.Transcript.MergeWindow(sdk.Snapshot{
+	s.mergeTranscriptWindow(sdk.Snapshot{
 		State: sdk.State{
 			Thread: sdk.Thread{ID: threadID},
 			Window: sdk.TranscriptWindow{Entries: page.Entries},
 		},
 	})
-	s.entriesCacheValid = false
 	s.syncToolActivity()
 	first := page.Entries[0].ID
 	if s.OldestEntryID == nil || cmpIDAsc(first, *s.OldestEntryID) < 0 {
@@ -1101,6 +1099,23 @@ func (s *Store) WatchableThreadIDs() []sdk.ID {
 		}
 	}
 	return out
+}
+
+func (s *Store) mergeTranscriptWindow(snap sdk.Snapshot) {
+	if err := s.Transcript.MergeWindow(snap); err != nil {
+		return
+	}
+	rows := snap.State.Window.Entries
+	if len(rows) == 0 || !s.entriesCacheValid || s.entriesCacheTranscript != s.Transcript {
+		return
+	}
+	// MergeWindow validated ordering and immutability. Extend a sorted tail
+	// directly, but rebuild on overlap: the window may have filled a gap.
+	if n := len(s.entriesCache); n > 0 && cmpIDAsc(s.entriesCache[n-1].ID, rows[0].ID) >= 0 {
+		s.entriesCacheValid = false
+		return
+	}
+	s.entriesCache = append(s.entriesCache, rows...)
 }
 
 func (s *Store) Entries() []sdk.Entry {

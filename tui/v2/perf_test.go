@@ -469,6 +469,42 @@ func TestRailWheelScrollNotSnappedByStreamingToken(t *testing.T) {
 	}
 }
 
+func TestTranscriptCacheAcrossWindows(t *testing.T) {
+	s := NewStore("/work")
+	s.SetActiveThread("1")
+	apply := func(ids ...sdk.ID) {
+		var window sdk.TranscriptWindow
+		for _, id := range ids {
+			window.Entries = append(window.Entries, sdk.Entry{ID: id, ThreadID: "1"})
+		}
+		s.ApplySnapshot(sdk.Snapshot{State: sdk.State{Thread: sdk.Thread{ID: "1"}, Window: window}}, time.Now())
+	}
+	check := func(want ...sdk.ID) {
+		t.Helper()
+		var got []sdk.ID
+		for _, entry := range s.Entries() {
+			got = append(got, entry.ID)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("cached entries %v, want %v", got, want)
+		}
+	}
+	apply("8", "9")
+	check("8", "9")
+	apply("10", "12")
+	apply()
+	if !s.entriesCacheValid {
+		t.Fatal("append-only or empty window discarded the sorted cache")
+	}
+	check("8", "9", "10", "12")
+	apply("14", "13") // SDK rejects an unordered tail.
+	check("8", "9", "10", "12")
+	apply("10", "11", "12")
+	check("8", "9", "10", "11", "12")
+	s.ApplyHistory("1", sdk.HistoryPage{Entries: []sdk.Entry{{ID: "7", ThreadID: "1"}}})
+	check("7", "8", "9", "10", "11", "12")
+}
+
 func TestWarmThreadCacheInstantSwitch(t *testing.T) {
 	m := New(context.Background(), nil, Options{CWD: "/work/workspace-00", NoSaveTheme: true})
 	defer m.Close()
