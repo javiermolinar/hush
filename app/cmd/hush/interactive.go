@@ -126,6 +126,7 @@ func runInteractive(ctx context.Context, o headless.InteractiveOptions) error {
 		m := tuiv2.New(ctx, client, tuiv2.Options{
 			ThreadID:              o.Thread,
 			CWD:                   cwd,
+			WorkspaceLocal:        local,
 			ThemeName:             o.Theme,
 			Fills:                 tuiv2.FillMode(o.Fills),
 			ImageMode:             o.Images,

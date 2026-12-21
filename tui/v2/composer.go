@@ -75,6 +75,18 @@ func (d composerDraft) cover(start, end int) (int, int) {
 	return start, end
 }
 
+func (d composerDraft) overlapsPaste(start, end int) bool {
+	for _, p := range d.pastes {
+		if p.start >= end {
+			break
+		}
+		if p.end > start {
+			return true
+		}
+	}
+	return false
+}
+
 // expandedRange and splice take ranges on marker boundaries.
 func (d composerDraft) expandedRange(start, end int) string {
 	if len(d.pastes) == 0 {
@@ -362,6 +374,20 @@ func (c *composerEditor) insert(d composerDraft) bool {
 	c.adopt(next)
 	c.indexText(next.text)
 	c.markDirty(true)
+	return true
+}
+
+func (c *composerEditor) replaceAt(start, end int, insert string, cursorOffset int) bool {
+	c.restoreViewport()
+	old := c.draft()
+	if start < 0 || end < start || end > len(old.text) || old.overlapsPaste(start, end) {
+		return false
+	}
+	next := old.splice(start, end, composerDraft{text: insert})
+	if !next.fits() {
+		return false
+	}
+	c.setDraftAt(next, start+cursorOffset)
 	return true
 }
 

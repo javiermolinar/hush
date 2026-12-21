@@ -141,6 +141,7 @@ type mainPaneCacheKey struct {
 	composerRev     uint64
 	slashCursor     int
 	slashDismissed  bool
+	filesRev        uint64
 	archiveDock     bool
 	stagedImgCount  int
 	notice          string
@@ -233,6 +234,11 @@ type ThreadViewModel struct {
 	cardExpanded           map[cardID]bool
 	slashCursor            int
 	slashDismissed         bool
+	files                  filePicker
+	fileOwner              sdk.ID
+	fileScope              sdk.WorkspaceFileScope
+	fileWorkspacePath      string
+	fileSearchEnabled      bool
 	stagedImages           []stagedImage
 	history                []composerDraft
 	historyIdx             int
@@ -267,6 +273,9 @@ type ThreadViewModel struct {
 	slashPopupY     int
 	slashPopupEndY  int
 	slashPopupIDs   []string
+	filePopupY      int
+	filePopupEndY   int
+	filePopupPaths  []string
 	vpStartY        int
 	renderedLines   []string
 }
@@ -375,6 +384,7 @@ func (tv *ThreadViewModel) ClearComposer() {
 	tv.stagedImages = nil
 	tv.slashCursor = 0
 	tv.slashDismissed = false
+	tv.files.reset()
 	tv.historyIdx = -1
 	tv.historyScratch = composerDraft{}
 	tv.resizeInternal()
@@ -514,7 +524,16 @@ func (tv *ThreadViewModel) slashSuggestions() ([]paletteAction, bool) {
 	if !isSlashCommandToken(val) {
 		return nil, false
 	}
-	return matchSlashActions(val), true
+	matches := matchSlashActions(val)
+	if val == "/" && tv.composer.atEnd() && tv.pathRootsAvailable() {
+		idx := min(1, len(matches))
+		out := make([]paletteAction, len(matches)+1)
+		copy(out, matches[:idx])
+		out[idx] = browsePathsPaletteAction
+		copy(out[idx+1:], matches[idx:])
+		matches = out
+	}
+	return matches, true
 }
 
 func (tv *ThreadViewModel) renderSlashPopup(pal *theme.Palette, maxRows int) []string {
@@ -729,6 +748,43 @@ func (tv ThreadViewModel) Update(msg tea.Msg, store *Store, focused bool) (Threa
 		if !focused {
 			return tv, nil
 		}
+		// An armed Stop confirmation takes priority over suggestion popups.
+		if m.String() == "esc" && !tv.stopArmedAt.IsZero() {
+			if store.IsRunning() && time.Since(tv.stopArmedAt) <= stopConfirmSpan {
+				tv.stopArmedAt = time.Time{}
+				id := store.ActiveThreadID
+				return tv, func() tea.Msg { return AbortThreadMsg{ThreadID: id} }
+			}
+			tv.stopArmedAt = time.Time{}
+		}
+		// Live "@", "~", and workspace-path completion takes priority while active.
+		if _, files, open := tv.fileSuggestions(); open {
+			switch m.String() {
+			case "esc":
+				tv.files.hidden = true
+				tv.files.rev++
+				tv.stopArmedAt = time.Time{}
+				return tv, nil
+			case "up":
+				if tv.files.selected > 0 {
+					tv.files.selected--
+					tv.files.rev++
+				}
+				return tv, nil
+			case "down":
+				if tv.files.selected+1 < len(files) {
+					tv.files.selected++
+					tv.files.rev++
+				}
+				return tv, nil
+			case "tab", "enter":
+				if len(files) > 0 {
+					tv.replaceFile("")
+					return tv, nil
+				}
+				return tv, nil
+			}
+		}
 		// Live "/" slash-command completion takes priority while active.
 		if matches, open := tv.slashSuggestions(); open {
 			switch m.String() {
@@ -750,6 +806,10 @@ func (tv ThreadViewModel) Update(msg tea.Msg, store *Store, focused bool) (Threa
 			case "tab":
 				if len(matches) > 0 {
 					idx := max(0, min(tv.slashCursor, len(matches)-1))
+					if matches[idx].id == browsePathsActionID {
+						tv.openPathRoots()
+						return tv, nil
+					}
 					tv.composer.SetValue(matches[idx].slash)
 					tv.slashCursor = 0
 					tv.resizeInternal()
@@ -759,6 +819,10 @@ func (tv ThreadViewModel) Update(msg tea.Msg, store *Store, focused bool) (Threa
 				if len(matches) > 0 {
 					idx := max(0, min(tv.slashCursor, len(matches)-1))
 					id := matches[idx].id
+					if id == browsePathsActionID {
+						tv.openPathRoots()
+						return tv, nil
+					}
 					tv.ClearComposer()
 					tv.stopArmedAt = time.Time{}
 					return tv, func() tea.Msg { return RunPaletteActionMsg{ActionID: id} }
@@ -1923,6 +1987,7 @@ func (tv *ThreadViewModel) buildMainCacheKey(store *Store, pal *theme.Palette, f
 		composerRev:     tv.composer.rev,
 		slashCursor:     tv.slashCursor,
 		slashDismissed:  tv.slashDismissed,
+		filesRev:        tv.files.rev,
 		archiveDock:     tv.archiveDock,
 		stagedImgCount:  len(tv.stagedImages),
 		notice:          store.Notice,
@@ -1990,9 +2055,11 @@ func (tv *ThreadViewModel) FrameRev() uint64 { return tv.mainFrameRev }
 // TranscriptRev returns a monotonic counter bumped only when the transcript viewport re-renders.
 func (tv *ThreadViewModel) TranscriptRev() uint64 { return tv.transcriptRev }
 
-// InSlashPopup reports whether body-relative row y lies inside the live "/" completion popup.
+// InSlashPopup reports whether body-relative row y lies inside an active
+// completion popup (slash commands or file paths).
 func (tv *ThreadViewModel) InSlashPopup(y int) bool {
-	return tv.slashPopupY >= 0 && y >= tv.slashPopupY && y < tv.slashPopupEndY
+	return (tv.slashPopupY >= 0 && y >= tv.slashPopupY && y < tv.slashPopupEndY) ||
+		(tv.filePopupY >= 0 && y >= tv.filePopupY && y < tv.filePopupEndY)
 }
 
 // ViewBodyLines renders Band 2's main thread column (bodyW x bodyH):
@@ -2016,6 +2083,9 @@ func (tv *ThreadViewModel) ViewBodyLines(store *Store, pal *theme.Palette, focus
 	tv.slashPopupY = -1
 	tv.slashPopupEndY = -1
 	tv.slashPopupIDs = nil
+	tv.filePopupY = -1
+	tv.filePopupEndY = -1
+	tv.filePopupPaths = nil
 
 	tv.SyncTranscript(store, pal, now)
 
@@ -2028,14 +2098,21 @@ func (tv *ThreadViewModel) ViewBodyLines(store *Store, pal *theme.Palette, focus
 			minX: 0, maxX: bodyW - 1,
 			minY: 0, maxY: vpH - 1,
 		})
-		popup := tv.renderSlashPopup(pal, vpH)
-		if len(popup) > 0 {
+		if popup := tv.renderSlashPopup(pal, vpH); len(popup) > 0 {
 			renderedVP := make([]string, vpH)
 			copy(renderedVP, tv.vp.visibleLines)
 			renderedVP = overlayBottom(renderedVP, popup)
 			start := len(renderedVP) - len(popup)
 			tv.slashPopupY = start + 1 // skip top divider row of popup
 			tv.slashPopupEndY = len(renderedVP)
+			lines = append(lines, renderedVP...)
+		} else if popup := tv.renderFilePopup(pal, vpH); len(popup) > 0 {
+			renderedVP := make([]string, vpH)
+			copy(renderedVP, tv.vp.visibleLines)
+			renderedVP = overlayBottom(renderedVP, popup)
+			start := len(renderedVP) - len(popup)
+			tv.filePopupY = start + 1 // skip top divider row of popup
+			tv.filePopupEndY = len(renderedVP)
 			lines = append(lines, renderedVP...)
 		} else {
 			lines = append(lines, tv.vp.visibleLines[:min(vpH, len(tv.vp.visibleLines))]...)
@@ -2134,13 +2211,24 @@ func (tv *ThreadViewModel) HandleClick(localX, y int, store *Store) tea.Cmd {
 	if localX < 0 || y < 0 || y >= len(tv.renderedLines) {
 		return nil
 	}
-	// 1. Live "/" slash completion popup rows.
+	// 1. Live "/" slash and "@" file completion popup rows.
 	if tv.slashPopupY >= 0 && y >= tv.slashPopupY && y < tv.slashPopupEndY {
 		idx := y - tv.slashPopupY
 		if idx >= 0 && idx < len(tv.slashPopupIDs) {
 			id := tv.slashPopupIDs[idx]
+			if id == browsePathsActionID {
+				tv.openPathRoots()
+				return nil
+			}
 			tv.ClearComposer()
 			return func() tea.Msg { return RunPaletteActionMsg{ActionID: id} }
+		}
+		return nil
+	}
+	if tv.filePopupY >= 0 && y >= tv.filePopupY && y < tv.filePopupEndY {
+		idx := y - tv.filePopupY
+		if idx >= 0 && idx < len(tv.filePopupPaths) {
+			tv.replaceFile(tv.filePopupPaths[idx])
 		}
 		return nil
 	}

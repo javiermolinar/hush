@@ -80,6 +80,7 @@ const (
 type Options struct {
 	ThreadID                  sdk.ID
 	CWD                       string
+	WorkspaceLocal            bool
 	ThemeName                 string
 	Fills                     FillMode
 	RailKey                   string // key to move focus from empty composer to rail (default "tab")
@@ -132,9 +133,14 @@ type Model struct {
 	cKeys      ComposerKeys
 	rKeys      RailKeys
 
-	archivePending      sdk.ID
-	workspaceTrust      workspaceTrustProbe
-	catalogSearchToken  uint64
+	archivePending        sdk.ID
+	workspaceTrust        workspaceTrustProbe
+	fileScope             fileScopeLease
+	fileScopePushDisabled bool
+	fileReqCancel         context.CancelFunc
+	fileReqGen            uint64
+	fileReqTarget         sdk.WorkspaceFileTarget
+	catalogSearchToken    uint64
 	catalogSearchCancel context.CancelFunc
 	catalogSearchFailed bool
 	showHelp            bool
@@ -265,6 +271,7 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 func (m *Model) Close() {
 	m.stopAllWatches()
 	m.stopCatalogSearch()
+	m.stopFileScope()
 	if m.workspaceTrust.cancel != nil {
 		m.workspaceTrust.cancel()
 		m.workspaceTrust.cancel = nil
@@ -711,6 +718,12 @@ func (m *Model) switchThread(id sdk.ID) tea.Cmd {
 	}
 	// Switching to a thread always returns main pane to the thread view.
 	m.closeSubViews()
+	if scopeCmd := m.syncFileScope(); scopeCmd != nil {
+		cmds = append(cmds, scopeCmd)
+	}
+	if pickerCmd := m.syncFilePicker(); pickerCmd != nil {
+		cmds = append(cmds, pickerCmd)
+	}
 	if trustCmd := m.syncWorkspaceTrust(); trustCmd != nil {
 		cmds = append(cmds, trustCmd)
 	}
@@ -1550,7 +1563,7 @@ func (m *Model) jumpAdjacentWorkspace(delta int) tea.Cmd {
 		return m.switchThread(threadID)
 	}
 	m.rail.Sync(m.store)
-	return m.syncDirectoryWatch()
+	return tea.Batch(m.syncDirectoryWatch(), m.syncFileScope())
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -1627,6 +1640,22 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// Server edge events -> Store.
 	case helloMsg:
 		m.store.ApplyHello(msg.hello, msg.err)
+		return m, m.syncFileScope()
+
+	case fileScopeMsg:
+		return m, m.receiveFileScope(msg)
+
+	case fileScopeWatchMsg:
+		return m, m.receiveFileScopeWatch(msg)
+
+	case renewFileScopeMsg:
+		return m, m.receiveRenewFileScope(msg)
+
+	case nativeFilePageMsg:
+		return m, m.receiveNativeFilePage(msg)
+
+	case nativeFileSearchMsg:
+		m.receiveNativeFileSearch(msg)
 		return m, nil
 
 	case dirRetryMsg:
@@ -1677,7 +1706,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.rail.SyncPreserveScroll(m.store)
 		// Directory updates populate the rail; startup stays on the intro until
 		// the user opens a thread or submits the first prompt.
-		cmds = append(cmds, m.notifyOpenTransition(prevOpen), m.syncDirectoryWatch(), m.syncWorkspaceTrust(), m.ensureFastTick(), m.ensureWaveTick())
+		cmds = append(cmds, m.notifyOpenTransition(prevOpen), m.syncDirectoryWatch(), m.syncFileScope(), m.syncWorkspaceTrust(), m.ensureFastTick(), m.ensureWaveTick())
 		if !msg.indexing && msg.nextCursor != "" && msg.page > 0 && msg.page < 5 {
 			cmds = append(cmds, m.loadDirectoryPageCmd(msg.seq, msg.page+1, msg.nextCursor))
 		}
@@ -1741,6 +1770,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if trustCmd := m.syncWorkspaceTrust(); trustCmd != nil {
 				cmds = append(cmds, trustCmd)
 			}
+			m.syncFileContext()
 		}
 		cmds = append(cmds, nextFromChan(m.ctx, msg.token, m.threadFeed.ch,
 			func(t uint64, u sdk.StateUpdate) tea.Msg {
@@ -1789,6 +1819,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		var cmd tea.Cmd
 		m.threadView, cmd = m.threadView.Update(msg, m.store, true)
+		if fileCmd := m.syncFilePicker(); fileCmd != nil {
+			if cmd == nil {
+				return m, fileCmd
+			}
+			return m, tea.Batch(cmd, fileCmd)
+		}
 		return m, cmd
 
 	case PasteImagePathMsg:
@@ -2549,13 +2585,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.mainMode == MainThread {
 			if m.threadView.InSlashPopup(bodyY) {
-				return m, tea.Batch(focusCmd, m.threadView.HandleClick(localX, bodyY, m.store))
+				clickCmd := m.threadView.HandleClick(localX, bodyY, m.store)
+				return m, tea.Batch(focusCmd, clickCmd, m.syncFilePicker())
 			}
 			if _, ok := m.selectableRectAt(localX, bodyY); ok {
 				startDrag()
 				return m, focusCmd
 			}
-			return m, tea.Batch(focusCmd, m.threadView.HandleClick(localX, bodyY, m.store))
+			clickCmd := m.threadView.HandleClick(localX, bodyY, m.store)
+			return m, tea.Batch(focusCmd, clickCmd, m.syncFilePicker())
 		}
 		startDrag()
 		return m, focusCmd
@@ -2576,6 +2614,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if m.mainMode == MainThread && !m.threadView.ComposerEmpty() {
 				m.threadView.ClearComposer()
+				m.stopFileRequest()
 				m.store.Notice = "Draft cleared · ctrl+c again to quit"
 				m.store.NoticeRole = theme.RoleQuiet
 				return m, m.setFocus(FocusComposer)
@@ -2764,6 +2803,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var extra []tea.Cmd
 	if cmd != nil {
 		extra = append(extra, cmd)
+	}
+	if fileCmd := m.syncFilePicker(); fileCmd != nil {
+		extra = append(extra, fileCmd)
 	}
 	if hist := m.maybeLoadOlderHistory(); hist != nil {
 		extra = append(extra, hist)

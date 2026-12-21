@@ -231,6 +231,10 @@ func (m *Model) receiveWorkspaceTrust(msg workspaceTrustMsg) tea.Cmd {
 			m.plansFeedCWD = ""
 			cmds = append(cmds, m.startPlansWatch(cwd))
 		}
+		if !m.fileScope.pushed {
+			m.stopFileScope()
+		}
+		cmds = append(cmds, m.syncFileScope())
 		return tea.Batch(cmds...)
 	}
 	return nil
