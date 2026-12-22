@@ -26,7 +26,7 @@ export class FileListWorker {
 
   constructor(private readonly executable: string) {}
 
-  warm() {
+  #ensureStarted() {
     if (this.#child || this.#closed) return;
     const child = spawn(this.executable, ["--hush-internal-file-list"], { env: {}, stdio: ["pipe", "pipe", "ignore"] });
     this.#child = child;
@@ -103,7 +103,7 @@ export class FileListWorker {
   }
 
   #exchange(value: object) {
-    this.warm();
+    this.#ensureStarted();
     const child = this.#child;
     if (!child || this.#retiring || this.#closed) throw new WireError("not_found");
     const id = ++this.#lastID;

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { FileListWorker } from '../../dist/backend/src/file-list-worker.js';
+import { WorkspaceFiles } from '../../dist/backend/src/workspace-files.js';
 
 async function fixture(t, script) {
   const dir = await mkdtemp('/tmp/hush-file-worker-');
@@ -21,11 +22,24 @@ for await (const line of createInterface({ input: process.stdin })) {
   ${script}
 }
 `, { mode: 0o700 });
-  return { worker, async waitStarted() {
+  return { worker, helper, async waitStarted() {
     const deadline = AbortSignal.timeout(2000);
     while (!await access(started).then(() => true, () => false)) await delay(5, undefined, { signal: deadline });
   }, pids: async () => (await readFile(launches, 'utf8')).trim().split('\n').map(Number) };
 }
+
+test('trusted scope checks and watches do not start the file helper', async t => {
+  const { helper, pids } = await fixture(t, '');
+  const target = { cwd: process.cwd() };
+  const trust = { binding: async () => ({ path: target.cwd }), homeBinding: async () => undefined };
+  const files = new WorkspaceFiles(undefined, trust, helper);
+  const signal = AbortSignal.timeout(2000);
+  try {
+    assert.deepEqual(await files.call({ kind: 'scope', target }, signal), { workspace: true, home: false });
+    assert.equal((await files.waitScope({ target }, signal)).workspace, true);
+  } finally { await files.close(); }
+  await assert.rejects(pids(), { code: 'ENOENT' });
+});
 
 test('an abandoned search sends its ID, drains the cancel reply and keeps the helper warm', { timeout: 8000 }, async t => {
   const { worker, waitStarted, pids } = await fixture(t, `

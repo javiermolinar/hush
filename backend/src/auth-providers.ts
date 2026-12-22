@@ -7,10 +7,6 @@ export type AuthProvider = (typeof providers)[number];
 export const authProviders: readonly AuthProvider[] = providers;
 export const authProvider = (id: string) => authProviders.find(p => p.id === id);
 
-export async function registerBundledOAuthFlows() {
-  // A literal import lets esbuild include Pi's flow modules. Delay loading
-  // them until after auth removes the inherited callback bind override: some
-  // providers capture it at module initialization.
-  const { registerBunOAuthFlows } = await import("@earendil-works/pi-ai/bun-oauth");
-  registerBunOAuthFlows();
-}
+// Pi's literal dynamic imports keep every flow in the standalone bundle
+// without initializing callback servers and provider code on every start.
+export { registerLazyOAuthFlows as registerBundledOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";

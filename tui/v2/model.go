@@ -369,8 +369,14 @@ func (m *Model) Run(options ...tea.ProgramOption) error {
 }
 
 func watchTerminalSize(ctx context.Context, fd uintptr, size *atomic.Pointer[tea.WindowSizeMsg], send func(tea.Msg)) {
-	tick := time.NewTicker(250 * time.Millisecond)
+	// Bubble Tea handles SIGWINCH immediately. Poll only as a fallback for
+	// PTYs that resize silently, backing off after two stable seconds.
+	const fast = 250 * time.Millisecond
+	const stableLimit = 8
+	tick := time.NewTicker(fast)
 	defer tick.Stop()
+	stable := 0
+	var previous tea.WindowSizeMsg
 	for {
 		select {
 		case <-ctx.Done():
@@ -381,6 +387,17 @@ func watchTerminalSize(ctx context.Context, fd uintptr, size *atomic.Pointer[tea
 				continue
 			}
 			current := tea.WindowSizeMsg{Width: w, Height: h}
+			if current != previous {
+				if stable == stableLimit {
+					tick.Reset(fast)
+				}
+				previous, stable = current, 0
+			} else if stable < stableLimit {
+				stable++
+				if stable == stableLimit {
+					tick.Reset(time.Second)
+				}
+			}
 			if last := size.Load(); last == nil || *last != current {
 				send(current)
 			}
@@ -456,10 +473,9 @@ func (m *Model) needsFastTick() bool {
 	if m.store.HasAdmittedQueue() {
 		return true
 	}
-	if m.store.Connected && !m.store.StartedAt.IsZero() && m.now.After(m.store.StartedAt) && m.now.Sub(m.store.StartedAt) < time.Minute {
-		return true
-	}
-	return false
+	// Only the wide header shows uptime. A drawer shows "esc close" instead.
+	age := m.now.Sub(m.store.StartedAt)
+	return m.layout == LayoutWide && m.store.Connected && !m.store.StartedAt.IsZero() && age > 0 && age < time.Minute
 }
 
 func (m *Model) hasRunningSpinner() bool {
@@ -1884,6 +1900,11 @@ func (m *Model) jumpAdjacentWorkspace(delta int) tea.Cmd {
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	// Between minute ticks, timestamp new work and newly visible labels at
+	// the event, not at the last idle repaint.
+	if m.tickGen != 0 && !m.tickFast {
+		m.now = time.Now()
+	}
 	if m.layout == LayoutNarrow {
 		defer m.applySize()
 	}
@@ -1915,7 +1936,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		m.applySize()
-		wCmd := m.ensureWaveTick()
+		wCmd := tea.Batch(m.ensureWaveTick(), m.ensureFastTick())
 		if m.useKittyImages && len(m.store.Images) > 0 && m.store.ActiveThreadID.Valid() {
 			m.kittyResizeGen++
 			gen := m.kittyResizeGen

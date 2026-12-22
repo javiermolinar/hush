@@ -5,7 +5,8 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { npmContributors, npmPackageName } from '../../backend/npm-inputs.mjs';
+import { gunzipSync } from 'node:zlib';
+import { npmContributors, npmPackageName, primaryMetafiles } from '../../backend/npm-inputs.mjs';
 
 const [install, os] = process.argv.slice(2);
 assert.ok(install && ['linux', 'darwin'].includes(os));
@@ -45,7 +46,7 @@ const piOnly = /(?:^|\/)node_modules\/(?:@earendil-works\/pi-(?:coding-agent|tui
 assert.ok(!Object.keys(pkgs).some(path => piOnly.test(path)), 'Pi CLI dependencies present in the lockfile');
 const input = JSON.parse(read('dist/hush-backend-inputs.json'));
 assert.equal(input.npmLockSha256, lockHash, 'bundle metadata is out of sync with package-lock.json');
-for (const meta of [input.main, input.image, input.codemode]) {
+for (const meta of [...primaryMetafiles(input), input.image, input.codemode]) {
   assert.ok(!Object.keys(meta.inputs).some(path => piOnly.test(path) || path.startsWith('backend/compat/')),
     'Pi compatibility inputs present in the bundle');
 }
@@ -94,7 +95,16 @@ for (const name of ['photon', 'quickjs', 'imageWorker', 'codemodeWorker']) {
   }
 }
 assert.equal(workerSources.length, 2);
-for (const src of [bundle.toString('utf8'), ...workerSources]) {
+// Include compressed provider SDKs in the same embedded-WASM audit. Bind
+// their build metadata to the code actually present in the executable.
+const sdkHashes = new Set(Object.values(input.sdks).map(sdk => sdk.sha256));
+const sdkSources = [];
+for (const [payload] of bundle.toString('utf8').matchAll(/\bH4sI[A-Za-z0-9+/=]{120,}/g)) {
+  const bytes = gunzipSync(Buffer.from(payload, 'base64'));
+  if (sdkHashes.delete(sha(bytes))) sdkSources.push(bytes.toString('utf8'));
+}
+assert.equal(sdkHashes.size, 0, 'missing embedded provider SDK');
+for (const src of [bundle.toString('utf8'), ...workerSources, ...sdkSources]) {
   for (const [, payload] of src.matchAll(/\b(AGFzbQE[A-Za-z0-9+/=]{120,})/g)) {
     const digest = sha(Buffer.from(payload, 'base64'));
     assert.ok(!embeddedWasm.has(digest), 'lazy WASM must not be inlined');

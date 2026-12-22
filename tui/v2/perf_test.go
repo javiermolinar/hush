@@ -578,6 +578,31 @@ func TestSameIDSetAndAdaptiveTick(t *testing.T) {
 	}
 }
 
+func TestIdleUptimeTickFollowsHeaderVisibility(t *testing.T) {
+	m := New(t.Context(), nil, Options{NoSaveTheme: true})
+	defer m.Close()
+	m.store.Connected = true
+	m.store.StartedAt = time.Now().Add(-20 * time.Second)
+	for _, width := range []int{50, WideMinCols - 1} {
+		m.Update(tea.WindowSizeMsg{Width: width, Height: 24})
+		if m.needsFastTick() {
+			t.Fatalf("hidden uptime woke the ticker at width %d", width)
+		}
+	}
+	m.scheduleNextTick()
+	m.now = m.store.StartedAt.Add(time.Second)
+	before := time.Now()
+	_, cmd := m.Update(tea.WindowSizeMsg{Width: WideMinCols, Height: 24})
+	if cmd == nil || !m.tickFast || m.now.Before(before) {
+		t.Fatal("revealing uptime should refresh the clock and restart second ticks")
+	}
+	m.Update(tea.WindowSizeMsg{Width: WideMinCols - 1, Height: 24})
+	m.Update(tickMsg{gen: m.tickGen, now: time.Now()})
+	if m.tickFast {
+		t.Fatal("second ticks continued after hiding uptime")
+	}
+}
+
 func TestProgressiveDirectoryLoad(t *testing.T) {
 	m := New(context.Background(), nil, Options{CWD: "/work/ws-0", NoSaveTheme: true})
 	defer m.Close()

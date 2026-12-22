@@ -5,6 +5,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import { dirname, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import { configureValidators } from "../server/src/validators.ts";
 
 process.chdir(fileURLToPath(new URL("..", import.meta.url)));
@@ -88,6 +89,61 @@ const wasmIndex = Object.fromEntries(packedAssets.map(([name, bytes]) => {
   packOffset += bytes.length;
   return [name, entrySlice];
 }));
+// Keep Pi's model catalogs as data, not a megabyte of object literals for
+// V8 to compile and serialize into the first launch's code cache.
+const modelData = { name: "model-catalog-json", setup(builder) {
+  builder.onLoad({ filter: /[/\\]@earendil-works[/\\]pi-ai[/\\]dist[/\\]providers[/\\]data[/\\].+\.json$/ }, ({ path }) => {
+    const json = readFileSync(path, "utf8");
+    JSON.parse(json); // Reject invalid catalogs at build time, as the JSON loader would.
+    const data = gzipSync(json).toString("base64");
+    return { loader: "js", contents: `
+      import { gunzipSync } from "node:zlib";
+      export default JSON.parse(gunzipSync(Buffer.from("${data}", "base64")).toString("utf8"));
+    ` };
+  });
+} };
+// esbuild hoists external ESM imports even out of lazy OAuth and SDK modules.
+// Keep these builtins behind their first use. Requiring node:http also avoids
+// reading the lazy WebSocket getters (which initialize Undici on Node 26).
+const lazyBuiltins = { name: "lazy-builtins", setup(builder) {
+  builder.onResolve({ filter: /^node:(https?|readline)$/ }, args =>
+    args.kind === "import-statement" ? { path: args.path, namespace: "lazy-builtin" } : undefined);
+  builder.onLoad({ filter: /.*/, namespace: "lazy-builtin" }, ({ path }) =>
+    ({ contents: `module.exports = require(${JSON.stringify(path)});` }));
+} };
+// Pi loads each API with import(), but a single-file build still makes V8
+// parse all three SDKs at startup. Bundle only the exports Pi uses, and keep
+// each SDK as compressed data inside its lazy module. Neither the extracted
+// entry nor node_modules will be available when that module runs.
+const sdkExports = {
+  openai: ["default", "AzureOpenAI"],
+  "@anthropic-ai/sdk": ["default"],
+  "@google/genai": ["GoogleGenAI", "ResourceScope", "FinishReason", "FunctionCallingConfigMode", "ThinkingLevel"],
+};
+const sdks = {};
+const lazySdks = { name: "lazy-sdks", setup(builder) {
+  builder.onResolve({ filter: /^(openai|@anthropic-ai\/sdk|@google\/genai)$/ }, ({ path, resolveDir }) =>
+    ({ path, namespace: "provider-sdk", pluginData: resolveDir }));
+  builder.onLoad({ filter: /.*/, namespace: "provider-sdk" }, async ({ path, pluginData: resolveDir }) => {
+    const names = sdkExports[path];
+    // Resolve relative to Pi. Lower import() too: the CommonJS wrapper has
+    // only the launcher's require, and check() rejects non-builtin imports.
+    const sdk = check(await build({ ...common, write: false, format: "cjs", banner: {},
+      supported: { "dynamic-import": false },
+      stdin: { contents: `export { ${names.join(", ")} } from "${path}";`, resolveDir },
+    }));
+    const bytes = sdk.outputFiles[0].contents;
+    sdks[path] = { meta: sdk.metafile, sha256: createHash("sha256").update(bytes).digest("hex") };
+    const data = gzipSync(bytes).toString("base64");
+    return { contents: `
+      import { gunzipSync } from "node:zlib";
+      const mod = { exports: {} };
+      const source = gunzipSync(Buffer.from("${data}", "base64")).toString("utf8");
+      require("node:vm").compileFunction(source, ["module", "require"], { filename: "hush-sdk/${path}.js" })(mod, require);
+      ${names.map(name => name === "default" ? "export default mod.exports.default;" : `export const ${name} = mod.exports.${name};`).join("\n")}
+    ` };
+  });
+} };
 const wire = configureValidators(true);
 const validators = standaloneValidators(wire.ajv, wire.exports);
 const stem = "dist/hush-backend";
@@ -97,13 +153,13 @@ const main = check(await build({ ...common, entryPoints: ["backend/src/entry.ts"
     HUSH_WASM_INDEX: JSON.stringify(wasmIndex),
     HUSH_SYSTEM_PROMPT: JSON.stringify(readFileSync("backend/src/prompts/system.md", "utf8")),
   },
-  plugins: [...common.plugins, { name: "precompiled-wire-validators", setup(builder) {
+  plugins: [...common.plugins, modelData, lazyBuiltins, lazySdks, { name: "precompiled-wire-validators", setup(builder) {
     builder.onLoad({ filter: /[/\\]server[/\\]src[/\\]validators\.ts$/ }, ({ path }) =>
       ({ contents: validators, resolveDir: dirname(path), loader: "js" }));
   } }],
 }));
 writeFileSync(entry + ".wasm-pack", Buffer.concat(packedAssets.map(([, bytes]) => bytes)));
 writeFileSync(stem + "-inputs.json", JSON.stringify({
-  main: main.metafile, image: imageWorker.meta, codemode: codemodeWorker.meta, wasm: wasmIndex,
+  main: main.metafile, sdks, image: imageWorker.meta, codemode: codemodeWorker.meta, wasm: wasmIndex,
   npmLockSha256, quickjsWasmPath: relative(process.cwd(), quickjsSource),
 }));

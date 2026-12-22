@@ -1,6 +1,5 @@
 import type { Models } from "@earendil-works/pi-ai";
 import { declarationsEqual } from "@earendil-works/pi-ai/utils/transcript";
-import { searchCatalog } from "@earendil-works/pi-codemode/discovery";
 import { AgentDoc, defineTool, type AgentState, type Extension, type Registry } from "@earendil-works/pi-durable";
 import { McpClient, McpError, McpHttpError, McpSessionExpiredError, toLlmContent } from "@earendil-works/pi-mcp";
 import { object } from "../../server/src/wire.js";
@@ -198,7 +197,10 @@ export function workspaceMcp(servers: McpServer[], registry: Registry, policy: P
         const connection = connections.get(server) ?? open(servers.find(s => s.name === server)!);
         const tools = await connection.discover(refresh, ctx.abortSignal);
         const catalog = tools.map(t => ({ name: t.name, description: t.description, inputSchema: t.parameters }));
-        const matches = query?.trim() ? searchCatalog({ tools: catalog, namespaces: [] }, query, offset + 8) : catalog;
+        // Ranking initializes a word segmenter. Browsing and startup don't need it.
+        const matches = query?.trim()
+          ? (await import("@earendil-works/pi-codemode/discovery")).searchCatalog({ tools: catalog, namespaces: [] }, query, offset + 8)
+          : catalog;
         const page = matches.slice(offset, offset + 8);
         if (!page.length) return { output: [{ type: "text", text: "No matching MCP tools found." }] };
         const loaded = await api.commit(async tx => {

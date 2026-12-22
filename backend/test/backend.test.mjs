@@ -663,6 +663,21 @@ test("distinct --data-dir paths get independent live backends and histories", { 
   await checkHistory(clients[0], 0);
 });
 
+test("idle shutdown checks pause until the last client disconnects", { timeout: 5000 }, async t => {
+  const { config } = await layout(t, { idleMs: 200 });
+  const app = await startBackend(config);
+  t.after(() => app.close());
+  const first = await peer(t, config.socket);
+  const second = await peer(t, config.socket);
+  const wake = t.mock.method(app.harness, "wake");
+  first.connection.close();
+  await setTimeout(300);
+  assert.equal(wake.mock.callCount(), 0);
+  second.connection.close();
+  await app.closed;
+  assert.ok(wake.mock.callCount() > 0);
+});
+
 test("standalone bundle, private socket and lock, deadline outlives disconnected client then exits", { timeout: 14000 }, async t => {
   const { config, dir, privateDir } = await layout(t, { idleMs: 130 });
   const host = await boot(t, dir, config, { env: { HUSH_TEST_SECRET: fixtureToken } });

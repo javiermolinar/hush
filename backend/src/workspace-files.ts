@@ -71,10 +71,7 @@ export class WorkspaceFiles implements WorkspaceFilesHost {
         signal.throwIfAborted();
         if (generation !== this.#changes.generation) continue;
         const revision = this.#revisions.of([target, cwd, bindingStamp(workspace), bindingStamp(home)]);
-        if (revision !== after) {
-          if (workspace || home) this.#worker.warm();
-          return { revision, workspace: !!workspace, home: !!home };
-        }
+        if (revision !== after) return { revision, workspace: !!workspace, home: !!home };
         await this.#changes.wait(generation, peer);
       }
     } finally {
@@ -102,7 +99,6 @@ export class WorkspaceFiles implements WorkspaceFilesHost {
     const cwd = await this.#workspace(query.target, signal);
     if (query.kind === "scope") {
       const [workspace, home] = await this.#scope(cwd, signal);
-      if (workspace || home) this.#worker.warm();
       return { workspace: !!workspace, home: !!home };
     }
     const root = await this.#root(query.root, cwd, signal);

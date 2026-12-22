@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { sep } from "node:path";
-import { npmContributors, npmLockPath, npmPackageName } from "./npm-inputs.mjs";
+import { npmContributors, npmLockPath, npmPackageName, primaryMetafiles } from "./npm-inputs.mjs";
 
 const args = process.argv.slice(2);
 const lock = readFileSync("package-lock.json");
@@ -33,7 +33,7 @@ function printFootprint() {
   const installed = execFileSync("npm", ["ls", "--omit=dev", "--all", "--parseable"], { encoding: "utf8" }).trim().split("\n");
   const installedRuntime = new Set(installed.filter(path => path.includes(sep + "node_modules" + sep))
     .map(path => path.slice(path.indexOf(sep + "node_modules" + sep) + 1)).filter(path => packages[path] && !packages[path].dev));
-  const piEdges = Object.fromEntries(Object.entries(input.main.inputs).flatMap(([from, input]) => {
+  const piEdges = Object.fromEntries(primaryMetafiles(input).flatMap(meta => Object.entries(meta.inputs)).flatMap(([from, input]) => {
     const imports = input.imports.filter(dep => /node_modules\/@earendil-works\/pi-(coding-agent|tui)\//.test(dep.path) && npmLockPath(dep.path) !== npmLockPath(from));
     return imports.length ? [[from, imports.map(dep => dep.original ?? dep.path)]] : [];
   }));

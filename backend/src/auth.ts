@@ -194,7 +194,7 @@ export async function runAuthCommand(args: string[]) {
     delete process.env.PI_OAUTH_CALLBACK_HOST;
     delete process.env.KIMI_CODE_OAUTH_HOST;
     delete process.env.KIMI_OAUTH_HOST;
-    await registerBundledOAuthFlows();
+    registerBundledOAuthFlows();
     const dir = hushDirectory();
     await privateDirectory(dir, action === "login", action !== "login");
     const modelsPath = join(dir, "models.json");

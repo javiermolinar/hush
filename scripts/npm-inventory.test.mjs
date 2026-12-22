@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 const footprint = fileURLToPath(new URL("../backend/footprint.mjs", import.meta.url));
 const pi = "node_modules/@earendil-works/pi-codemode";
 const quickjs = `${pi}/node_modules/quickjs-wasi`;
+const sdk = "node_modules/openai";
 const meta = inputs => ({ outputs: { "entry.js": { inputs: Object.fromEntries(
   Object.entries(inputs).map(([path, bytesInOutput]) => [path, { bytesInOutput }])),
 } } });
@@ -20,12 +21,14 @@ function fixture(t, { stale, missingLicense } = {}) {
   mkdirSync(join(cwd, "dist"));
   const lock = JSON.stringify({ packages: {
     [pi]: { version: "2.3.4", license: "MIT", integrity: "sha512-test-pi" },
+    [sdk]: { version: "1.2.3", license: "MIT", integrity: "sha512-test-sdk" },
     [quickjs]: { version: "3.4.5", license: missingLicense ? undefined : "MIT", integrity: "sha512-test-wasm" },
   } });
   writeFileSync(join(cwd, "package-lock.json"), lock);
   writeFileSync(join(cwd, "dist/hush-backend-inputs.json"), JSON.stringify({
     npmLockSha256: createHash("sha256").update(stale ? "old lock" : lock).digest("hex"),
     main: meta({ [`${pi}/dist/index.js`]: 42, "backend/src/entry.ts": 13, "node_modules/shaken/index.js": 0 }),
+    sdks: { openai: { meta: meta({ [`${sdk}/index.mjs`]: 32 }) } },
     image: meta({}),
     codemode: meta({ [`${pi}/dist/worker.js`]: 21 }),
     quickjsWasmPath: `${quickjs}/quickjs.wasm`,
@@ -40,6 +43,7 @@ test("npm inventory joins bundled outputs and the packed WASM to their lock entr
   assert.equal(result.stdout, [
     "package\tversion\tdeclared terms\toutput\tlock path\tintegrity",
     `@earendil-works/pi-codemode\t2.3.4\tMIT\tcodemode-worker,primary\t${pi}\tsha512-test-pi`,
+    `openai\t1.2.3\tMIT\tprimary\t${sdk}\tsha512-test-sdk`,
     `quickjs-wasi\t3.4.5\tMIT\tcodemode-wasm\t${quickjs}\tsha512-test-wasm`,
     "",
   ].join("\n"));

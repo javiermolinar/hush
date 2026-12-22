@@ -84,7 +84,7 @@ const hushSettings: HarnessSettings = {
 };
 
 export async function loadModels(config: BackendConfig) {
-  await registerBundledOAuthFlows();
+  registerBundledOAuthFlows();
   await privateDirectory(config.agentDir, !config.ephemeral, config.ephemeral);
   const writes = new ProfileWrites();
   const credentials = config.faux ? new InMemoryCredentialStore() : (await hushCredentialStore(config.agentDir, {
@@ -449,8 +449,17 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
         return;
       }
       if (config.supervisor) return; // Only its login supervisor owns this lifetime.
+      // The server reports every attach/detach. Only poll Durable while
+      // disconnected: a live client already rules out idle shutdown.
+      if (server.connections !== 0) {
+        clearInterval(timer);
+        timer = undefined;
+        quiescentSince = undefined;
+        return;
+      }
+      timer ??= setInterval(check, Math.min(250, Math.max(15, Math.ceil(config.idleMs / 4))));
       const wake = harness.wake();
-      if (server.connections !== 0 || wake.active || wake.at !== undefined || channels?.active) {
+      if (wake.active || wake.at !== undefined || channels?.active) {
         quiescentSince = undefined;
         return;
       }
@@ -523,7 +532,6 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
     }
     void harness.closed.then(() => { if (!closing) void close().catch(() => {}); });
     check();
-    if (!config.supervisor) timer = setInterval(check, Math.min(250, Math.max(15, Math.ceil(config.idleMs / 4))));
     return { harness, root, server, runtime, metrics, channels, readOnlyReason, closed: stopped.promise, close };
   } catch (err) {
     await close().catch(() => {});

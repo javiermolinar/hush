@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { dial } from "../../server/test/client.mjs";
-import { startBackend } from "../../dist/hush-backend.mjs";
+import { loadModels, startBackend } from "../../dist/hush-backend.mjs";
 import { standaloneModelDefault } from "../../dist/backend/src/standalone-settings.js";
 import { WorkspaceTrust } from "../../dist/backend/src/workspace-trust.js";
 import { createHushModels } from "../../dist/backend/src/models.js";
@@ -15,6 +15,14 @@ import { createHushModels } from "../../dist/backend/src/models.js";
 const ok = frame => { assert.equal(frame.ok, true, JSON.stringify(frame)); return frame.result; };
 const save = (path, value) => writeFile(path, JSON.stringify(value), { mode: 0o600 });
 const custom = id => ({ id, name: id, reasoning: true, contextWindow: 120_000, maxTokens: 4096 });
+
+test("bundling preserves the complete built-in model catalog", async t => {
+  const agentDir = await mkdtemp("/tmp/hush-catalog-");
+  t.after(() => rm(agentDir, { recursive: true, force: true }));
+  const { runtime } = await loadModels({ agentDir, faux: false, ephemeral: true });
+  const source = await createHushModels(new InMemoryCredentialStore());
+  assert.deepEqual(runtime.getAllModels(), source.getAllModels());
+});
 
 test("private model overlays retain builtin auth, thinking and safe configured alternatives", async t => {
   const dir = await mkdtemp("/tmp/hush-modelfile-");
