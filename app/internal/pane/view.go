@@ -29,14 +29,25 @@ func ViewLaunch(exe string, attachment sdk.PaneAttachment, view sdk.PaneLaunch) 
 	return Launch{Mode: LaunchArgv, Program: exe, Args: append(args, "--socket", attachment.Socket, "--pane-epoch", attachment.Epoch)}, nil
 }
 
-// Start a local interactive shell without executing model-supplied text. Use
-// argv so even adapters without a native cwd parameter honor the pinned cwd.
-func terminalLaunch() Launch {
+// Start a local interactive shell, optionally executing an initial command
+// before returning control to the interactive prompt. Use argv so even
+// adapters without a native cwd parameter honor the pinned cwd.
+func terminalLaunch(text string) Launch {
 	shell := os.Getenv("SHELL")
 	if !filepath.IsAbs(shell) {
 		shell = "/bin/sh"
 	} else if _, err := exec.LookPath(shell); err != nil {
 		shell = "/bin/sh"
 	}
-	return Launch{Mode: LaunchArgv, Program: shell, Args: []string{"-i"}}
+	if text == "" {
+		return Launch{Mode: LaunchArgv, Program: shell, Args: []string{"-i"}}
+	}
+	switch filepath.Base(shell) {
+	case "fish":
+		return Launch{Mode: LaunchArgv, Program: shell, Args: []string{"-i", "--init-command=" + text}}
+	case "bash", "zsh", "sh", "dash", "ash", "ksh", "mksh":
+		return Launch{Mode: LaunchArgv, Program: shell, Args: []string{"-i", "-c", `eval -- "$1"; exec "$0" -i`, shell, text}}
+	default:
+		return Launch{Mode: LaunchArgv, Program: "/bin/sh", Args: []string{"-i", "-c", `eval -- "$1"; exec "$2" -i`, "hush-pane", text, shell}}
+	}
 }

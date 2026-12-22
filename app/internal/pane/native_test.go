@@ -530,6 +530,7 @@ func TestPaneHandlerTypedViewsNeverGrantRead(t *testing.T) {
 		argv   []string
 	}{
 		{sdk.PaneLaunch{Mode: "terminal"}, []string{"/bin/sh", "-i"}},
+		{sdk.PaneLaunch{Mode: "terminal", Text: "echo ready"}, []string{"/bin/sh", "-i", "-c", `eval -- "$1"; exec "$0" -i`, "/bin/sh", "echo ready"}},
 		{sdk.PaneLaunch{Mode: "hush"}, []string{"/local/hush with spaces", "--local", "--socket", open.Attachment.Socket, "--pane-epoch", open.Attachment.Epoch}},
 	} {
 		open.Launch = tc.launch
@@ -544,6 +545,40 @@ func TestPaneHandlerTypedViewsNeverGrantRead(t *testing.T) {
 		if got := h.Handle(t.Context(), sdk.PaneRequest{Op: "read", Pane: r.Pane, Lines: 1}); got.Outcome != "rejected" {
 			t.Fatal("typed view granted read", got)
 		}
+	}
+}
+
+func TestTerminalLaunchShells(t *testing.T) {
+	bin := t.TempDir()
+	mkShell := func(name string) string {
+		p := filepath.Join(bin, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	fish := mkShell("fish")
+	zsh := mkShell("zsh")
+	nu := mkShell("nu")
+	for _, tc := range []struct {
+		name    string
+		shell   string
+		text    string
+		program string
+		args    []string
+	}{
+		{"fish idle", fish, "", fish, []string{"-i"}},
+		{"fish init command", fish, "set -gx FOO bar; echo $FOO", fish, []string{"-i", "--init-command=set -gx FOO bar; echo $FOO"}},
+		{"zsh init command", zsh, "export FOO=bar", zsh, []string{"-i", "-c", `eval -- "$1"; exec "$0" -i`, zsh, "export FOO=bar"}},
+		{"other shell init command", nu, "echo hi", "/bin/sh", []string{"-i", "-c", `eval -- "$1"; exec "$2" -i`, "hush-pane", "echo hi", nu}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SHELL", tc.shell)
+			got := terminalLaunch(tc.text)
+			if got.Mode != LaunchArgv || got.Program != tc.program || !slices.Equal(got.Args, tc.args) {
+				t.Fatalf("got %+v, want program=%q args=%q", got, tc.program, tc.args)
+			}
+		})
 	}
 }
 

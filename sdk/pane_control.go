@@ -285,7 +285,12 @@ func paneRequest(raw any) (PaneRequest, error) {
 			if len(launch) == 2 && keys(launch, "mode", "text") && r.Launch.Text != "" {
 				return r, nil
 			}
-		case "terminal", "hush":
+		case "terminal":
+			if len(launch) == 1 && keys(launch, "mode") ||
+				len(launch) == 2 && keys(launch, "mode", "text") && r.Launch.Text != "" && !strings.ContainsRune(r.Launch.Text, 0) {
+				return r, nil
+			}
+		case "hush":
 			if len(launch) == 1 && keys(launch, "mode") {
 				return r, nil
 			}

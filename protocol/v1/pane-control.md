@@ -87,7 +87,9 @@ and no later than any active input's lease. The request has one of these shapes:
 | `read` | `pane` and `lines` (1–200) |
 | `thread_open` (v2) | `threadId`, `where` (`tab`, `split` or `focus`), and, for `split` only, `dir` and `directory` from the target thread's verified workspace |
 
-The wire formats for a view launch are `{mode: "terminal"}` and `{mode: "hush"}`.
+The wire formats for a view launch are `{mode: "terminal"}` (with optional
+nonempty, NUL-free `text` for an initial command in the interactive client
+shell) and `{mode: "hush"}`.
 The client resolves the
 executable and backend socket/epoch from the already-verified connection; those
 do not come from the tool or `pane_call`. View launches do not grant readback.

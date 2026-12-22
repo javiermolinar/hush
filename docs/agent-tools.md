@@ -317,7 +317,9 @@ Native adapters support `right` and `below`; advertise `left`, `above` and
 `tab` only when supported. A tab stays in the origin's session or workspace.
 The launch payload is one of:
 
-- `{mode: "terminal"}` for an idle shell or `{mode: "hush"}` for a fresh blank
+- `{mode: "terminal", text?}` for an interactive client shell (omit `text` for
+  an idle shell, or pass `text` in the client shell's syntax to run an initial
+  command and keep the shell interactive) or `{mode: "hush"}` for a fresh blank
   Hush thread on the same backend, when the client supports views.
 - `{mode: "argv", program, args}` for a requested command with literal
   arguments (including empty arguments). Use `{mode: "shell", text}` only
@@ -355,8 +357,8 @@ thread ID instead of rerunning the prompt or changing placement.
   Keep adapter calls off the TUI loop. Do not fall back to the focused pane
   or discover a new pane by list difference.
 - Offer capture only when the adapter supports it. `pane_read` can read
-  previously confirmed **command** panes opened on the same live route, not
-  listed terminals, idle shells or Hush views. Revalidate the target and
+  previously confirmed **command** panes (`argv` or `shell`) opened on the same
+  live route, not listed terminals, interactive `terminal` shells or Hush views. Revalidate the target and
   return at most 1–200 requested recent lines and 16 KiB of valid UTF-8,
   without terminal controls. Bound native capture buffering as well.
   `truncated` means the line or byte limit omitted available text, not that

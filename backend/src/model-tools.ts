@@ -150,7 +150,7 @@ function paneDescription({ name, description }: Tool, caps: Readonly<PaneCapabil
     if (!caps.views) return description + " This client opens command panes only; do not invent a command to open an idle pane.";
     const others = [offered.has(threadStartName) && "thread_start to start work with a prompt",
       offered.has("thread_open") && "thread_open to show an existing thread"].filter(Boolean);
-    return description + ' Launch mode terminal opens an idle shell, including for "open a new side pane" without a command; mode hush opens a blank Hush thread only.' +
+    return description + ' Launch mode terminal opens an interactive shell: omit text for an idle shell (including for "open a new side pane" without a command), or pass text in the client shell syntax to run an initial command and keep the shell interactive; mode hush opens a blank Hush thread only.' +
       (others.length ? ` Use ${others.join(" and ")}.` : "");
   }
   if (name === "thread_open" && !threadViewPlacements(caps).includes("split")) return description + " On this client a side split is unavailable.";

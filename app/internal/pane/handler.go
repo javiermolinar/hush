@@ -118,7 +118,7 @@ func (h *handler) Handle(ctx context.Context, request sdk.PaneRequest) sdk.PaneR
 		case !filepath.IsAbs(h.exe):
 			return reject
 		case l.Mode == "terminal":
-			launch = terminalLaunch()
+			launch = terminalLaunch(l.Text)
 		default:
 			var err error
 			if launch, err = ViewLaunch(h.exe, request.Attachment, l); err != nil {

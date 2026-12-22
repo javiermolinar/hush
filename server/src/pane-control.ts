@@ -12,7 +12,7 @@ export type ThreadWhere = "tab" | "split";
 export type ThreadOpenWhere = ThreadWhere | "focus";
 export type PanePlacement = "right" | "below" | "left" | "above" | "tab";
 export type PaneLaunch = { mode: "argv"; program: string; args: string[] } | { mode: "shell"; text: string } |
-  { mode: "terminal" } | { mode: "hush" };
+  { mode: "terminal"; text?: string } | { mode: "hush" };
 export type PaneFileIdentity = { device: string; inode: string; birth: string };
 export type PaneDirectory = { dir: string; directory: PaneFileIdentity };
 export function paneFileIdentity(info: { dev: bigint; ino: bigint; birthtimeNs: bigint }): PaneFileIdentity {
@@ -85,7 +85,9 @@ function allowed(caps: PaneCapabilities, request: PaneRequest) {
     case "list": return true;
     case "focus": return handle(request.pane);
     case "read": return paneCanRead(caps) && handle(request.pane) && Number.isInteger(request.lines) && request.lines >= 1 && request.lines <= paneMaxReadLines;
-    case "open": return paneLaunchModes(caps).includes(request.launch.mode) && panePlacements(caps).includes(request.placement);
+    case "open": return paneLaunchModes(caps).includes(request.launch.mode) && panePlacements(caps).includes(request.placement) &&
+      (request.launch.mode !== "terminal" || request.launch.text === undefined ||
+        typeof request.launch.text === "string" && request.launch.text.length > 0 && !request.launch.text.includes("\0"));
   }
 }
 

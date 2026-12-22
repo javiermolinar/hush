@@ -3,6 +3,7 @@ package pane
 import (
 	"context"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -72,5 +73,34 @@ func TestRexAdapterLive(t *testing.T) {
 	snapshot := requireConfirmed(t, a.Read(ctx, ReadRequest{Pane: tab, Lines: 1}))
 	if strings.TrimSpace(snapshot.Text) != "last line" || !snapshot.Truncated {
 		t.Fatalf("wrong readback: %q, truncated=%t", snapshot.Text, snapshot.Truncated)
+	}
+	if fish, err := exec.LookPath("fish"); err == nil {
+		t.Setenv("SHELL", fish)
+		fishRef := requireConfirmed(t, a.Open(ctx, OpenRequest{Placement: Right, Dir: dir, Launch: terminalLaunch("set -gx PANE_FISH_OK yes; echo FISH_INIT_RAN")}))
+		b, err := a.target(ctx, fishRef)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitFor := func(want string) {
+			t.Helper()
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				snap := requireConfirmed(t, a.Read(ctx, ReadRequest{Pane: fishRef, Lines: 50}))
+				if strings.Contains(snap.Text, want) {
+					return
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			t.Fatalf("fish pane did not contain %q", want)
+		}
+		waitFor("FISH_INIT_RAN")
+		out := nativeOutput{limit: 1024}
+		if _, err := cli.run(ctx, &out, "send", "-s", session.ID, "-w", b.Window, "-b", b.ID, "--", `echo "FISH_AFTER=$PANE_FISH_OK"`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cli.run(ctx, &out, "send-key", "-s", session.ID, "-w", b.Window, "-b", b.ID, "enter"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor("FISH_AFTER=yes")
 	}
 }

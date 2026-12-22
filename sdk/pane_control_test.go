@@ -423,12 +423,15 @@ func TestPaneViewWireRejectsExtraAuthority(t *testing.T) {
 	request := map[string]any{"op": "open", "placement": "below", "dir": "/fixture",
 		"directory": map[string]any{"device": "1", "inode": "2", "birth": "3"}}
 	for _, launch := range []map[string]any{
-		{"mode": "terminal"}, {"mode": "hush"},
+		{"mode": "terminal"}, {"mode": "terminal", "text": "echo ready"}, {"mode": "hush"},
 	} {
 		request["launch"] = launch
 		got, err := paneRequest(request)
 		if err != nil || got.Launch.Mode != launch["mode"] || got.Attachment != (PaneAttachment{}) {
 			t.Fatalf("valid view: %+v, %v", got, err)
+		}
+		if text, _ := launch["text"].(string); got.Launch.Text != text {
+			t.Fatalf("wrong terminal text: %+v", got)
 		}
 		request["attachment"] = map[string]string{"socket": "/remote.sock", "epoch": "guessed"}
 		if _, err := paneRequest(request); !errors.Is(err, ErrProtocol) {
@@ -438,6 +441,16 @@ func TestPaneViewWireRejectsExtraAuthority(t *testing.T) {
 		launch["program"] = "/other"
 		if _, err := paneRequest(request); !errors.Is(err, ErrProtocol) {
 			t.Fatal("accepted extra launch fields", err)
+		}
+	}
+	for _, invalid := range []map[string]any{
+		{"mode": "terminal", "text": ""},
+		{"mode": "terminal", "text": "bad\x00cmd"},
+		{"mode": "hush", "text": "echo ready"},
+	} {
+		request["launch"] = invalid
+		if _, err := paneRequest(request); !errors.Is(err, ErrProtocol) {
+			t.Fatalf("accepted invalid view launch %+v", invalid)
 		}
 	}
 }

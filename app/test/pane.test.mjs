@@ -84,11 +84,14 @@ test("standalone pane tools serve plain prompts from the trusted effective workt
         assert.deepEqual(paneTools(turn).sort(), ["pane_focus", "pane_list", "pane_open"]);
         assert.match(turn.descriptions.pane_open, /Plain language is sufficient/);
         assert.match(turn.descriptions.pane_open, /default to right/);
-        assert.match(turn.descriptions.pane_open, /Launch mode terminal opens an idle shell/);
+        assert.match(turn.descriptions.pane_open, /Launch mode terminal opens an interactive shell/);
         assert.match(turn.descriptions.pane_open, /Use thread_start to start work with a prompt\.$/);
         assert.match(turn.prompt, /Never substitute the backend shell/);
         assert.doesNotMatch(turn.prompt, /pane_open|pane_read|\/pane/);
         return [call("pane_open", { placement: "right", launch: { mode: "terminal" } })];
+      case "Open a side shell and export a marker":
+        assert.ok(paneTools(turn).includes("pane_open"));
+        return [call("pane_open", { placement: "right", launch: { mode: "terminal", text: "export PANE_INIT=ok" } })];
       case "headless input":
         assert.deepEqual(paneTools(turn), []);
         assert.match(turn.prompt, /Pane control is unavailable for this turn/);
@@ -125,32 +128,38 @@ test("standalone pane tools serve plain prompts from the trusted effective workt
   ok(await peer.send(cap("result"), { callId: blankCall.id, result: { outcome: "confirmed", pane: handle } }));
   await settle(peer, threadId, blank);
 
+  const shellInit = await submit("Open a side shell and export a marker");
+  const shellInitCall = await peer.wait(frame => frame.type === "pane_call" && frame.id !== blankCall.id);
+  assert.deepEqual(shellInitCall.request, { op: "open", placement: "right", launch: { mode: "terminal", text: "export PANE_INIT=ok" }, dir: f.worktree, directory });
+  ok(await peer.send(cap("result"), { callId: shellInitCall.id, result: { outcome: "confirmed", pane: handle } }));
+  await settle(peer, threadId, shellInit);
+
   const prompt = "Run the fixture in a pane on the right";
   const accepted = await submit(prompt);
-  const request = await peer.wait(frame => frame.type === "pane_call" && frame.id !== blankCall.id);
+  const request = await peer.wait(frame => frame.type === "pane_call" && frame.id !== blankCall.id && frame.id !== shellInitCall.id);
   assert.deepEqual(request.request, { op: "open", placement: "right", launch, dir: f.worktree, directory });
   ok(await peer.send(cap("result"), { callId: request.id, result: { outcome: "confirmed", pane: handle } }));
   await settle(peer, threadId, accepted);
-  assert.equal(listFrames(peer).length, 2, "one input cannot open two panes");
+  assert.equal(listFrames(peer).length, 3, "one input cannot open two panes");
   const toolRound = f.provider.requests.find(turn => turn.text === prompt && turn.results.length === 2);
   assert.deepEqual(toolRound.results.map(r => JSON.parse(r.content)), [{ outcome: "confirmed", pane: handle }, { outcome: "rejected" }]);
   assert.ok(!paneTools(toolRound).includes("pane_open"));
   assert.doesNotMatch(JSON.stringify(toolRound.messages), new RegExp(bound.route + "|" + request.id + "|paneAdmission"));
 
   await settle(peer, threadId, await submit("/pane try a tab"));
-  assert.equal(listFrames(peer).length, 2, "an unsupported placement reached the client");
+  assert.equal(listFrames(peer).length, 3, "an unsupported placement reached the client");
   await assert.rejects(readFile(join(f.worktree, "backend-fallback-ran")), { code: "ENOENT" });
   const untrusted = ok(await f.wire.send("thread.new", { cwd: f.cwd }));
   const denied = await peer.send(cap("submit"), { route: bound.route, input: input("Open an untrusted pane", untrusted.id) });
   assert.equal(denied.error?.code, "invalid_request");
-  assert.equal(listFrames(peer).length, 2);
+  assert.equal(listFrames(peer).length, 3);
 
   const revoked = await submit("Open a pane after the grant is revoked");
   await revoke.arrived.promise;
   await f.trust.change(f.worktree, "revoke", t.signal);
   revoke.done.resolve();
   await settle(peer, threadId, revoked);
-  assert.equal(listFrames(peer).length, 2, "revoked workspace dispatched a native request");
+  assert.equal(listFrames(peer).length, 3, "revoked workspace dispatched a native request");
 });
 
 test("pane-only input hides backend declarations even when no pane tools were selected", { timeout: 18_000 }, async t => {
@@ -613,15 +622,17 @@ async function until(label, read, done = Boolean) {
 
 const rex = process.env.HUSH_TEST_REX;
 test("live Rex: plain chat opens a terminal, command and fresh Hush pane", { skip: !rex, timeout: 40_000 }, async t => {
-  const blank = "Open a new side pane", fresh = "Open a fresh Hush thread in a side pane";
+  const blank = "Open a new side pane", init = "Open a side shell with an initial command", fresh = "Open a fresh Hush thread in a side pane";
   const command = "Run the live fixture in a pane below", inspect = "Inspect the live command pane";
   let opened;
   const f = await fixture(t, (turn, root) => {
-    const view = turn.text === blank ? { mode: "terminal" } : turn.text === fresh ? { mode: "hush" } : undefined;
+    const view = turn.text === blank ? { mode: "terminal" }
+      : turn.text === init ? { mode: "terminal", text: "export PANE_INIT=LIVE_OK; echo INIT_RAN" }
+      : turn.text === fresh ? { mode: "hush" } : undefined;
     if (view) {
       if (!turn.results.length) {
         assert.ok(paneTools(turn).includes("pane_open"));
-        assert.match(turn.prompt, /Plain language is sufficient/);
+        assert.match(turn.descriptions.pane_open, /Plain language is sufficient/);
         return [call("pane_open", { placement: "right", launch: view })];
       }
       assert.equal(JSON.parse(turn.results[0].content).outcome, "confirmed");
@@ -682,6 +693,13 @@ test("live Rex: plain chat opens a terminal, command and fresh Hush pane", { ski
     await enter("pwd -P", blankBlock);
     await until("idle shell did not use the thread's cwd", () => capture(blankBlock), text => text.includes(f.worktree));
     await closeBlock(blankBlock);
+    await enter(init);
+    const initBlock = await added([block], "terminal init command did not open a split");
+    await until("terminal init split not confirmed", () => capture(), text => text.includes("Opened terminal pane."));
+    await until("terminal initial command did not run", () => capture(initBlock), text => text.includes("INIT_RAN"));
+    await enter('echo "KEEP=$PANE_INIT"', initBlock);
+    await until("terminal shell did not stay interactive", () => capture(initBlock), text => text.includes("KEEP=LIVE_OK"));
+    await closeBlock(initBlock);
     await enter(command);
     const commandBlock = await added([block], "command did not open a split");
     await until("command output missing", () => capture(commandBlock), text => text.includes("REX_PANE_COMMAND_MARKER"));

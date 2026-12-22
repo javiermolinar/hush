@@ -14,7 +14,7 @@ test("pane intent matches the shared Go and TypeScript grammar fixtures", () => 
 
 test("tool schemas and wire dispatch use the shared capability matrix", async () => {
   const directory = { dir: "/fixture", directory: { device: "1", inode: "2", birth: "3" } };
-  const launches = [argv, { mode: "shell", text: "printf value" }, { mode: "terminal" }, { mode: "hush" }];
+  const launches = [argv, { mode: "shell", text: "printf value" }, { mode: "terminal" }, { mode: "terminal", text: "echo ready" }, { mode: "hush" }];
   const handle = "hp_ABCDEFGHIJKLMNOPQRSTUVWXYZ";
   for (const row of fixtures.capabilityCases) {
     const schemas = paneToolParameters(row.caps);
@@ -66,12 +66,16 @@ test("pane_open advertises and accepts only the adapter's placements", () => {
 });
 
 test("open offers typed views only when the client and backend support them", () => {
-  const terminal = { mode: "terminal" }, hush = { mode: "hush" };
+  const terminal = { mode: "terminal" }, terminalCmd = { mode: "terminal", text: "echo ready" }, hush = { mode: "hush" };
   for (const views of [false, true]) {
     const { check } = compile(paneToolParameters({ views }).pane_open);
     const open = launch => check({ placement: "right", launch });
     assert.equal(open(terminal), views);
+    assert.equal(open(terminalCmd), views);
     assert.equal(open(hush), views);
+    assert.equal(open({ mode: "terminal", text: "" }), false);
+    assert.equal(open({ mode: "terminal", text: "bad\0cmd" }), false);
+    assert.equal(open({ mode: "hush", text: "echo ready" }), false);
     assert.equal(open({ mode: "review", handle: "a".repeat(32) }), false, "the review mode was removed");
     assert.equal(open({ ...terminal, program: "/bin/echo" }), false);
     assert.equal(open({ ...hush, args: ["--socket", "/tmp/not-the-origin"] }), false);

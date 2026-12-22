@@ -1,4 +1,4 @@
-import { arr, int, lit, obj, oneOf, str, union } from "@earendil-works/pi-schema";
+import { arr, int, lit, obj, oneOf, opt, str, union } from "@earendil-works/pi-schema";
 import { paneCanRead, paneLaunchModes, paneMaxReadLines, panePlacements, threadViewPlacements,
   type PaneCapabilities, type ThreadWhere } from "../../server/src/pane-control.js";
 const noNUL = "^[^\\u0000]*$";
@@ -6,7 +6,7 @@ const text = str({ pattern: noNUL, minLength: 1 });
 const modes = {
   argv: obj({ mode: lit("argv"), program: text, args: arr(str({ pattern: noNUL })) }),
   shell: obj({ mode: lit("shell"), text }),
-  terminal: obj({ mode: lit("terminal") }),
+  terminal: obj({ mode: lit("terminal"), text: opt(text) }),
   hush: obj({ mode: lit("hush") }),
 } as const;
 
