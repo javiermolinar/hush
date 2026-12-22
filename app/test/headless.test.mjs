@@ -1032,6 +1032,12 @@ test("missing WASM pack and invalid fresh models file have actionable diagnostic
   await writeFile(models, '{"providers":{"fixture":{"oauth":"radius"}}}', { mode: 0o600 });
   failed(await cli(t, cfg, ["--backend", bundle, "status"]).exit, /models\.json.*hush\.log/);
   assert.match(await readFile(join(cfg.dir, ".hush", "runtime", "hush.log"), "utf8"), /oauth is not supported/);
+  // An isolated HOME does not isolate the OS keyring. Model an empty, readable store.
+  cfg.env.HUSH_KEYRING_HELPER = join(cfg.dir, "empty-keyring.mjs");
+  await writeFile(cfg.env.HUSH_KEYRING_HELPER, `#!${process.execPath}
+    import { readFileSync } from "node:fs";
+    if (JSON.parse(readFileSync(0, "utf8")).operation !== "get") process.exit(1);
+  `, { mode: 0o700 });
   const status = await cli(t, cfg, ["--backend", bundle, "auth", "status"]).exit;
   assert.equal(status.code, 0, status.stderr);
   assert.match(status.stderr, /oauth is not supported/);
