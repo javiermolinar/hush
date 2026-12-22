@@ -1,6 +1,7 @@
 package theme
 
 import (
+	"bytes"
 	"image/color"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/colorprofile"
+	uv "github.com/charmbracelet/ultraviolet"
 )
 
 func TestPaletteContrastDarkAndLight(t *testing.T) {
@@ -120,6 +122,70 @@ func TestTerminalColorOrderAndSurfaces(t *testing.T) {
 		if _, err := Decode("test", []byte(`{"version":1,"base":"terminal","colors":{"`+role+`":"#aabbcc"}}`)); err == nil {
 			t.Errorf("accepted v2-only role %q in v1 file", role)
 		}
+	}
+}
+
+func TestTerminalColorSchemeReports(t *testing.T) {
+	msg := TerminalQueries()()
+	batch, ok := msg.(tea.BatchMsg)
+	if !ok {
+		t.Fatalf("TerminalQueries returned %T, want tea.BatchMsg", msg)
+	}
+	var enabled bool
+	for _, cmd := range batch {
+		if raw, ok := cmd().(tea.RawMsg); ok && raw.Msg == enableColorSchemeReports {
+			enabled = true
+			break
+		}
+	}
+	if !enabled {
+		t.Fatal("TerminalQueries did not enable DEC mode 2031")
+	}
+	var out bytes.Buffer
+	DisableColorSchemeReports(&out)
+	if out.String() != disableColorSchemeReports {
+		t.Fatalf("cleanup = %q, want %q", out.String(), disableColorSchemeReports)
+	}
+
+	p := Palette{Background: RGB(0x0e1116), Profile: colorprofile.TrueColor, TrueColor: true}
+	active := NamedTheme{Name: TerminalName}
+	p.Refresh(active, FillOn)
+	revision := p.Revision
+	handled, cmd := p.HandleTerminalMsg(tea.BackgroundColorMsg{Color: RGB(0x0e1116)}, active, FillOn)
+	if !handled || cmd != nil || p.Revision != revision {
+		t.Fatal("duplicate OSC 11 reply invalidated the palette")
+	}
+
+	handled, cmd = p.HandleTerminalMsg(uv.LightColorSchemeEvent{}, active, FillOn)
+	if !handled || cmd == nil {
+		t.Fatal("light scheme event did not request the exact background")
+	}
+	if _, ok := cmd().(tea.BatchMsg); !ok {
+		t.Fatal("light scheme event did not arm its fallback")
+	}
+	if p.Light {
+		t.Fatal("scheme event guessed an exact background before OSC 11 replied")
+	}
+
+	// Without an OSC 11 response, the event's polarity still produces a
+	// readable palette instead of leaving dark text surfaces on a light ground.
+	handled, cmd = p.HandleTerminalMsg(colorSchemeFallbackMsg{generation: p.colorSchemeGen, light: true}, active, FillOn)
+	if !handled || cmd != nil || !p.Light || !sameColor(p.Background, color.White) {
+		t.Fatalf("light fallback did not refresh the palette: Light=%v Background=%v", p.Light, p.Background)
+	}
+	if p.Revision <= revision {
+		t.Fatal("light fallback did not invalidate themed views")
+	}
+
+	// An exact response replaces the fallback and invalidates stale timers.
+	handled, _ = p.HandleTerminalMsg(tea.BackgroundColorMsg{Color: RGB(0xf8f9fb)}, active, FillOn)
+	if !handled || !sameColor(p.Background, RGB(0xf8f9fb)) {
+		t.Fatal("OSC 11 did not replace the polarity fallback")
+	}
+	revision = p.Revision
+	p.HandleTerminalMsg(colorSchemeFallbackMsg{generation: p.colorSchemeGen - 1, light: false}, active, FillOn)
+	if p.Revision != revision || !p.Light {
+		t.Fatal("stale scheme fallback overwrote a newer OSC 11 response")
 	}
 }
 

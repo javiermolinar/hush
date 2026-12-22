@@ -233,7 +233,9 @@ colors, a surface, and a base. For example:
 
 Choose `transparent`, `tinted`, or `solid` for `surface`, and `auto`, `dark`, or `light` for
 `base`. Auto uses the OSC 11 terminal background report. Solid panels use that background color;
-Hush never changes the terminal background itself. Omit a color to use the terminal default.
+Hush never changes the terminal background itself. In v2, DEC mode 2031 dark/light notifications
+trigger a fresh OSC 11 query, and focusing the pane queries again for terminals without those
+notifications. Omit a color to use the terminal default.
 The client raises measurable low-contrast roles to about 4.5:1 when it can emit RGB.
 
 Use a lowercase name with letters, digits, hyphens or underscores (starting with a letter or

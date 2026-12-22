@@ -343,6 +343,7 @@ func (m *Model) Run(options ...tea.ProgramOption) error {
 	fd := os.Stdout.Fd()
 	ownsTTY := len(options) == 0 && term.IsTerminal(fd)
 	if ownsTTY {
+		defer theme.DisableColorSchemeReports(os.Stdout)
 		if w, h, err := term.GetSize(fd); err == nil && w > 0 && h > 0 {
 			m.width, m.height = w, h
 			m.applySize()
@@ -1896,7 +1897,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.FocusMsg:
 		m.focused = true
-		return m, nil
+		// Terminals without DEC mode 2031 may only reveal a theme change on
+		// the next OSC 11 query when the pane regains focus.
+		return m, tea.RequestBackgroundColor
 
 	case tea.BlurMsg:
 		m.focused = false

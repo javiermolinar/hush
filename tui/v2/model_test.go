@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"image/color"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -598,6 +599,20 @@ func assertFrameGeometry(t *testing.T, view string, width, height int) {
 		if w := text.Width(line); w > width {
 			t.Errorf("row %d width %d exceeds %d: %q", i, w, width, ansi.Strip(line))
 		}
+	}
+}
+
+func TestFocusRefreshesTerminalBackground(t *testing.T) {
+	m := New(context.Background(), newFakeBackend(), Options{NoSaveTheme: true})
+	defer m.Close()
+	m.focused = false
+	_, cmd := m.Update(tea.FocusMsg{})
+	if !m.focused || cmd == nil {
+		t.Fatal("focus did not request a terminal background refresh")
+	}
+	msg := cmd()
+	if typ := reflect.TypeOf(msg); typ == nil || typ.Name() != "backgroundColorMsg" {
+		t.Fatalf("focus returned %T, want tea.backgroundColorMsg", msg)
 	}
 }
 

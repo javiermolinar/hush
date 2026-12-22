@@ -166,9 +166,10 @@ type Palette struct {
 	AccentBoldInk  RoleInk
 	DottedLinkInk  RoleInk
 
-	v2Rev   uint64
-	v2Valid bool
-	v2      *V2Styles
+	colorSchemeGen uint64
+	v2Rev          uint64
+	v2Valid        bool
+	v2             *V2Styles
 }
 
 // EffectiveProfile returns the resolved colorprofile.Profile for this palette.
