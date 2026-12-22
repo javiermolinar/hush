@@ -530,7 +530,7 @@ func TestPaneHandlerTypedViewsNeverGrantRead(t *testing.T) {
 		argv   []string
 	}{
 		{sdk.PaneLaunch{Mode: "terminal"}, []string{"/bin/sh", "-i"}},
-		{sdk.PaneLaunch{Mode: "terminal", Text: "echo ready"}, []string{"/bin/sh", "-i", "-c", `eval -- "$1"; exec "$0" -i`, "/bin/sh", "echo ready"}},
+		{sdk.PaneLaunch{Mode: "terminal", Text: "echo ready"}, []string{"/bin/sh", "-i", "-c", `eval " $1"; exec "$0" -i`, "/bin/sh", "echo ready"}},
 		{sdk.PaneLaunch{Mode: "hush"}, []string{"/local/hush with spaces", "--local", "--socket", open.Attachment.Socket, "--pane-epoch", open.Attachment.Epoch}},
 	} {
 		open.Launch = tc.launch
@@ -545,6 +545,16 @@ func TestPaneHandlerTypedViewsNeverGrantRead(t *testing.T) {
 		if got := h.Handle(t.Context(), sdk.PaneRequest{Op: "read", Pane: r.Pane, Lines: 1}); got.Outcome != "rejected" {
 			t.Fatal("typed view granted read", got)
 		}
+	}
+}
+
+func TestTerminalLaunchRunsInitialCommand(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	launch := terminalLaunch(`printf '%s' 'ready'; exit`)
+	cmd := exec.CommandContext(t.Context(), launch.Program, launch.Args...)
+	cmd.Env = []string{"HOME=" + t.TempDir(), "PATH=/usr/bin:/bin"}
+	if out, err := cmd.Output(); err != nil || string(out) != "ready" {
+		t.Fatalf("initial command: %q, %v", out, err)
 	}
 }
 
@@ -569,8 +579,8 @@ func TestTerminalLaunchShells(t *testing.T) {
 	}{
 		{"fish idle", fish, "", fish, []string{"-i"}},
 		{"fish init command", fish, "set -gx FOO bar; echo $FOO", fish, []string{"-i", "--init-command=set -gx FOO bar; echo $FOO"}},
-		{"zsh init command", zsh, "export FOO=bar", zsh, []string{"-i", "-c", `eval -- "$1"; exec "$0" -i`, zsh, "export FOO=bar"}},
-		{"other shell init command", nu, "echo hi", "/bin/sh", []string{"-i", "-c", `eval -- "$1"; exec "$2" -i`, "hush-pane", "echo hi", nu}},
+		{"zsh init command", zsh, "export FOO=bar", zsh, []string{"-i", "-c", `eval " $1"; exec "$0" -i`, zsh, "export FOO=bar"}},
+		{"other shell init command", nu, "echo hi", "/bin/sh", []string{"-i", "-c", `eval " $1"; exec "$2" -i`, "hush-pane", "echo hi", nu}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("SHELL", tc.shell)

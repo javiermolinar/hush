@@ -168,7 +168,10 @@ func quotePOSIX(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'
 // argv mode is a fixed directory guard; all caller values travel as positional
 // parameters and exec expands each one exactly once. No interactive input.
 func cmuxCommand(r OpenRequest) string {
-	parts := []string{"/bin/sh", "-c", `cd -P "$1" || exit 125; shift; exec -- "$@"`, "hush-pane", r.Dir}
+	// Dash treats exec -- as a request to run a program named "--".
+	// Reject option-like program names before exec on shells that parse flags.
+	const script = `cd -P "$1" || exit 125; shift; case "$1" in -*) exit 125;; esac; exec "$@"`
+	parts := []string{"/bin/sh", "-c", script, "hush-pane", r.Dir}
 	parts = append(parts, launchArgv(r.Launch)...)
 	for i := range parts {
 		parts[i] = quotePOSIX(parts[i])

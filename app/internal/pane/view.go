@@ -42,12 +42,14 @@ func terminalLaunch(text string) Launch {
 	if text == "" {
 		return Launch{Mode: LaunchArgv, Program: shell, Args: []string{"-i"}}
 	}
+	// A leading space protects eval from option-like text without relying on
+	// support for eval -- (absent in dash).
 	switch filepath.Base(shell) {
 	case "fish":
 		return Launch{Mode: LaunchArgv, Program: shell, Args: []string{"-i", "--init-command=" + text}}
 	case "bash", "zsh", "sh", "dash", "ash", "ksh", "mksh":
-		return Launch{Mode: LaunchArgv, Program: shell, Args: []string{"-i", "-c", `eval -- "$1"; exec "$0" -i`, shell, text}}
+		return Launch{Mode: LaunchArgv, Program: shell, Args: []string{"-i", "-c", `eval " $1"; exec "$0" -i`, shell, text}}
 	default:
-		return Launch{Mode: LaunchArgv, Program: "/bin/sh", Args: []string{"-i", "-c", `eval -- "$1"; exec "$2" -i`, "hush-pane", text, shell}}
+		return Launch{Mode: LaunchArgv, Program: "/bin/sh", Args: []string{"-i", "-c", `eval " $1"; exec "$2" -i`, "hush-pane", text, shell}}
 	}
 }
