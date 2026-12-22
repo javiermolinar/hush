@@ -88,6 +88,8 @@ func TestGoldenToolOutputViewerShowsAndCopiesRetainedResult(t *testing.T) {
 		copied = text
 		return nil
 	}})
+	// The golden frame shows the tool timestamp in UTC+1.
+	m.localTime = time.FixedZone("fixture", 60*60)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 38})
 	var lines []string
 	for i := range 42 {

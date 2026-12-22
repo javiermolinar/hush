@@ -233,10 +233,10 @@ test("ACP replay pages beyond the native observation window", { timeout: 20_000 
   await load(acp, sessionId, { allowLive: true, onFirstReplay: async () => {
     await f.h.commit(tx => tx.appendEntry(UserEntry, f.conv.id, { model: [{ role: "user", content: "live during replay", timestamp: 106 }] }), context);
   } });
-  const replayed = texts(acp, sessionId);
-  assert.equal(replayed.length, 106);
-  assert.equal(replayed[0], "history 0"); assert.equal(replayed[104], "history 104");
-  assert.equal(replayed.filter(text => text === "live during replay").length, 1);
+  // session/load drains the initial history, not subsequent live updates.
+  await acp.wait(frame => frame.method === "session/update" && frame.params.sessionId === sessionId &&
+    frame.params.update.content?.text === "live during replay");
+  assert.deepEqual(texts(acp, sessionId), [...Array.from({ length: 105 }, (_, i) => `history ${i}`), "live during replay"]);
 });
 
 test("concurrent loads on one connection cannot interleave replay", { timeout: 20_000 }, async t => {
