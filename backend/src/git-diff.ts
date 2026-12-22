@@ -160,14 +160,15 @@ export class GitDiffService implements GitDiffHost {
   #nextLane = 0;
   #queued = 0;
   #active = 0;
-  #timer?: NodeJS.Timeout;
+  #fallbackTimer?: NodeJS.Timeout;
+  #probeTimer?: NodeJS.Timeout;
   #probing = false;
-  #nextFallback = 0;
 
   constructor(private readonly h: Harness, private readonly trust: WorkspaceTrust, private readonly checkpoints: CheckpointService) {}
 
   close() {
-    clearInterval(this.#timer);
+    clearInterval(this.#fallbackTimer);
+    clearInterval(this.#probeTimer);
     this.#stop.abort();
     this.#trees.clear();
     this.#seen.clear();
@@ -190,16 +191,14 @@ export class GitDiffService implements GitDiffHost {
 
   async #probe() {
     if (this.#probing || !this.#watching.size) return;
-    if (Date.now() >= this.#nextFallback) {
-      this.#nextFallback = Date.now() + fallback;
-      // Tree edits that don't touch Git metadata (including external editors)
-      // have no reliable portable notification; refresh once per worktree.
-      this.invalidate();
+    const trees = new Set([...this.#watching.values()].flatMap(t => t.tree ? [t.tree] : []));
+    if (!trees.size) {
+      clearInterval(this.#probeTimer);
+      this.#probeTimer = undefined;
       return;
     }
     this.#probing = true;
     try {
-      const trees = new Set([...this.#watching.values()].flatMap(t => t.tree ? [t.tree] : []));
       await Promise.all([...trees].map(async tree => {
         const value = tree.value;
         if (!value) return;
@@ -219,10 +218,9 @@ export class GitDiffService implements GitDiffHost {
       thread = { peers: 0, changes: new ChangePulse(), stop: new AbortController() };
       this.#watching.set(key, thread);
     }
-    if (!this.#timer) {
-      this.#nextFallback = Date.now() + fallback;
-      this.#timer = setInterval(() => { void this.#probe(); }, checkEvery).unref();
-    }
+    // External edits and newly available checkouts need the slow fallback
+    // even when there's no Git metadata to probe.
+    this.#fallbackTimer ??= setInterval(() => this.invalidate(), fallback).unref();
     thread.peers++;
     try {
       for (;;) {
@@ -235,6 +233,7 @@ export class GitDiffService implements GitDiffHost {
           const { revision, summary, cwd, identity } = view;
           return { revision, summary: this.#remember(key, cwd, identity, summary) };
         }
+        if (thread.tree) this.#probeTimer ??= setInterval(() => { void this.#probe(); }, checkEvery).unref();
         await thread.changes.wait(generation, signal);
       }
     } finally {
@@ -243,8 +242,9 @@ export class GitDiffService implements GitDiffHost {
         this.#watching.delete(key);
       }
       if (!this.#watching.size) {
-        clearInterval(this.#timer);
-        this.#timer = undefined;
+        clearInterval(this.#fallbackTimer);
+        clearInterval(this.#probeTimer);
+        this.#fallbackTimer = this.#probeTimer = undefined;
       }
     }
   }

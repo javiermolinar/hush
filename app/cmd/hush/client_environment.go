@@ -18,15 +18,20 @@ func detectClientEnvironment(ctx context.Context) sdk.ClientEnvironment {
 	// Wrappers, launchers and shell exec optimizations can leave it unknown.
 	var parent string
 	if ppid := os.Getppid(); ppid > 1 {
-		ctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "/bin/ps", "-p", strconv.Itoa(ppid), "-o", "comm=")
-		cmd.Env = []string{"LC_ALL=C"}
-		if out, err := cmd.Output(); err == nil {
-			parent = string(out)
-		}
+		parent = parentCommand(ctx, ppid)
 	}
 	return clientEnvironment(runtime.GOOS, os.Getenv, parent)
+}
+
+func psCommand(ctx context.Context, ppid int) string {
+	ctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/ps", "-p", strconv.Itoa(ppid), "-o", "comm=")
+	cmd.Env = []string{"LC_ALL=C"}
+	if out, err := cmd.Output(); err == nil {
+		return string(out)
+	}
+	return ""
 }
 
 func clientEnvironment(goos string, getenv func(string) string, parent string) sdk.ClientEnvironment {

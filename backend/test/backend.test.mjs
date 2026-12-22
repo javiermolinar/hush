@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { isAscii } from "node:buffer";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -295,12 +296,18 @@ test("custom models resolve live Hush credentials without exposing them on the w
   assert.doesNotMatch(JSON.stringify(connection.frames) + await readFile(join(config.dataDir, "hush.log"), "utf8"), new RegExp(fixtureToken));
 });
 
+test("the standalone entry keeps one-byte source text", async () => {
+  assert.ok(isAscii(await readFile(bundle)), "escape Unicode in regex literals to keep the bundle ASCII");
+});
+
 test("local titles use the topic of the first exchange, not generic opening words", () => {
   assert.equal(topicTitle("There is a bug where other threads cannot be clicked with the mouse just using the /threads menu",
     "Fixed the tab-click bug: inactive threads now switch when clicked with the mouse."), "tab-click bug");
   assert.equal(topicTitle("It seems to be a bug. 1. Start a new thread and global skills are not showing.",
     "Fixed skills loading in new threads: global skills now appear."), "skills loading");
   assert.equal(topicTitle("Fix the café picker with detai…"), "café picker");
+  assert.equal(topicTitle("Fix O’Connor’s picker"), "O’Connor’s picker");
+  assert.equal(topicTitle("Fix the picker detai…"), "picker discussion");
   assert.equal(displayTitle({ title: "My intentionally much longer title", topicTitle: "café picker" }), "My intentionally much longer title");
 });
 

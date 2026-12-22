@@ -148,7 +148,10 @@ const wire = configureValidators(true);
 const validators = standaloneValidators(wire.ajv, wire.exports);
 const stem = "dist/hush-backend";
 const entry = stem + ".mjs";
-const main = check(await build({ ...common, entryPoints: ["backend/src/entry.ts"], outfile: entry,
+// The main bundle uses explicit task and tool names. Skip esbuild's runtime
+// name wrappers here, but preserve names in workers and SDKs (e.g. OpenAI's
+// User-Agent includes the client constructor name).
+const main = check(await build({ ...common, keepNames: false, entryPoints: ["backend/src/entry.ts"], outfile: entry,
   define: {
     HUSH_WASM_INDEX: JSON.stringify(wasmIndex),
     HUSH_SYSTEM_PROMPT: JSON.stringify(readFileSync("backend/src/prompts/system.md", "utf8")),

@@ -8,6 +8,9 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { dial } from "../../server/test/client.mjs";
 import { startBackend } from "../../dist/hush-backend.mjs";
+import { GitDiffService } from "../../dist/backend/src/git-diff.js";
+import { ChangePulse } from "../../dist/backend/src/workspace-changes.js";
+import { WorkspaceTrust } from "../../dist/backend/src/workspace-trust.js";
 
 const run = promisify(execFile), bundle = fileURLToPath(new URL("../../dist/hush-backend.mjs", import.meta.url));
 const ok = frame => { assert.equal(frame.ok, true, JSON.stringify(frame)); return frame.result; };
@@ -115,6 +118,33 @@ test("read-only Git review is negotiated, checkout-scoped, and can compare a fil
     await app?.close();
     await rm(home, { recursive: true, force: true });
   }
+});
+
+test("a watch outside Git parks until the slow fallback discovers a checkout", { timeout: 5000 }, async t => {
+  const home = await realpath(await mkdtemp("/tmp/hush-git-fallback-"));
+  const cwd = join(home, "project"), trust = new WorkspaceTrust(join(home, ".hush"));
+  const service = new GitDiffService(undefined, trust, undefined);
+  t.after(async () => { service.close(); await rm(home, { recursive: true, force: true }); });
+  await mkdir(cwd);
+  await trust.change(cwd, "grant", t.signal);
+  const target = { cwd };
+  const initial = await service.wait({ target }, t.signal);
+  assert.ok(initial.error);
+
+  const parked = Promise.withResolvers(), wait = ChangePulse.prototype.wait;
+  t.mock.method(ChangePulse.prototype, "wait", function (...args) {
+    parked.resolve();
+    return wait.apply(this, args);
+  });
+  const timers = t.mock.method(globalThis, "setInterval");
+  const update = service.wait({ target, after: initial.revision }, t.signal);
+  await parked.promise;
+  assert.deepEqual(timers.mock.calls.map(call => call.arguments[1]), [20_000]);
+  const env = { HOME: home, PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  await run("git", ["init", "-q", "-b", "main"], { cwd, env });
+  await run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "seed"], { cwd, env });
+  timers.mock.calls[0].arguments[0]();
+  assert.equal((await update).summary.branch, "main");
 });
 
 test("Git watches share one linked-worktree scan and observe tool writes, index and HEAD", { timeout: 15_000 }, async t => {

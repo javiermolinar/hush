@@ -19,7 +19,7 @@ const (
 
 var (
 	workspaceSkillName  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
-	workspaceSkillToken = regexp.MustCompile(`^[A-Za-z0-9_-]{44,512}$`)
+	workspaceSkillToken = tokenPattern{44, 512}
 )
 
 // WorkspaceSkill is an eligible text skill in a thread or draft scope. The

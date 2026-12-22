@@ -48,11 +48,13 @@ const filler = new Set(("a an and are as at be been being by can can't cannot co
   "which who will with would you your about again also check could details fix fixed help maybe need review seems think trying want way work").split(" "));
 const generic = new Set(["bug", "issue", "problem", "change", "changes", "thing", "thread", "new", "start", "global"]);
 const titleVerbs = new Set(["load", "start", "reload", "show", "build", "link", "test", "update"]);
-const titleWord = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*(?:[._'’-][\p{L}\p{M}\p{N}]+)*/gu;
+// esbuild leaves regex literals untouched. Escape the curly apostrophe and
+// ellipsis so V8 can keep the entire standalone script as a one-byte string.
+const titleWord = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*(?:[._'\u2019-][\p{L}\p{M}\p{N}]+)*/gu;
 
 function topicWords(text: string) {
   // A bounded excerpt may end in the middle of a word. Don't turn that fragment into a name.
-  return [...text.replace(/\S+…$/u, "").matchAll(titleWord)].flatMap(match => {
+  return [...text.replace(/\S+\u2026$/u, "").matchAll(titleWord)].flatMap(match => {
     const word = match[0], key = word.toLowerCase();
     const aliases = [key, ...key.split("-")].map(part => part.replace(/(?:ing|ed)$/, "").replace(/s$/, ""));
     return filler.has(key) || !/\p{L}/u.test(word) || Array.from(word).length > 32 ? [] :

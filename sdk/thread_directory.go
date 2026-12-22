@@ -2,7 +2,6 @@ package sdk
 
 import (
 	"context"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -20,7 +19,7 @@ const (
 	threadDirectoryArchive       = "ext.threadDirectory.archive"
 )
 
-var directoryCursor = regexp.MustCompile(`^[A-Za-z0-9_-]{1,512}$`)
+var directoryCursor = tokenPattern{1, 512}
 
 // ThreadDirectoryRow is the optional index of an ownerless thread's display
 // metadata. Unknown names and dates are absent, never inferred from its ID.

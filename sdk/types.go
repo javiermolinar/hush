@@ -253,8 +253,18 @@ var (
 	ErrStoreIncompatible = errors.New("incompatible or fenced Hush history; no automatic migration")
 )
 
-func token(s string) bool {
-	if len(s) < 1 || len(s) > 160 {
+type tokenPattern struct{ min, max int }
+
+var wireToken = tokenPattern{1, 160}
+
+func token(s string) bool { return wireToken.MatchString(s) }
+
+func (p tokenPattern) String() string {
+	return fmt.Sprintf(`^[A-Za-z0-9_-]{%d,%d}$`, p.min, p.max)
+}
+
+func (p tokenPattern) MatchString(s string) bool {
+	if len(s) < p.min || len(s) > p.max {
 		return false
 	}
 	for _, c := range s {

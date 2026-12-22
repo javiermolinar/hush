@@ -4,6 +4,7 @@ import (
 	"bytes"
 	_ "embed"
 	"fmt"
+	"regexp"
 	"sync"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -12,6 +13,9 @@ import (
 //go:generate go run ./internal/copy-schema
 //go:embed internal/core.schema.json
 var coreSchema []byte
+
+//go:embed internal/hello.schema.json
+var helloSchema []byte
 
 //go:embed internal/intro.schema.json
 var introSchema []byte
@@ -30,6 +34,7 @@ const stateProperty = "state/properties/"
 var imagesWire = lazySchema(imagesSchema, "urn:hush:protocol:images:1", "successEnvelope")
 var threadDirectoryWire = lazySchema(threadDirectorySchema, "urn:hush:protocol:thread-directory:1", "successEnvelope", "successEnvelopeV2", "successWorkspace", "successWorkspaceSearch")
 var intros = lazySchema(introSchema, "urn:hush:protocol:intro:1", "successEnvelope", "successEnvelopeV2")
+var helloWire = lazySchema(helloSchema, "urn:hush:protocol:core:1", "request", "success")
 var wireSchema = lazySchema(coreSchema, "urn:hush:protocol:core:1",
 	"request", "success", "failureReply", "state", "stateEnd", "patch", "entry", "text", "thinkingBlock",
 	stateProperty+"thread", stateProperty+"agent", stateProperty+"usage",
@@ -42,8 +47,35 @@ func lazySchema(data []byte, url string, keys ...string) func() map[string]*json
 	return sync.OnceValue(func() map[string]*jsonschema.Schema { return loadSchema(data, url, keys...) })
 }
 
+type methodPattern struct {
+	expr  string
+	match func(string) bool
+}
+
+func (p *methodPattern) String() string            { return p.expr }
+func (p *methodPattern) MatchString(s string) bool { return p.match(s) }
+
+var schemaPatterns = [...]jsonschema.Regexp{
+	wireToken, directoryCursor,
+	&methodPattern{`^[A-Za-z][A-Za-z0-9_-]{0,63}$`, validExtSegment},
+	&methodPattern{`^ext\.[A-Za-z][A-Za-z0-9_-]{0,63}\.[A-Za-z][A-Za-z0-9_-]{0,63}$`, isExtensionMethod},
+}
+
+// Go expands counted repetitions into large regexp programs. Reuse the SDK
+// checks for exact matches in our embedded schemas, including during schema
+// compilation. A changed pattern falls back to the library's default engine.
+func schemaRegexp(pattern string) (jsonschema.Regexp, error) {
+	for _, p := range schemaPatterns {
+		if pattern == p.String() {
+			return p, nil
+		}
+	}
+	return regexp.Compile(pattern)
+}
+
 func loadSchema(data []byte, url string, keys ...string) map[string]*jsonschema.Schema {
 	c := jsonschema.NewCompiler()
+	c.UseRegexpEngine(schemaRegexp)
 	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(data))
 	if err != nil {
 		panic(err)
@@ -62,7 +94,13 @@ func loadSchema(data []byte, url string, keys ...string) map[string]*jsonschema.
 }
 
 func schemaCheck(name string, value any) error {
-	if err := wireSchema()[name].Validate(value); err != nil {
+	schemas := wireSchema
+	if name == "request" || name == "success" {
+		if frame, ok := value.(map[string]any); ok && frame["method"] == "hello" {
+			schemas = helloWire
+		}
+	}
+	if err := schemas()[name].Validate(value); err != nil {
 		return fmt.Errorf("%w: schema %s", ErrProtocol, name)
 	}
 	return nil
