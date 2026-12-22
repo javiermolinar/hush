@@ -4,7 +4,7 @@
 <p align="center"><strong>A quiet TUI for durable agents</strong></p>
 
 Closing a terminal shouldn’t cancel the run. Hush keeps the work in a separate
-[Pi Durable](https://github.com/earendil-works/pi/tree/v1.10.0/packages/durable)
+[Pi Durable](https://github.com/earendil-works/pi/tree/v1.11.0/packages/durable)
 backend. Open `/threads` when you come back and pick up the same conversation.
 
 <a name="build-and-verify-the-installable-binary"></a>

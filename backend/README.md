@@ -45,9 +45,9 @@ for titles, managed worktrees, schedules and checkpoints.
 
 ## Pi Durable references
 
-Use the pinned [spec](https://github.com/earendil-works/pi/blob/v1.10.0/packages/durable/docs/spec.md)
-as the authority on Durable behavior. See the [README](https://github.com/earendil-works/pi/blob/v1.10.0/packages/durable/README.md)
-for concepts and APIs, and the [changelog](https://github.com/earendil-works/pi/blob/v1.10.0/packages/durable/CHANGELOG.md)
+Use the pinned [spec](https://github.com/earendil-works/pi/blob/v1.11.0/packages/durable/docs/spec.md)
+as the authority on Durable behavior. See the [README](https://github.com/earendil-works/pi/blob/v1.11.0/packages/durable/README.md)
+for concepts and APIs, and the [changelog](https://github.com/earendil-works/pi/blob/v1.11.0/packages/durable/CHANGELOG.md)
 for version changes. `node_modules/@earendil-works/pi-durable/` includes the matching README and changelog
 after dependency setup. Follow the [Pi upgrade workflow](../CONTRIBUTING.md#upgrade-pi-dependencies)
 when changing the pin.
