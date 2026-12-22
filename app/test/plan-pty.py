@@ -44,10 +44,10 @@ def wait_for(*texts, timeout=5):
     raise AssertionError(f"did not see {texts!r}: {ansi.sub(b'', pending)[-1500:]!r}")
 
 
-def submit(text):
-    os.write(master, text.encode("utf-8"))
+def paste_draft(text):
+    # Deliver one edit so unrelated repaints cannot split the draft across frames.
+    os.write(master, b"\x1b[200~" + text.encode("utf-8") + b"\x1b[201~")
     wait_for(text)
-    os.write(master, b"\r")
 
 
 def leader_plan():
@@ -80,7 +80,8 @@ def open_plan(title):
 try:
     if mode == "save":
         wait_for("ask anything")
-        submit(draft)
+        paste_draft(draft)
+        os.write(master, b"\r")
         wait_for("Saved the plan.")
         open_plan("Interface preferences")
         wait_for("Interface preferences · r1", "Run 1 here @ r1", "w new worktree")
@@ -92,8 +93,7 @@ try:
         os.write(master, b"\x1b")
     elif mode == "startup-default":
         wait_for("Message…")
-        os.write(master, b"keep this draft")
-        wait_for("keep this draft")
+        paste_draft("keep this draft")
         os.write(master, b"\x10")  # Ctrl+P opens the workspace tree.
         wait_for("ALL PLANS", "Interface preferences")
         os.write(master, b"\x1b[B\r")  # Move from the workspace to its first plan.
@@ -102,8 +102,7 @@ try:
         wait_for("keep this draft")
     elif mode == "startup":
         wait_for("ask anything")
-        os.write(master, b"keep this draft")
-        wait_for("keep this draft")
+        paste_draft("keep this draft")
         leader_plan()
         wait_for("Plans", "Interface preferences")
         os.write(master, b"\r")
@@ -113,8 +112,7 @@ try:
         os.write(master, b"\x1b")
     elif mode == "chat":
         wait_for("ask anything")
-        os.write(master, b"keep this draft")
-        wait_for("keep this draft")
+        paste_draft("keep this draft")
         leader_plan()
         wait_for("Plans", "Interface preferences")
         os.write(master, b"\r")
@@ -150,8 +148,7 @@ try:
         wait_for("Preference round", "Plan run finished · 1 done", timeout=10)
     elif mode == "catalog":
         wait_for("ask anything")
-        os.write(master, b"keep this draft")
-        wait_for("keep this draft")
+        paste_draft("keep this draft")
         leader_plan()
         wait_for("all workspaces", "Interface preferences", "Workspace")
         os.write(master, b"\r")
