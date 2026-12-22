@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -147,6 +147,113 @@ test("a watch outside Git parks until the slow fallback discovers a checkout", {
   assert.equal((await update).summary.branch, "main");
 });
 
+async function traceGit(bin, trace, env) {
+  const realGit = (await run("which", ["git"], { env })).stdout.trim();
+  const quote = str => "'" + str.replaceAll("'", "'\\''") + "'";
+  await writeFile(join(bin, "git"), `#!/bin/sh\nprintf '%s\\n' "$*" >> ${quote(trace)}\nexec ${quote(realGit)} "$@"\n`, { mode: 0o700 });
+}
+
+test("a shared checkout probe stops when its last watch cancels", { timeout: 4_000 }, async t => {
+  const home = await realpath(await mkdtemp("/tmp/hush-git-cancel-"));
+  const cwd = join(home, "project"), started = join(home, "started"), path = process.env.PATH;
+  const trust = new WorkspaceTrust(join(home, ".hush"));
+  const peers = [new AbortController(), new AbortController()];
+  t.after(async () => {
+    for (const peer of peers) peer.abort();
+    process.env.PATH = path;
+    await rm(home, { recursive: true, force: true });
+  });
+  await mkdir(cwd);
+  await trust.change(cwd, "grant", t.signal);
+  await writeFile(join(home, "git"), `#!/bin/sh\necho started >> '${started}'\nexec sleep 6\n`, { mode: 0o700 });
+  process.env.PATH = home + delimiter + path;
+  const probes = peers.map(({ signal }) => trust.withGit(cwd, signal, () => assert.fail(), undefined, true));
+  const results = Promise.allSettled(probes);
+  while (!await stat(started).catch(() => false)) await sleep(10, undefined, { signal: t.signal });
+  peers[0].abort();
+  let stopped = false;
+  void results.then(() => { stopped = true; });
+  await sleep(50);
+  assert.equal(stopped, false);
+  peers[1].abort();
+  for (const result of await results) assert.equal(result.reason.name, "AbortError");
+});
+
+test("same-directory watches batch discovery and recheck a clean tree on the external edit fallback", { timeout: 10_000 }, async t => {
+  const home = await realpath(await mkdtemp("/tmp/hush-git-pool-"));
+  const cwd = join(home, "project"), bin = join(home, "bin"), trace = join(home, "trace");
+  const trust = new WorkspaceTrust(join(home, ".hush"));
+  const harness = { commit: fn => fn({ conversation: () => ({}), doc: () => ({ cwd }) }), snapshot: () => ({ cwd }) };
+  const service = new GitDiffService(harness, trust, { latestFileSnapshot: () => undefined });
+  const env = { HOME: home, PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  t.after(async () => {
+    process.env.PATH = env.PATH;
+    service.close();
+    await rm(home, { recursive: true, force: true });
+  });
+  await mkdir(cwd);
+  await mkdir(bin);
+  const git = (...args) => run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", ...args], { cwd, env });
+  await git("init", "-q", "-b", "main");
+  await writeFile(join(cwd, "tracked"), "seed\n");
+  await git("add", ".");
+  await git("commit", "-qm", "seed");
+  await trust.change(cwd, "grant", t.signal);
+  await traceGit(bin, trace, env);
+  process.env.PATH = bin + delimiter + env.PATH;
+
+  const targets = ["1", "2", "3", "4"].map(threadId => ({ threadId }));
+  const initial = await Promise.all(targets.map(target => service.wait({ target }, t.signal)));
+  for (const view of initial) assert.deepEqual(view.summary.files, []);
+  const wait = ChangePulse.prototype.wait, timers = t.mock.method(globalThis, "setInterval");
+  let parked = Promise.withResolvers(), count = 0;
+  t.mock.method(ChangePulse.prototype, "wait", function (...args) {
+    if (++count % targets.length === 0) parked.resolve();
+    return wait.apply(this, args);
+  });
+  const updates = Promise.all(targets.map((target, i) => service.wait({ target, after: initial[i].revision }, t.signal)));
+  await parked.promise;
+  const refresh = timers.mock.calls.find(call => call.arguments[1] === 20_000).arguments[0];
+  await writeFile(trace, "");
+  parked = Promise.withResolvers();
+  refresh();
+  await parked.promise;
+  const commands = (await readFile(trace, "utf8")).trimEnd().split("\n");
+  const probes = commands.filter(line => line.includes(" --show-toplevel ")).length;
+  assert.ok(probes >= 2 && probes < targets.length * 2, commands.join("\n"));
+  assert.equal(commands.filter(line => line.includes(" status ")).length, 1);
+  assert.ok(!commands.some(line => line.includes(" diff ")));
+
+  await writeFile(join(cwd, "untracked"), "external addition\n");
+  refresh();
+  for (const view of await updates) assert.deepEqual(view.summary.files.map(file => file.status), ["?"]);
+
+  await rm(join(cwd, "untracked"));
+  service.invalidate();
+  parked = Promise.withResolvers();
+  const edits = Promise.all(targets.map((target, i) => service.wait({ target, after: initial[i].revision }, t.signal)));
+  await parked.promise;
+  await writeFile(join(cwd, "tracked"), "external edit\n");
+  timers.mock.calls.at(-1).arguments[0]();
+  for (const view of await edits) assert.deepEqual(view.summary.files.map(file => file.status), ["M"]);
+
+  // Replace the repository inside the same granted directory between the
+  // concurrent initial discoveries and the final pre-publication checks.
+  const ready = Promise.withResolvers(), resume = Promise.withResolvers();
+  let verifying = 0;
+  harness.snapshot = async () => {
+    if (++verifying === targets.length) ready.resolve();
+    await resume.promise;
+    return { cwd };
+  };
+  const pending = Promise.all(targets.map(target => service.wait({ target }, t.signal)));
+  await ready.promise;
+  await rename(join(cwd, ".git"), join(home, "previous"));
+  await git("init", "-q", "-b", "replacement");
+  resume.resolve();
+  for (const view of await pending) assert.match(view.error.message, /Invalid workspace/);
+});
+
 test("Git watches share one linked-worktree scan and observe tool writes, index and HEAD", { timeout: 15_000 }, async t => {
   const home = await realpath(await mkdtemp("/tmp/hush-git-watch-"));
   const agentDir = join(home, ".hush"), dataDir = join(agentDir, "runtime"), socket = join(dataDir, "hush.sock");
@@ -174,9 +281,7 @@ test("Git watches share one linked-worktree scan and observe tool writes, index 
   await git(primary, "add", ".");
   await git(primary, "commit", "-qm", "seed");
   await git(primary, "worktree", "add", "-qb", "review", cwd);
-  const realGit = (await run("which", ["git"], { env })).stdout.trim();
-  const quote = str => "'" + str.replaceAll("'", "'\\''") + "'";
-  await writeFile(join(bin, "git"), `#!/bin/sh\nprintf '%s\\n' "$*" >> ${quote(trace)}\nexec ${quote(realGit)} "$@"\n`, { mode: 0o700 });
+  await traceGit(bin, trace, env);
   const spawns = async () => (await readFile(trace, "utf8")).trimEnd().split("\n");
   const scans = rows => rows.filter(row => row.includes(" --raw --numstat "));
   await trust("grant", cwd);

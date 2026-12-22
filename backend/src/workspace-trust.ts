@@ -4,6 +4,7 @@ import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdi
   watch, writeFileSync, type FSWatcher } from "node:fs";
 import { lstat, open, realpath, statfs } from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs, promisify } from "node:util";
 import { WireError } from "../../server/src/wire.js";
 import { hushDirectory } from "./config.js";
@@ -433,14 +434,48 @@ export class WorkspaceTrust {
     return { ...identity, stamp };
   }
 
+  // Batch only passive watches that are waiting for the same exact directory.
+  // Remove the batch BEFORE Git starts: a later verification must never join a
+  // probe that could already have observed the previous checkout.
+  readonly #pendingDiscovery = new Map<string, { peers: AbortSignal[]; probe: Promise<GitWorkspaceIdentity> }>();
+
+  #watchDiscovery(cwd: DirectoryIdentity, peer: AbortSignal) {
+    const id = key(record("work", cwd));
+    const pending = this.#pendingDiscovery.get(id);
+    if (pending) {
+      pending.peers.push(peer);
+      return pending.probe;
+    }
+    const peers = [peer];
+    const probe = delay(5).then(async () => {
+      this.#pendingDiscovery.delete(id);
+      // Keep the worker lanes until Git settles, but stop as soon as every
+      // participant has disconnected or reached its own deadline.
+      const shared = new AbortController();
+      const cancel = () => { if (peers.every(s => s.aborted)) shared.abort(); };
+      for (const signal of peers) signal.addEventListener("abort", cancel);
+      try {
+        cancel();
+        shared.signal.throwIfAborted();
+        if (!sameDirectory(cwd, await directory(cwd.path))) throw failure("workspace");
+        if (!this.#stamp(cwd, shared.signal)) throw failure("grant");
+        return await resolveGitWorkspace(cwd, shared.signal);
+      } finally {
+        for (const signal of peers) signal.removeEventListener("abort", cancel);
+      }
+    });
+    this.#pendingDiscovery.set(id, { peers, probe });
+    return probe;
+  }
+
   // Recheck the directory, repository and grant at the operation boundary.
   // Start the action in the same turn as the final authoritative grant read.
   async withGit<T>(workspace: string, signal: AbortSignal, action: (identity: GitWorkspaceIdentity) => T | Promise<T>,
-      expected?: GitWorkspaceIdentity): Promise<T> {
+      expected?: GitWorkspaceIdentity, batchWatch = false): Promise<T> {
     signal.throwIfAborted();
     const cwd = await directory(workspace);
     if (!this.#stamp(cwd, signal)) throw failure("grant");
-    const identity = await resolveGitWorkspace(cwd, signal);
+    const identity = await (batchWatch ? this.#watchDiscovery(cwd, signal) : resolveGitWorkspace(cwd, signal));
     if ((expected && !sameWorkspace(identity, expected)) || !sameDirectory(cwd, await directory(workspace))) throw failure("workspace");
     if (!this.#stamp(cwd, signal)) throw failure("grant");
     return action(identity);

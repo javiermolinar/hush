@@ -91,12 +91,17 @@ connection. Close the passive connection to cancel it. Clients can use
 `ext.gitDiff.summary` when this capability is absent, or to get a fresh file
 locator or compare against a checkpoint.
 
-The standalone host shares the expensive comparison across clients of the
-same verified worktree. A write-capable tool completion refreshes watched
-checkouts when the tool cannot report which checkout it changed. Changes to
-HEAD or the index also trigger a refresh. Other outside edits are picked up on
-a 20-second host-side fallback. No reply is sent when the observation is
-unchanged.
-Workspace grants and the thread's checkout are rechecked before each
-published snapshot; a cached comparison is not authorization. The
-[Go SDK](../../sdk/git_diff.go) exposes `WatchGitDiff`.
+The standalone host shares the comparison across clients of the same verified
+worktree. Concurrent watches of the same exact directory can also share a
+pending checkout probe. The host rechecks workspace grants and the thread's
+checkout before each published snapshot; a cached comparison is not
+authorization.
+
+A write-capable tool completion refreshes watched checkouts when the tool
+cannot report which checkout it changed. Changes to HEAD or the index also
+trigger a refresh. The host checks Git metadata on filesystem notifications
+and every five seconds to catch dropped events. If watching is unsupported,
+it polls metadata every 500 ms. A 20-second host-side fallback picks up other
+outside edits. No reply is sent when the observation is unchanged.
+
+The [Go SDK](../../sdk/git_diff.go) exposes `WatchGitDiff`.

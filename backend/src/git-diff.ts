@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { watch, type FSWatcher } from "node:fs";
 import { lstat } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import { AgentDoc, type ConversationId, type Harness } from "@earendil-works/pi-durable";
 import { gitDiffFiles, gitDiffLines, type GitDiffFile, type GitDiffHost, type GitDiffLine, type GitDiffRange,
@@ -15,7 +16,8 @@ import { ChangePulse, observe, WorkspaceRevisions } from "./workspace-changes.js
 
 const maxObservations = 128;
 const maxWatchThreads = 64;
-const checkEvery = 500;
+const pollInterval = 500;
+const missedEventInterval = 5_000;
 const fallback = 20_000;
 const lifetime = 2 * 60_000;
 const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -123,7 +125,7 @@ type Observation = { target: string; cwd: string; identity: GitWorkspaceIdentity
   commit: string; files: GitDiffFile[]; expires: number };
 type WorktreeSnapshot = Pick<Summary, "commit" | "files" | "branch"> & { stamp: string; expires: number };
 type Worktree = { identity: GitWorkspaceIdentity; version: number; value?: WorktreeSnapshot;
-  flight?: Promise<WorktreeSnapshot> };
+  flight?: Promise<WorktreeSnapshot>; clean?: WorktreeSnapshot; stopProbe?: () => void };
 type ThreadSnapshot = { revision: string } & ({ summary: Summary; cwd: string; identity: GitWorkspaceIdentity } |
   { error: { code: string; message: string } });
 type WatchedThread = { peers: number; changes: ChangePulse; stop: AbortController; tree?: Worktree;
@@ -136,17 +138,75 @@ const threadOf = (target: GitDiffTarget) => "threadId" in target ? Number(target
 const directoryKey = (dir: DirectoryIdentity) => [dir.path, String(dir.device), String(dir.inode), String(dir.birth)];
 const treeKey = (id: GitWorkspaceIdentity) => JSON.stringify([directoryKey(id.root), directoryKey(id.gitDir), directoryKey(id)]);
 
-async function treeStamp({ root, gitDir, path: common }: GitWorkspaceIdentity, branch?: string) {
+function metadataPaths({ root, gitDir, path: common }: GitWorkspaceIdentity, branch?: string) {
   // HEAD and index belong to the linked checkout; the current ref and
   // packed-refs may live in the shared repository. Only stat metadata here.
   const paths = [join(root.path, ".git"), join(gitDir.path, "HEAD"), join(gitDir.path, "index"),
     join(gitDir.path, "logs/HEAD"), join(gitDir.path, "config.worktree"), join(common, "packed-refs"),
     join(common, "config"), join(common, "reftable/tables.list")];
   if (branch && validPath(branch)) paths.push(join(common, "refs/heads", branch));
+  return paths;
+}
+
+async function treeStamp(paths: string[]) {
   return (await Promise.all(paths.map(async path => {
     const s = await lstat(path, { bigint: true }).catch(() => undefined);
     return s ? `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}` : "-";
   }))).join("/");
+}
+
+// Git replaces metadata by rename. Watch parent directories, not the old
+// inodes, and confirm coalesced hints against the stamp before spawning Git.
+function monitorTree(tree: Worktree, value: WorktreeSnapshot, dirty: () => void) {
+  const paths = metadataPaths(tree.identity, value.branch);
+  const dirs = new Map<string, Set<string>>();
+  for (const path of paths) {
+    const parent = dirname(path);
+    if (!dirs.has(parent)) dirs.set(parent, new Set());
+    dirs.get(parent)!.add(basename(path));
+  }
+  const watchers: FSWatcher[] = [];
+  let closed = false, queued = false, pending: NodeJS.Timeout | undefined;
+  // Cover the gap between the scan and arming, and bound missed events on
+  // filesystems that silently drop notifications. Restore fast polling if
+  // the host cannot watch a directory.
+  let interval = missedEventInterval;
+  const probe = async () => {
+    pending = undefined;
+    queued = false;
+    const stamp = await treeStamp(paths);
+    if (closed) return;
+    if (stamp !== value.stamp) dirty();
+    else pending = setTimeout(probe, queued ? 50 : interval).unref();
+  };
+  const wake = () => {
+    if (closed || queued) return;
+    queued = true;
+    // During a scan, remember one follow-up rather than starting another.
+    if (!pending) return;
+    clearTimeout(pending);
+    pending = setTimeout(probe, 50).unref();
+  };
+  for (const [dir, names] of dirs) {
+    try {
+      const watcher = watch(dir, { persistent: false }, (_, name) => {
+        if (!name || names.has(name)) wake();
+      });
+      watcher.on("error", () => { watcher.close(); interval = pollInterval; wake(); });
+      watchers.push(watcher);
+    } catch (error) {
+      // logs and reftable directories need not exist in a healthy repository.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT" &&
+          (dir === join(tree.identity.gitDir.path, "logs") || dir === join(tree.identity.path, "reftable"))) continue;
+      interval = pollInterval;
+    }
+  }
+  pending = setTimeout(probe, 50).unref();
+  return () => {
+    closed = true;
+    clearTimeout(pending);
+    for (const watcher of watchers) watcher.close();
+  };
 }
 
 export class GitDiffService implements GitDiffHost {
@@ -161,51 +221,42 @@ export class GitDiffService implements GitDiffHost {
   #queued = 0;
   #active = 0;
   #fallbackTimer?: NodeJS.Timeout;
-  #probeTimer?: NodeJS.Timeout;
-  #probing = false;
 
   constructor(private readonly h: Harness, private readonly trust: WorkspaceTrust, private readonly checkpoints: CheckpointService) {}
 
   close() {
     clearInterval(this.#fallbackTimer);
-    clearInterval(this.#probeTimer);
+    for (const tree of this.#trees.values()) tree.stopProbe?.();
     this.#stop.abort();
     this.#trees.clear();
     this.#seen.clear();
   }
 
-  invalidate() {
+  invalidate(periodic = false) {
     // Dirty the bounded cache and wake waiters; each watch rechecks its own
     // authority before using the shared worktree scan.
-    for (const tree of this.#trees.values()) this.#dirty(tree);
+    for (const tree of this.#trees.values()) this.#dirty(tree, periodic);
     for (const thread of this.#watching.values()) {
       if (!thread.tree) thread.changes.emit();
     }
   }
 
-  #dirty(tree: Worktree) {
+  #dirty(tree: Worktree, periodic = false) {
+    tree.clean = periodic && tree.value?.files.length === 0 ? tree.value : undefined;
+    tree.stopProbe?.();
+    tree.stopProbe = undefined;
     tree.version++;
     tree.value = undefined;
     for (const thread of this.#watching.values()) if (thread.tree === tree) thread.changes.emit();
   }
 
-  async #probe() {
-    if (this.#probing || !this.#watching.size) return;
-    const trees = new Set([...this.#watching.values()].flatMap(t => t.tree ? [t.tree] : []));
-    if (!trees.size) {
-      clearInterval(this.#probeTimer);
-      this.#probeTimer = undefined;
-      return;
+  #attach(thread: WatchedThread, next?: Worktree) {
+    const previous = thread.tree;
+    thread.tree = next;
+    if (previous?.stopProbe && ![...this.#watching.values()].some(t => t.tree === previous)) {
+      previous.stopProbe();
+      previous.stopProbe = undefined;
     }
-    this.#probing = true;
-    try {
-      await Promise.all([...trees].map(async tree => {
-        const value = tree.value;
-        if (!value) return;
-        const stamp = await treeStamp(tree.identity, value.branch);
-        if (!this.#stop.signal.aborted && tree.value === value && value.stamp !== stamp) this.#dirty(tree);
-      }));
-    } finally { this.#probing = false; }
   }
 
   async wait({ target, after }: GitDiffWatch, peer: AbortSignal): Promise<GitDiffUpdate> {
@@ -220,7 +271,7 @@ export class GitDiffService implements GitDiffHost {
     }
     // External edits and newly available checkouts need the slow fallback
     // even when there's no Git metadata to probe.
-    this.#fallbackTimer ??= setInterval(() => this.invalidate(), fallback).unref();
+    this.#fallbackTimer ??= setInterval(() => this.invalidate(true), fallback).unref();
     thread.peers++;
     try {
       for (;;) {
@@ -233,18 +284,19 @@ export class GitDiffService implements GitDiffHost {
           const { revision, summary, cwd, identity } = view;
           return { revision, summary: this.#remember(key, cwd, identity, summary) };
         }
-        if (thread.tree) this.#probeTimer ??= setInterval(() => { void this.#probe(); }, checkEvery).unref();
+        const tree = thread.tree;
+        if (tree?.value) tree.stopProbe ??= monitorTree(tree, tree.value, () => this.#dirty(tree));
         await thread.changes.wait(generation, signal);
       }
     } finally {
       if (--thread.peers === 0) {
         thread.stop.abort();
         this.#watching.delete(key);
+        this.#attach(thread);
       }
       if (!this.#watching.size) {
         clearInterval(this.#fallbackTimer);
-        clearInterval(this.#probeTimer);
-        this.#fallbackTimer = this.#probeTimer = undefined;
+        this.#fallbackTimer = undefined;
       }
     }
   }
@@ -270,18 +322,20 @@ export class GitDiffService implements GitDiffHost {
       const cwd = await this.#cwd(target, ctx, signal);
       // Each thread must still authorize its own exact directory. A shared
       // checkout, or a cached successful observation, is not a grant.
-      const identity = await this.trust.withGit(cwd, signal, value => value);
-      const tree = thread.tree = this.#worktree(treeKey(identity), identity);
+      const batch = this.#watching.size > 1;
+      const identity = await this.trust.withGit(cwd, signal, value => value, undefined, batch);
+      const tree = this.#worktree(treeKey(identity), identity);
+      this.#attach(thread, tree);
       const [{ commit, files, branch }, checkpoint] = await Promise.all([
         this.#headStats(tree, signal), id === undefined ? undefined : this.checkpoints.latestFileSnapshot(id, ctx),
       ]);
-      await this.#verify(id, cwd, identity, ctx, signal);
+      await this.#verify(id, cwd, identity, ctx, signal, batch);
       const summary: Summary = { range: "head", commit, checkpoint: checkpoint !== undefined, files,
         ...(branch && { branch }) };
       return { revision: this.#revisions.of([key, cwd, treeKey(identity), summary]), summary, cwd, identity };
     } catch (failure) {
       life.throwIfAborted();
-      thread.tree = undefined;
+      this.#attach(thread);
       const e = signal.aborted ? new WireError("limit") : failure instanceof WireError ? failure : new WireError("internal");
       const error = { code: e.code, message: e.message };
       return { revision: this.#revisions.of([key, error]), error };
@@ -313,11 +367,17 @@ export class GitDiffService implements GitDiffHost {
     for (;;) {
       signal.throwIfAborted();
       if (tree.value && tree.value.expires > Date.now()) return tree.value;
+      // A cached scan can predate the first wait and expire before the
+      // fallback. Wake any other waiters before replacing its monitor.
+      if (tree.value) this.#dirty(tree);
       const version = tree.version;
       // Reuse the flight even if a write dirtied it, then refresh instead of
       // launching overlapping Git processes for the same worktree.
-      const flight = tree.flight ??= this.#computeHead(tree.identity).then(result => {
-        if (tree.version === version) tree.value = result;
+      const flight = tree.flight ??= this.#computeHead(tree.identity, tree.clean).then(result => {
+        if (tree.version === version) {
+          tree.clean = undefined;
+          tree.value = result;
+        }
         return result;
       }).finally(() => { tree.flight = undefined; });
       // The peer's wait is already abortable. Keep the worker lane until
@@ -325,16 +385,29 @@ export class GitDiffService implements GitDiffHost {
       await flight;
       signal.throwIfAborted();
       if (tree.value) return tree.value; // only the current generation publishes
-
     }
   }
 
-  async #computeHead(identity: GitWorkspaceIdentity): Promise<WorktreeSnapshot> {
+  async #computeHead(identity: GitWorkspaceIdentity, clean?: WorktreeSnapshot): Promise<WorktreeSnapshot> {
     const signal = AbortSignal.any([this.#stop.signal, AbortSignal.timeout(4_000)]);
     const root = identity.root.path;
     await checkFilters(root, signal);
+    // A previously clean branch can skip the diff on a periodic refresh. Porcelain
+    // v2 reports both HEAD and cleanliness in one process. Any change, unknown
+    // record or unsupported option goes through the regular comparison.
+    if (clean?.branch && clean.branch !== "(detached)" &&
+        await treeStamp(metadataPaths(identity, clean.branch)) === clean.stamp) {
+      // Reserve most of the scan deadline for the full comparison on slow trees.
+      const quick = AbortSignal.any([signal, AbortSignal.timeout(250)]);
+      const status = await git(root, quick, "status", "--porcelain=v2", "--branch", "--no-ahead-behind",
+        "--no-renames", "--ignore-submodules=dirty", "--untracked-files=all", "-z").catch(() => "");
+      const header = `# branch.oid ${clean.commit}\0# branch.head ${clean.branch}\0`;
+      if (status.startsWith(header) && /^(?:# branch\.(?:upstream|ab) [^\0]+\0)*$/.test(status.slice(header.length))) {
+        return { ...clean, expires: Date.now() + fallback };
+      }
+    }
     const branch = await this.#branch(root, signal);
-    const stamp = await treeStamp(identity, branch);
+    const stamp = await treeStamp(metadataPaths(identity, branch));
     const commit = await this.#head(root, signal);
     const files = await this.#files(root, commit, commit, signal);
     return { commit, files, branch, stamp, expires: Date.now() + fallback };
@@ -352,9 +425,10 @@ export class GitDiffService implements GitDiffHost {
     return cwd;
   }
 
-  async #verify(id: ConversationId | undefined, cwd: string, identity: GitWorkspaceIdentity, ctx: Context, signal: AbortSignal) {
+  async #verify(id: ConversationId | undefined, cwd: string, identity: GitWorkspaceIdentity, ctx: Context, signal: AbortSignal,
+      batchWatch = false) {
     if (id !== undefined && (await this.h.snapshot(AgentDoc, id, ctx))?.cwd !== cwd) throw new WireError("invalid_cursor");
-    await this.trust.withGit(cwd, signal, () => {}, identity);
+    await this.trust.withGit(cwd, signal, () => {}, identity, batchWatch);
   }
 
   async #head(root: string, signal: AbortSignal) {
