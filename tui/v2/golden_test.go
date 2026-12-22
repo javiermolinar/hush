@@ -851,13 +851,18 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 			t.Fatalf("expected pasted image sent in sdk.Input.Images, got %#v", fb.submitted)
 		}
 
-		// 5. Hardware blinking block cursor is positioned on the composer and hidden when rail focused.
+		// 5. Hardware blinking block cursor is positioned on the composer (shifted up
+		//    above the admitted steer row) and hidden when rail focused.
 		vWide := m.View()
 		if vWide.Cursor == nil || !vWide.Cursor.Blink || vWide.Cursor.Shape != tea.CursorBlock {
 			t.Fatalf("expected blinking block cursor in composer, got %#v", vWide.Cursor)
 		}
-		if vWide.Cursor.Position.X < 6 || vWide.Cursor.Position.Y != 32 {
-			t.Fatalf("unexpected wide composer cursor position: %+v", vWide.Cursor.Position)
+		wantCursorY := 34 - m.threadView.composerOuterHeight() - m.threadView.queueRowCount(m.store, m.lastBodyH) + 1
+		if vWide.Cursor.Position.X < 6 || vWide.Cursor.Position.Y != wantCursorY {
+			t.Fatalf("unexpected wide composer cursor position: %+v (want Y=%d)", vWide.Cursor.Position, wantCursorY)
+		}
+		if !strings.Contains(ansi.Strip(vWide.Content), "↳ steer admitted") {
+			t.Fatalf("expected admitted steer preview under composer:\n%s", ansi.Strip(vWide.Content))
 		}
 		m.setFocus(FocusRail)
 		if vRail := m.View(); vRail.Cursor != nil {

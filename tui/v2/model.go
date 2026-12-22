@@ -453,6 +453,9 @@ func (m *Model) needsFastTick() bool {
 	if !m.threadView.stopArmedAt.IsZero() && m.now.Sub(m.threadView.stopArmedAt) <= stopConfirmSpan {
 		return true
 	}
+	if m.store.HasAdmittedQueue() {
+		return true
+	}
 	if m.store.Connected && !m.store.StartedAt.IsZero() && m.now.After(m.store.StartedAt) && m.now.Sub(m.store.StartedAt) < time.Minute {
 		return true
 	}
@@ -1935,6 +1938,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.now = msg.now
+		m.store.PruneAdmittedQueue(m.now)
 		return m, m.scheduleNextTick()
 
 	case waveTickMsg:
@@ -2305,7 +2309,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case submitResultMsg:
 		m.finishSubmission(msg)
-		return m, nil
+		return m, m.ensureFastTick()
 
 	case abortResultMsg:
 		m.finishAbort(msg)

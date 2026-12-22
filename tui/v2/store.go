@@ -224,6 +224,11 @@ type Store struct {
 	Notice     string
 	NoticeRole theme.Role
 
+	// Local pending previews for in-flight or just-admitted steer/follow-up
+	// inputs that have not yet appeared in a backend snapshot.
+	sendingQueue  map[sdk.ID][]sendingQueueItem
+	admittedQueue map[sdk.ID][]admittedQueueItem
+
 	// Warm thread cache so switching between recent threads in the rail is instant.
 	warmThreads map[sdk.ID]*warmThread
 	warmOrder   []sdk.ID
@@ -895,6 +900,7 @@ func (s *Store) ApplySnapshot(snap sdk.Snapshot, now time.Time) bool {
 	s.ConnectErr = ""
 	st := snap.State
 	s.ActiveState = &st
+	s.reconcileAdmittedQueue(&st, now)
 	if st.Thread.Owner != nil {
 		if info := s.Threads[st.Thread.ID]; info != nil {
 			info.IsSubagent = true
@@ -1148,12 +1154,19 @@ func (s *Store) Entries() []sdk.Entry {
 }
 
 func (s *Store) IsRunning() bool {
-	if s.ActiveState != nil {
+	return s.ThreadIsRunning(s.ActiveThreadID)
+}
+
+func (s *Store) ThreadIsRunning(id sdk.ID) bool {
+	if !id.Valid() {
+		return false
+	}
+	if id == s.ActiveThreadID && s.ActiveState != nil {
 		if s.ActiveState.Run != nil || len(s.ActiveState.Compactions) > 0 {
 			return true
 		}
 	}
-	if info := s.Threads[s.ActiveThreadID]; info != nil && info.Status == "running" {
+	if info := s.Threads[id]; info != nil && info.Status == "running" {
 		return true
 	}
 	return false
@@ -2003,6 +2016,22 @@ func (s *Store) ActiveThreadPlan() (planID string, done, total int, running bool
 	return planID, done, total, running, total > 0
 }
 
+const (
+	maxQueueRows         = 3
+	maxAdmissionPreviews = 8
+	admittedPreviewTTL   = 5 * time.Second
+)
+
+type sendingQueueItem struct {
+	requestID string
+	item      sdk.QueueItem
+}
+
+type admittedQueueItem struct {
+	item      sdk.QueueItem
+	expiresAt time.Time
+}
+
 // ActiveQueuedCount returns the number of queued steering/follow-up messages
 // waiting on the active thread.
 func (s *Store) ActiveQueuedCount() int {
@@ -2010,6 +2039,172 @@ func (s *Store) ActiveQueuedCount() int {
 		return 0
 	}
 	return len(s.ActiveState.Queue)
+}
+
+func (s *Store) activeQueueParts() (queued []sdk.QueueItem, admitted []admittedQueueItem, sending []sendingQueueItem) {
+	if s.ActiveState != nil {
+		queued = s.ActiveState.Queue
+	}
+	if s.ActiveThreadID.Valid() {
+		admitted = s.admittedQueue[s.ActiveThreadID]
+		sending = s.sendingQueue[s.ActiveThreadID]
+	}
+	return queued, admitted, sending
+}
+
+// ActivePendingQueueCount returns the total count of queued, admitted, and
+// in-flight steer/follow-up items for the active thread.
+func (s *Store) ActivePendingQueueCount() int {
+	queued, admitted, sending := s.activeQueueParts()
+	return len(queued) + len(admitted) + len(sending)
+}
+
+// HasObservedSubmission reports whether submissionID is already visible in the
+// active thread's snapshot queue or active run inputs.
+func (s *Store) HasObservedSubmission(threadID, submissionID sdk.ID) bool {
+	if !threadID.Valid() || !submissionID.Valid() || threadID != s.ActiveThreadID || s.ActiveState == nil {
+		return false
+	}
+	if s.ActiveState.Run != nil && slices.Contains(s.ActiveState.Run.SubmissionIDs, submissionID) {
+		return true
+	}
+	return slices.ContainsFunc(s.ActiveState.Queue, func(q sdk.QueueItem) bool { return q.SubmissionID == submissionID })
+}
+
+func (s *Store) RememberSendingQueue(threadID sdk.ID, requestID string, item sdk.QueueItem) {
+	if !threadID.Valid() || requestID == "" {
+		return
+	}
+	if s.sendingQueue == nil {
+		s.sendingQueue = make(map[sdk.ID][]sendingQueueItem)
+	}
+	items := s.sendingQueue[threadID]
+	for i := range items {
+		if items[i].requestID == requestID {
+			items[i].item = item
+			return
+		}
+	}
+	s.sendingQueue[threadID] = append(items, sendingQueueItem{requestID: requestID, item: item})
+}
+
+func (s *Store) ForgetSendingQueue(threadID sdk.ID, requestID string) (sdk.QueueItem, bool) {
+	if !threadID.Valid() || requestID == "" || len(s.sendingQueue[threadID]) == 0 {
+		return sdk.QueueItem{}, false
+	}
+	items := s.sendingQueue[threadID]
+	for i := range items {
+		if items[i].requestID == requestID {
+			item := items[i].item
+			items = slices.Delete(items, i, i+1)
+			if len(items) == 0 {
+				delete(s.sendingQueue, threadID)
+			} else {
+				s.sendingQueue[threadID] = items
+			}
+			return item, true
+		}
+	}
+	return sdk.QueueItem{}, false
+}
+
+func (s *Store) RememberAdmittedQueue(threadID sdk.ID, item sdk.QueueItem, now time.Time) {
+	if !threadID.Valid() || !item.SubmissionID.Valid() {
+		return
+	}
+	if s.admittedQueue == nil {
+		s.admittedQueue = make(map[sdk.ID][]admittedQueueItem)
+	}
+	var expiresAt time.Time
+	if !now.IsZero() {
+		expiresAt = now.Add(admittedPreviewTTL)
+	}
+	items := s.admittedQueue[threadID]
+	for i := range items {
+		if items[i].item.SubmissionID == item.SubmissionID {
+			items[i] = admittedQueueItem{item: item, expiresAt: expiresAt}
+			return
+		}
+	}
+	if len(items) >= maxAdmissionPreviews {
+		items = slices.Delete(items, 0, len(items)-maxAdmissionPreviews+1)
+	}
+	s.admittedQueue[threadID] = append(items, admittedQueueItem{item: item, expiresAt: expiresAt})
+}
+
+func (s *Store) ClearLocalQueue(threadID sdk.ID) {
+	delete(s.sendingQueue, threadID)
+	delete(s.admittedQueue, threadID)
+}
+
+func (s *Store) ClearAdmittedQueue(threadID sdk.ID, ids []sdk.ID) {
+	items := s.admittedQueue[threadID]
+	if len(items) == 0 || len(ids) == 0 {
+		return
+	}
+	items = slices.DeleteFunc(items, func(a admittedQueueItem) bool {
+		return slices.Contains(ids, a.item.SubmissionID)
+	})
+	if len(items) == 0 {
+		delete(s.admittedQueue, threadID)
+	} else {
+		s.admittedQueue[threadID] = items
+	}
+}
+
+func (s *Store) HasAdmittedQueue() bool {
+	return len(s.admittedQueue) > 0
+}
+
+func (s *Store) PruneAdmittedQueue(now time.Time) bool {
+	if now.IsZero() || len(s.admittedQueue) == 0 {
+		return false
+	}
+	pruned := false
+	for id, items := range s.admittedQueue {
+		before := len(items)
+		items = slices.DeleteFunc(items, func(a admittedQueueItem) bool {
+			return !a.expiresAt.IsZero() && !now.Before(a.expiresAt)
+		})
+		if len(items) != before {
+			pruned = true
+			if len(items) == 0 {
+				delete(s.admittedQueue, id)
+			} else {
+				s.admittedQueue[id] = items
+			}
+		}
+	}
+	return pruned
+}
+
+func (s *Store) reconcileAdmittedQueue(st *sdk.State, now time.Time) {
+	if st == nil {
+		return
+	}
+	items := s.admittedQueue[st.Thread.ID]
+	if len(items) == 0 {
+		return
+	}
+	if st.Run == nil && len(st.Compactions) == 0 && len(st.Queue) == 0 {
+		delete(s.admittedQueue, st.Thread.ID)
+		return
+	}
+	items = slices.DeleteFunc(items, func(a admittedQueueItem) bool {
+		id := a.item.SubmissionID
+		if !now.IsZero() && !a.expiresAt.IsZero() && !now.Before(a.expiresAt) {
+			return true
+		}
+		if st.Run != nil && slices.Contains(st.Run.SubmissionIDs, id) {
+			return true
+		}
+		return slices.ContainsFunc(st.Queue, func(q sdk.QueueItem) bool { return q.SubmissionID == id })
+	})
+	if len(items) == 0 {
+		delete(s.admittedQueue, st.Thread.ID)
+	} else {
+		s.admittedQueue[st.Thread.ID] = items
+	}
 }
 
 // ActiveActivityText derives the active thread's status badge ("THINKING",

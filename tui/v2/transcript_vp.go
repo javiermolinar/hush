@@ -11,11 +11,12 @@ import (
 const maxCachedEntryBlocks = 128
 
 // transcriptBlock represents one visible historical entry (possibly owning a
-// collapsed tool burst) in the active thread's transcript.
+// collapsed tool burst or spawned subagent cards) in the active thread's transcript.
 type transcriptBlock struct {
 	entryIdx int
 	entryID  sdk.ID
 	burst    *collapsedBurst
+	spawns   []subagentSpawnSpec
 	hasImage bool
 	isUser   bool
 }
@@ -142,6 +143,7 @@ func (st *blockIndexState) appendEntries(blocks []transcriptBlock, entries []sdk
 		isUserTurn := false
 		onlyToolResults := len(e.Messages) > 0
 		var ownedBurst *collapsedBurst
+		var spawns []subagentSpawnSpec
 		hideEntry := false
 
 		for _, msg := range e.Messages {
@@ -159,6 +161,17 @@ func (st *blockIndexState) appendEntries(blocks []transcriptBlock, entries []sdk
 				if st.pending != nil {
 					call = st.pending[msg.CallID]
 					delete(st.pending, msg.CallID)
+				}
+				if spawn, ok := parseSubagentSpawn(msg, call.args); ok {
+					spawns = append(spawns, spawn)
+					if ownedBurst == nil {
+						st.curBurst = nil
+					}
+					if !showReasoning && st.hasPendingThought && st.pendingThoughtIdx >= 0 && st.pendingThoughtIdx < len(blocks) {
+						blocks = slices.Delete(blocks, st.pendingThoughtIdx, st.pendingThoughtIdx+1)
+					}
+					st.hasPendingThought = false
+					continue
 				}
 				if st.curBurst == nil {
 					st.curBurst = &collapsedBurst{ownerID: e.ID}
@@ -198,10 +211,13 @@ func (st *blockIndexState) appendEntries(blocks []transcriptBlock, entries []sdk
 				}
 			}
 		}
-		if onlyToolResults && ownedBurst == nil {
+		if onlyToolResults && ownedBurst == nil && len(spawns) == 0 {
 			hideEntry = true
 		}
-		isThoughtOnly := hasThought && !hasText && !hasOtherVisible && !onlyToolResults
+		if len(spawns) > 0 {
+			hideEntry = false
+		}
+		isThoughtOnly := hasThought && !hasText && !hasOtherVisible && !onlyToolResults && len(spawns) == 0
 		if isThoughtOnly && !showReasoning {
 			if st.curBurst != nil || st.hasPendingThought {
 				hideEntry = true
@@ -217,6 +233,7 @@ func (st *blockIndexState) appendEntries(blocks []transcriptBlock, entries []sdk
 			entryIdx: baseIdx + offset,
 			entryID:  e.ID,
 			burst:    ownedBurst,
+			spawns:   spawns,
 			hasImage: entryHasImage(e),
 			isUser:   isUserTurn && !isSubagentResultsEntry(e),
 		})

@@ -46,8 +46,9 @@ unless the change explicitly replaces them.
 
 V2 is the default interactive UI; `--mode v1` selects the legacy shell. In V2,
 `Ctrl+↑` and `Ctrl+↓` at an empty prompt move between user
-turns. Click a worker card to fold or expand the preview. Click **full report**
-or press `Alt+F` at an empty prompt to open the latest visible worker report.
+turns. Spawned subagents render as cards in the conversation; click a spawned
+card or press `Alt+F` at an empty prompt to open its live log. Click a merged
+worker card to fold or expand the preview, or click **full report** to open it.
 
 ### Work views
 

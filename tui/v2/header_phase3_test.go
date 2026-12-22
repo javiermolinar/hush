@@ -95,7 +95,7 @@ func TestPhase3HeaderStatusFooterAndTitle(t *testing.T) {
 		defer m.Close()
 		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
 
-		// Queued steering messages show "+2 queued" on the right.
+		// Queued steering messages show "+2 queued" on the right and their text under the composer.
 		m.store.ActiveState.Queue = []sdk.QueueItem{
 			{SubmissionID: "1", Mode: "steer", Text: "first"},
 			{SubmissionID: "2", Mode: "steer", Text: "second"},
@@ -103,6 +103,9 @@ func TestPhase3HeaderStatusFooterAndTitle(t *testing.T) {
 		plain := ansi.Strip(m.View().Content)
 		if !strings.Contains(plain, "+2 queued") {
 			t.Fatalf("expected '+2 queued' in status bar:\n%s", plain)
+		}
+		if !strings.Contains(plain, "↳ steer queued · first") || !strings.Contains(plain, "↳ steer queued · second") {
+			t.Fatalf("expected queued steer messages under composer:\n%s", plain)
 		}
 		if !strings.Contains(plain, "waiting on reviewer") {
 			t.Fatalf("expected 'waiting on reviewer' activity text:\n%s", plain)

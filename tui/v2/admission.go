@@ -127,6 +127,13 @@ func (m *Model) admitPrompt(msg SubmitPromptMsg, originID sdk.ID) tea.Cmd {
 	if !ok {
 		return nil
 	}
+	whenBusy := map[bool]sdk.BusyMode{true: sdk.FollowUp, false: sdk.Steer}[snapshot.Payload.prompt.FollowUp]
+	if m.store.ThreadIsRunning(snapshot.ThreadID) {
+		m.store.RememberSendingQueue(snapshot.ThreadID, snapshot.Key, sdk.QueueItem{
+			Mode: string(whenBusy),
+			Text: snapshot.Payload.prompt.Text,
+		})
+	}
 	b, ctx, env := m.backend, m.ctx, m.opts.ClientEnvironment
 	return func() tea.Msg {
 		if b == nil {
@@ -136,7 +143,7 @@ func (m *Model) admitPrompt(msg SubmitPromptMsg, originID sdk.ID) tea.Cmd {
 			ThreadID:    snapshot.ThreadID,
 			RequestID:   snapshot.Key,
 			Text:        snapshot.Payload.prompt.Text,
-			WhenBusy:    map[bool]sdk.BusyMode{true: sdk.FollowUp, false: sdk.Steer}[snapshot.Payload.prompt.FollowUp],
+			WhenBusy:    whenBusy,
 			Images:      snapshot.Payload.prompt.Images,
 			Environment: env,
 			PaneControl: true,
@@ -176,6 +183,7 @@ func (m *Model) restoreSubmission(id sdk.ID, draft composerDraft, images []stage
 }
 
 func (m *Model) failSubmission(p *pendingSubmission, err error, action string) {
+	m.store.ForgetSendingQueue(p.ThreadID, p.Key)
 	kind := admission.DefiniteFailure
 	if isIndeterminate(err) {
 		kind = admission.IndeterminateFailure
@@ -201,6 +209,7 @@ func (m *Model) failSubmission(p *pendingSubmission, err error, action string) {
 }
 
 func (m *Model) finishSubmission(msg submitResultMsg) {
+	sentItem, wasSending := m.store.ForgetSendingQueue(msg.threadID, msg.requestID)
 	p := m.submissions.Pending(msg.requestID)
 	if p == nil || p.Phase() != admission.InFlight || p.ThreadID != msg.threadID {
 		return
@@ -214,6 +223,10 @@ func (m *Model) finishSubmission(msg submitResultMsg) {
 	})
 	if !ok {
 		return
+	}
+	if wasSending && msg.receipt.SubmissionID.Valid() && !m.store.HasObservedSubmission(msg.threadID, msg.receipt.SubmissionID) && m.store.ThreadIsRunning(msg.threadID) {
+		sentItem.SubmissionID = msg.receipt.SubmissionID
+		m.store.RememberAdmittedQueue(msg.threadID, sentItem, m.now)
 	}
 	if settled.Receipt.OriginID == m.store.ActiveThreadID {
 		m.store.Notice = ""
@@ -231,6 +244,11 @@ func (m *Model) finishAbort(msg abortResultMsg) {
 		m.store.Notice = "Stop failed: " + text.OneLine(msg.err.Error())
 		m.store.NoticeRole = theme.RoleWarning
 		return
+	}
+	if msg.result.Stopped {
+		m.store.ClearLocalQueue(msg.threadID)
+	} else if len(msg.snapshot.Receipts) > 0 {
+		m.store.ClearAdmittedQueue(msg.threadID, msg.snapshot.IDs())
 	}
 	restored := 0
 	for _, input := range settled.Withdrawn {

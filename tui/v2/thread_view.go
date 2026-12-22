@@ -31,6 +31,7 @@ type entryCacheKey struct{ threadID, entryID sdk.ID }
 type entryRenderInputs struct {
 	burstCount              int
 	imagesRev, subagentsRev uint64
+	spawnsSig               uint64
 	cwd                     string
 }
 
@@ -125,78 +126,80 @@ type composerFrameCacheKey struct {
 }
 
 type mainPaneCacheKey struct {
-	width           int
-	height          int
-	layout          LayoutMode
-	focus           FocusZone
-	themeRev        uint64
-	threadID        sdk.ID
-	entryCount      int
-	firstEntryID    sdk.ID
-	lastEntryID     sdk.ID
-	imagesRev       uint64
-	cwd             string
-	showReasoning   bool
-	hideImages      bool
-	composerRev     uint64
-	slashCursor     int
-	slashDismissed  bool
-	filesRev        uint64
-	archiveDock     bool
-	stagedImgCount  int
-	notice          string
-	noticeRole      theme.Role
-	connectErr      string
-	isRunning       bool
-	archived        bool
-	stopArmed       bool
-	elapsedSec      int
-	spinnerFrame    int
-	liveSubagents   int
-	queuedCount     int
-	activityBadge   string
-	activityText    string
-	diffFiles       int
-	diffAdded       int64
-	diffRemoved     int64
-	diffNeedsTrust  bool
-	branch          string
-	ctxKnown        bool
-	ctxEst          bool
-	ctxPct          int
-	spendTokens     uint64
-	spendCost       float64
-	modelLabel      string
-	wsName          string
-	threadTitle     string
-	attInput        int
-	attRunning      int
-	attUnread       int
-	stripPlanID     string
-	stripPlanDone   int
-	stripPlanTotal  int
-	stripPlanRun    bool
-	threadPlanID    string
-	threadPlanDone  int
-	threadPlanTotal int
-	threadPlanRun   bool
-	vpAtBottom      bool
-	vpAnchor        blockAnchor
-	vpPendingScroll int
-	streamAttempt   uint64
-	streamBlocks    int
-	streamSig       uint64
-	toolsSig        uint64
-	compactions     int
-	failureTask     sdk.ID
-	failureReason   string
-	failureDetail   string
-	stoppedAtUnix   int64
-	subagentsRev    uint64
-	introRev        uint64
-	introConnected  bool
-	introThreads    int
-	introMinute     int64
+	width             int
+	height            int
+	layout            LayoutMode
+	focus             FocusZone
+	themeRev          uint64
+	threadID          sdk.ID
+	entryCount        int
+	firstEntryID      sdk.ID
+	lastEntryID       sdk.ID
+	imagesRev         uint64
+	cwd               string
+	showReasoning     bool
+	hideImages        bool
+	composerRev       uint64
+	slashCursor       int
+	slashDismissed    bool
+	filesRev          uint64
+	archiveDock       bool
+	stagedImgCount    int
+	notice            string
+	noticeRole        theme.Role
+	connectErr        string
+	isRunning         bool
+	archived          bool
+	stopArmed         bool
+	elapsedSec        int
+	spinnerFrame      int
+	liveSubagents     int
+	queuedCount       int
+	pendingQueueCount int
+	pendingQueueSig   uint64
+	activityBadge     string
+	activityText      string
+	diffFiles         int
+	diffAdded         int64
+	diffRemoved       int64
+	diffNeedsTrust    bool
+	branch            string
+	ctxKnown          bool
+	ctxEst            bool
+	ctxPct            int
+	spendTokens       uint64
+	spendCost         float64
+	modelLabel        string
+	wsName            string
+	threadTitle       string
+	attInput          int
+	attRunning        int
+	attUnread         int
+	stripPlanID       string
+	stripPlanDone     int
+	stripPlanTotal    int
+	stripPlanRun      bool
+	threadPlanID      string
+	threadPlanDone    int
+	threadPlanTotal   int
+	threadPlanRun     bool
+	vpAtBottom        bool
+	vpAnchor          blockAnchor
+	vpPendingScroll   int
+	streamAttempt     uint64
+	streamBlocks      int
+	streamSig         uint64
+	toolsSig          uint64
+	compactions       int
+	failureTask       sdk.ID
+	failureReason     string
+	failureDetail     string
+	stoppedAtUnix     int64
+	subagentsRev      uint64
+	introRev          uint64
+	introConnected    bool
+	introThreads      int
+	introMinute       int64
 }
 
 // ThreadViewModel owns the transcript, status, composer and help.
@@ -209,9 +212,10 @@ type ThreadViewModel struct {
 	railKeys     RailKeys
 	helpKeys     HelpKeys
 
-	width    int // body width (main pane)
-	height   int // body height (transcript viewport)
-	vpHeight int
+	width         int // body width (main pane)
+	height        int // body height (transcript viewport)
+	vpHeight      int
+	lastQueueRows int
 
 	cache                  map[entryCacheKey]cachedEntry
 	cacheThreadID          sdk.ID
@@ -754,26 +758,38 @@ func (tv *ThreadViewModel) resizeComposer() {
 	tv.composer.resize(max(8, bodyW-promptW-rightBorder-1), max(1, min(6, bodyH/4)))
 }
 
-func (tv *ThreadViewModel) transcriptGapRows(bodyH int) int {
-	statusRows := 1
+func (tv *ThreadViewModel) statusRowCount() int {
 	if tv.statusInComposerBorder && tv.composerFramed() {
-		statusRows = 0
+		return 0
 	}
-	if bodyH-statusRows-tv.composerOuterHeight() >= 2 {
+	return 1
+}
+
+// queueRowCount returns how many rows are reserved below the composer for
+// queued/pending steer and follow-up previews at the given body height.
+func (tv *ThreadViewModel) queueRowCount(store *Store, bodyH int) int {
+	if store == nil {
+		return 0
+	}
+	total := store.ActivePendingQueueCount()
+	if total == 0 {
+		return 0
+	}
+	avail := bodyH - tv.statusRowCount() - tv.composerOuterHeight() - 1
+	if avail <= 0 {
+		return 0
+	}
+	return min(total, min(maxQueueRows, avail))
+}
+
+func (tv *ThreadViewModel) transcriptGapRows(bodyH, queueRows int) int {
+	if bodyH-tv.statusRowCount()-tv.composerOuterHeight()-queueRows >= 2 {
 		return 1
 	}
 	return 0
 }
 
-func (tv *ThreadViewModel) resizeInternal() {
-	tv.resizeComposer()
-	// Main column owns: transcript + 1 blank gap row + status line (0 when embedded in composer border, else 1) + composer box.
-	statusRows := 1
-	if tv.statusInComposerBorder && tv.composerFramed() {
-		statusRows = 0
-	}
-	gapRows := tv.transcriptGapRows(tv.height)
-	vpH := max(0, tv.height-statusRows-gapRows-tv.composerOuterHeight())
+func (tv *ThreadViewModel) setViewportHeight(vpH int) {
 	tv.vpHeight = vpH
 	if tv.vp.Width() != tv.width {
 		tv.vp.SetWidth(tv.width)
@@ -784,6 +800,19 @@ func (tv *ThreadViewModel) resizeInternal() {
 	if tv.atBottom {
 		tv.vp.GotoBottom()
 	}
+}
+
+func (tv *ThreadViewModel) resizeInternal() {
+	tv.resizeComposer()
+	// Main column owns: transcript + 1 blank gap row + status line (0 when embedded in composer border, else 1) + composer box + optional queue rows.
+	statusRows := tv.statusRowCount()
+	qRows := tv.lastQueueRows
+	if avail := tv.height - statusRows - tv.composerOuterHeight() - 1; avail < qRows {
+		qRows = max(0, avail)
+	}
+	gapRows := tv.transcriptGapRows(tv.height, qRows)
+	vpH := max(0, tv.height-statusRows-gapRows-tv.composerOuterHeight()-qRows)
+	tv.setViewportHeight(vpH)
 }
 
 func (tv *ThreadViewModel) submitComposer(store *Store, followUp bool) tea.Cmd {
@@ -1427,17 +1456,24 @@ func (tv *ThreadViewModel) renderVisibleTranscript(store *Store, entries []sdk.E
 			inputs.imagesRev = store.ImagesRev
 		}
 		card := isSubagentResultsEntry(entries[tb.entryIdx])
-		if card {
+		hasSpawns := len(tb.spawns) > 0
+		if card || hasSpawns {
 			inputs.subagentsRev = store.subagentsRev
+		}
+		if hasSpawns {
+			inputs.spawnsSig = hashSubagentSpawns(tb.spawns)
 		}
 		if ce, ok := tv.cache[ck]; ok && ce.inputs == inputs {
 			return ce
 		}
 		var ce cachedEntry
-		if card {
-			ce = renderSubagentResultEntry(store, entries[tb.entryIdx], pal, bodyW, tv.cardExpanded)
-		} else {
-			ce = renderEntry(store, entries[tb.entryIdx], tb.burst, md, pal, bodyW, tv.width, tv.showReasoning, tv.hideImages)
+		switch {
+		case card:
+			ce = renderSubagentResultEntry(store, entries[tb.entryIdx], pal, bodyW, tv.width, tv.cardExpanded)
+		case hasSpawns && tb.burst == nil && entryOnlyToolResults(entries[tb.entryIdx]):
+			ce = renderSubagentSpawnEntry(store, tb.spawns, pal, bodyW, tv.width)
+		default:
+			ce = renderEntry(store, entries[tb.entryIdx], tb.burst, tb.spawns, md, pal, bodyW, tv.width, tv.showReasoning, tv.hideImages)
 		}
 		ce.inputs = inputs
 		tv.cache[ck] = ce
@@ -1780,7 +1816,19 @@ func renderImageBlock(store *Store, ref sdk.ImageRef, pal *theme.Palette, bodyW 
 	return out
 }
 
-func renderEntry(store *Store, e sdk.Entry, burst *collapsedBurst, md markdown.Renderer, pal *theme.Palette, bodyW, paneW int, showReasoning bool, hideImages bool) cachedEntry {
+func entryOnlyToolResults(e sdk.Entry) bool {
+	if len(e.Messages) == 0 {
+		return false
+	}
+	for _, msg := range e.Messages {
+		if msg.Role != "toolResult" {
+			return false
+		}
+	}
+	return true
+}
+
+func renderEntry(store *Store, e sdk.Entry, burst *collapsedBurst, spawns []subagentSpawnSpec, md markdown.Renderer, pal *theme.Palette, bodyW, paneW int, showReasoning bool, hideImages bool) cachedEntry {
 	var out []string
 	var toggles []int
 	var codeCopies map[int]CopyCodeBlockMsg
@@ -1884,7 +1932,11 @@ func renderEntry(store *Store, e sdk.Entry, burst *collapsedBurst, md markdown.R
 	for i, line := range out {
 		out[i] = text.Fit(line, paneW)
 	}
-	return cachedEntry{lines: out, toggleRelYs: toggles, codeCopyYs: codeCopies}
+	ce := cachedEntry{lines: out, toggleRelYs: toggles, codeCopyYs: codeCopies}
+	if len(spawns) > 0 {
+		appendSubagentSpawnCards(&ce, store, spawns, pal, bodyW, paneW)
+	}
+	return ce
 }
 
 // LastAnswer returns the text of the most recent assistant response in the active thread.
@@ -2089,79 +2141,82 @@ func (tv *ThreadViewModel) buildMainCacheKey(store *Store, pal *theme.Palette, f
 
 	tpID, tpDone, tpTotal, tpRun, _ := store.ActiveThreadPlan()
 	actBadge, actText := store.ActiveActivityText()
+	pendingQueueCount, pendingQueueSig := queueSignature(store)
 	spinFrame := 0
 	if isRunning {
 		spinFrame = SpinnerFrame(now, tv.disableSpinner)
 	}
 	key := mainPaneCacheKey{
-		width:           tv.width,
-		height:          tv.height,
-		layout:          layout,
-		focus:           focus,
-		themeRev:        pal.Revision,
-		threadID:        store.ActiveThreadID,
-		entryCount:      len(entries),
-		firstEntryID:    firstID,
-		lastEntryID:     lastID,
-		imagesRev:       store.ImagesRev,
-		cwd:             store.ActiveThreadCWD(),
-		showReasoning:   tv.showReasoning,
-		hideImages:      tv.hideImages,
-		composerRev:     tv.composer.rev,
-		slashCursor:     tv.slashCursor,
-		slashDismissed:  tv.slashDismissed,
-		filesRev:        tv.files.rev,
-		archiveDock:     tv.archiveDock,
-		stagedImgCount:  len(tv.stagedImages),
-		notice:          store.Notice,
-		noticeRole:      store.NoticeRole,
-		connectErr:      store.ConnectErr,
-		isRunning:       isRunning,
-		archived:        store.ActiveThreadArchived(),
-		stopArmed:       stopArmed,
-		elapsedSec:      elapsedSec,
-		spinnerFrame:    spinFrame,
-		liveSubagents:   store.LiveSubagentCount(),
-		queuedCount:     store.ActiveQueuedCount(),
-		activityBadge:   actBadge,
-		activityText:    actText,
-		diffFiles:       files,
-		diffAdded:       added,
-		diffRemoved:     removed,
-		diffNeedsTrust:  sdk.GitDiffNeedsTrust(store.GitDiffErr),
-		branch:          store.ActiveBranchName(),
-		ctxKnown:        ctx.Known,
-		ctxEst:          ctx.Estimated,
-		ctxPct:          ctx.Percent,
-		spendTokens:     usage.TotalTokens,
-		spendCost:       usage.CostUSD,
-		modelLabel:      store.ActiveModelLabel(),
-		wsName:          store.ActiveWorkspaceName(),
-		threadTitle:     store.ActiveThreadTitle(),
-		attInput:        attIn,
-		attRunning:      attRun,
-		attUnread:       attUnread,
-		stripPlanID:     spID,
-		stripPlanDone:   spDone,
-		stripPlanTotal:  spTotal,
-		stripPlanRun:    spRun,
-		threadPlanID:    tpID,
-		threadPlanDone:  tpDone,
-		threadPlanTotal: tpTotal,
-		threadPlanRun:   tpRun,
-		vpAtBottom:      tv.vp.atBottom,
-		vpAnchor:        tv.vp.anchor,
-		vpPendingScroll: tv.vp.pendingScroll,
-		streamAttempt:   streamAttempt,
-		streamBlocks:    streamBlocks,
-		streamSig:       streamSig,
-		toolsSig:        toolsSig,
-		compactions:     compactions,
-		failureTask:     failTask,
-		failureReason:   failReason,
-		failureDetail:   failDetail,
-		stoppedAtUnix:   store.StoppedAt.UnixMilli(),
-		subagentsRev:    store.subagentsRev,
+		width:             tv.width,
+		height:            tv.height,
+		layout:            layout,
+		focus:             focus,
+		themeRev:          pal.Revision,
+		threadID:          store.ActiveThreadID,
+		entryCount:        len(entries),
+		firstEntryID:      firstID,
+		lastEntryID:       lastID,
+		imagesRev:         store.ImagesRev,
+		cwd:               store.ActiveThreadCWD(),
+		showReasoning:     tv.showReasoning,
+		hideImages:        tv.hideImages,
+		composerRev:       tv.composer.rev,
+		slashCursor:       tv.slashCursor,
+		slashDismissed:    tv.slashDismissed,
+		filesRev:          tv.files.rev,
+		archiveDock:       tv.archiveDock,
+		stagedImgCount:    len(tv.stagedImages),
+		notice:            store.Notice,
+		noticeRole:        store.NoticeRole,
+		connectErr:        store.ConnectErr,
+		isRunning:         isRunning,
+		archived:          store.ActiveThreadArchived(),
+		stopArmed:         stopArmed,
+		elapsedSec:        elapsedSec,
+		spinnerFrame:      spinFrame,
+		liveSubagents:     store.LiveSubagentCount(),
+		queuedCount:       store.ActiveQueuedCount(),
+		pendingQueueCount: pendingQueueCount,
+		pendingQueueSig:   pendingQueueSig,
+		activityBadge:     actBadge,
+		activityText:      actText,
+		diffFiles:         files,
+		diffAdded:         added,
+		diffRemoved:       removed,
+		diffNeedsTrust:    sdk.GitDiffNeedsTrust(store.GitDiffErr),
+		branch:            store.ActiveBranchName(),
+		ctxKnown:          ctx.Known,
+		ctxEst:            ctx.Estimated,
+		ctxPct:            ctx.Percent,
+		spendTokens:       usage.TotalTokens,
+		spendCost:         usage.CostUSD,
+		modelLabel:        store.ActiveModelLabel(),
+		wsName:            store.ActiveWorkspaceName(),
+		threadTitle:       store.ActiveThreadTitle(),
+		attInput:          attIn,
+		attRunning:        attRun,
+		attUnread:         attUnread,
+		stripPlanID:       spID,
+		stripPlanDone:     spDone,
+		stripPlanTotal:    spTotal,
+		stripPlanRun:      spRun,
+		threadPlanID:      tpID,
+		threadPlanDone:    tpDone,
+		threadPlanTotal:   tpTotal,
+		threadPlanRun:     tpRun,
+		vpAtBottom:        tv.vp.atBottom,
+		vpAnchor:          tv.vp.anchor,
+		vpPendingScroll:   tv.vp.pendingScroll,
+		streamAttempt:     streamAttempt,
+		streamBlocks:      streamBlocks,
+		streamSig:         streamSig,
+		toolsSig:          toolsSig,
+		compactions:       compactions,
+		failureTask:       failTask,
+		failureReason:     failReason,
+		failureDetail:     failDetail,
+		stoppedAtUnix:     store.StoppedAt.UnixMilli(),
+		subagentsRev:      store.subagentsRev,
 	}
 	if !key.threadID.Valid() {
 		key.introRev = store.IntroRev
@@ -2210,9 +2265,15 @@ func (tv *ThreadViewModel) ViewBodyLines(store *Store, pal *theme.Palette, focus
 	tv.filePopupEndY = -1
 	tv.filePopupPaths = nil
 
+	qRows := tv.queueRowCount(store, bodyH)
+	gapRows := tv.transcriptGapRows(bodyH, qRows)
+	vpH := max(0, bodyH-tv.statusRowCount()-gapRows-tv.composerOuterHeight()-qRows)
+	tv.lastQueueRows = qRows
+	tv.setViewportHeight(vpH)
+
 	tv.SyncTranscript(store, pal, now)
 
-	vpH := tv.vpHeight
+	vpH = tv.vpHeight
 	lines := make([]string, 0, bodyH)
 	tv.vpStartY = 0
 	tv.selectableRects = tv.selectableRects[:0]
@@ -2267,7 +2328,7 @@ func (tv *ThreadViewModel) ViewBodyLines(store *Store, pal *theme.Palette, focus
 		}
 	}
 
-	if gapRows := tv.transcriptGapRows(bodyH); gapRows > 0 {
+	if gapRows > 0 {
 		blank := text.Spaces(bodyW)
 		for range gapRows {
 			lines = append(lines, blank)
@@ -2300,6 +2361,9 @@ func (tv *ThreadViewModel) ViewBodyLines(store *Store, pal *theme.Palette, focus
 		compRows[0] = renderRoundedTopBorder(status, "", bodyW, pal, tv.composerFocused)
 	}
 	lines = append(lines, compRows...)
+	if qRows > 0 {
+		lines = append(lines, tv.renderQueueRows(store, pal, bodyW, qRows)...)
+	}
 
 	blank := text.Spaces(bodyW)
 	for len(lines) < bodyH {
@@ -2438,14 +2502,15 @@ func (tv *ThreadViewModel) toggleSubagentCard(hit cardToggle) {
 }
 
 func (tv *ThreadViewModel) latestVisibleCardWorker() sdk.ID {
-	for i := len(tv.vp.visibleCardOpenLog) - 1; i >= 0; i-- {
-		if tv.vp.visibleCardOpenLog[i].Valid() {
+	n := max(len(tv.vp.visibleCardOpenLog), len(tv.vp.visibleCardToggle))
+	for i := n - 1; i >= 0; i-- {
+		if i < len(tv.vp.visibleCardOpenLog) && tv.vp.visibleCardOpenLog[i].Valid() {
 			return tv.vp.visibleCardOpenLog[i]
 		}
-	}
-	for i := len(tv.vp.visibleCardToggle) - 1; i >= 0; i-- {
-		if id := tv.vp.visibleCardToggle[i].id.worker; id.Valid() {
-			return id
+		if i < len(tv.vp.visibleCardToggle) {
+			if id := tv.vp.visibleCardToggle[i].id.worker; id.Valid() {
+				return id
+			}
 		}
 	}
 	return ""
@@ -3117,12 +3182,138 @@ func (tv *ThreadViewModel) ComposerCursor(store *Store, offsetX, bodyTopY int) *
 		topPad = 1
 	}
 	prefixW := mainContentInset + text.Width(tv.composerPrompt(store.IsRunning()))
-	composerTopY := bodyTopY + max(0, tv.height-tv.composerOuterHeight()) + topPad
+	qRows := tv.queueRowCount(store, tv.height)
+	composerTopY := bodyTopY + max(0, tv.height-tv.composerOuterHeight()-qRows) + topPad
 	c.Position.X += offsetX + prefixW
 	c.Position.Y += composerTopY
 	c.Shape = tea.CursorBlock
 	c.Blink = true
 	return c
+}
+
+func queueModeLabel(mode string) string {
+	switch sdk.BusyMode(mode) {
+	case sdk.Steer:
+		return "steer"
+	case sdk.FollowUp:
+		return "follow-up"
+	default:
+		return "input"
+	}
+}
+
+func queueSignature(store *Store) (int, uint64) {
+	if store == nil {
+		return 0, 0
+	}
+	queued, admitted, sending := store.activeQueueParts()
+	seen, adm, send := len(queued), len(admitted), len(sending)
+	total := seen + adm + send
+	if total == 0 {
+		return 0, 0
+	}
+	h := uint64(14695981039346656037)
+	h ^= uint64(seen)
+	h *= 1099511628211
+	h ^= uint64(adm)
+	h *= 1099511628211
+	h ^= uint64(send)
+	h *= 1099511628211
+	start := max(0, total-maxQueueRows)
+	for i := start; i < total; i++ {
+		var item sdk.QueueItem
+		var kind byte
+		switch {
+		case i < seen:
+			item = queued[i]
+			kind = 'q'
+		case i < seen+adm:
+			item = admitted[i-seen].item
+			kind = 'a'
+		default:
+			item = sending[i-seen-adm].item
+			kind = 's'
+		}
+		h ^= uint64(kind)
+		h *= 1099511628211
+		h = fnvMix(h, string(item.SubmissionID))
+		h = fnvMix(h, item.Mode)
+		h ^= uint64(len(item.Text))
+		h *= 1099511628211
+		body := item.Text
+		if len(body) > 512 {
+			body = body[:512]
+		}
+		h = fnvMix(h, body)
+	}
+	return total, h
+}
+
+func (tv *ThreadViewModel) renderQueueRows(store *Store, pal *theme.Palette, bodyW, limit int) []string {
+	if store == nil || limit <= 0 || bodyW <= 0 {
+		return nil
+	}
+	queued, admitted, sending := store.activeQueueParts()
+	seen, adm, send := len(queued), len(admitted), len(sending)
+	total := seen + adm + send
+	if total == 0 {
+		return nil
+	}
+	limit = min(limit, total)
+	rows := make([]string, 0, limit)
+	inset := mainContentPad
+	availW := bodyW - mainContentInset
+	if bodyW < 24 {
+		inset = " "
+		availW = bodyW - 1
+	}
+	if availW <= 0 {
+		blank := text.Spaces(bodyW)
+		for range limit {
+			rows = append(rows, blank)
+		}
+		return rows
+	}
+
+	start := max(0, total-limit)
+	if start > 0 && limit > 1 {
+		start++ // Reserve one row for earlier-pending summary without scanning hidden items.
+		summary := fmt.Sprintf("… %d earlier pending", start)
+		rows = append(rows, text.Fit(inset+pal.Ink(theme.RoleQuiet, text.Truncate(summary, availW)), bodyW))
+	}
+	for i := start; i < total; i++ {
+		var item sdk.QueueItem
+		var lead string
+		switch {
+		case i < seen:
+			item = queued[i]
+			lead = queueModeLabel(item.Mode) + " queued"
+		case i < seen+adm:
+			item = admitted[i-seen].item
+			lead = queueModeLabel(item.Mode) + " admitted"
+		default:
+			item = sending[i-seen-adm].item
+			lead = "sending " + queueModeLabel(item.Mode)
+		}
+		if limit == 1 && start > 0 {
+			lead += fmt.Sprintf(" (+%d)", start)
+		}
+		prefix := "↳ " + lead + " · "
+		prefixW := text.Width(prefix)
+		preview := strings.TrimSpace(text.OneLine(text.Limit(item.Text, 512)))
+		if preview == "" {
+			preview = "(no text)"
+		}
+		var line string
+		if prefixW >= availW {
+			line = inset + pal.Ink(theme.RoleQuiet, text.Truncate("↳ "+lead, availW))
+		} else {
+			body := text.Truncate(preview, availW-prefixW)
+			line = inset + pal.Ink(theme.RoleQuiet, prefix) + pal.Ink(theme.RoleSecondary, body)
+		}
+		rows = append(rows, text.Fit(line, bodyW))
+	}
+	return rows
 }
 
 func (tv *ThreadViewModel) renderComposerAt(store *Store, pal *theme.Palette, totalW int) []string {

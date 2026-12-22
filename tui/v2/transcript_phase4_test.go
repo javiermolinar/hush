@@ -1,6 +1,7 @@
 package v2
 
 import (
+	"encoding/json"
 	"fmt"
 	"image/color"
 	"strings"
@@ -278,5 +279,378 @@ func TestLateWorkerReportAndCardCache(t *testing.T) {
 	}
 	if n := len(m.threadView.cache); n != before {
 		t.Fatalf("cache grew from %d to %d", before, n)
+	}
+}
+
+func TestSubagentSpawnCardLiveClickAndTransitions(t *testing.T) {
+	m, _ := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "terminal"})
+	defer m.Close()
+	m.Update(tea.ColorProfileMsg{Profile: colorprofile.TrueColor})
+	m.Update(tea.BackgroundColorMsg{Color: color.NRGBA{0xf8, 0xf9, 0xfb, 255}})
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+
+	isErrFalse := false
+	st := *m.store.ActiveState
+	st.Window.Entries = append(st.Window.Entries,
+		sdk.Entry{
+			ID: "60", ThreadID: "3", Kind: "model",
+			Messages: []sdk.Message{{
+				Role:        "assistant",
+				TimestampMS: uint64(m.now.UnixMilli()),
+				Blocks: []sdk.Block{
+					{Type: "thinking", Text: "I should delegate this lookup."},
+					{
+						Type:      "toolCall",
+						ID:        "tc-sub-1",
+						Name:      "subagent",
+						Arguments: json.RawMessage(`{"prompt":"Inspect burst grouping\nin transcript_vp.go","read_only":true}`),
+					},
+				},
+			}},
+		},
+		sdk.Entry{
+			ID: "61", ThreadID: "3", Kind: "model",
+			Messages: []sdk.Message{{
+				Role:        "toolResult",
+				CallID:      "tc-sub-1",
+				Name:        "subagent",
+				IsError:     &isErrFalse,
+				TimestampMS: uint64(m.now.UnixMilli()),
+				Blocks:      []sdk.Block{{Type: "text", Text: "Started subagent 709. Its result arrives when you end your turn."}},
+			}},
+		},
+	)
+	m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 95, State: st}, m.now)
+
+	// Before subagent roster arrives: fallback spawn card renders, no burst, not clickable yet.
+	raw := m.View().Content
+	assertFrameGeometry(t, raw, 140, 34)
+	plain := ansi.Strip(raw)
+	for _, want := range []string{"↳ reader #709 · started", "Inspect burst grouping in transcript_vp.go"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("expected %q in fallback spawn card:\n%s", want, plain)
+		}
+	}
+	if strings.Contains(plain, "1 tool") {
+		t.Fatalf("spawned subagent should not fold into a generic tool burst:\n%s", plain)
+	}
+	if strings.Contains(plain, "open log") {
+		t.Fatalf("unrostered subagent should not advertise open log:\n%s", plain)
+	}
+
+	// Clicking unrostered spawn card must not open an empty AgentLog.
+	spawnY := -1
+	for y, ln := range strings.Split(plain, "\n") {
+		if strings.Contains(ln, "↳ reader #709") {
+			spawnY = y
+			break
+		}
+	}
+	if spawnY < 0 {
+		t.Fatal("could not locate fallback spawn card row")
+	}
+	m.Update(tea.MouseClickMsg{X: m.railWidth() + 10, Y: spawnY, Button: tea.MouseLeft})
+	_, clickCmd := m.Update(tea.MouseReleaseMsg{X: m.railWidth() + 10, Y: spawnY, Button: tea.MouseLeft})
+	drainCmds(t, m, clickCmd, 2)
+	if m.mainMode != MainThread {
+		t.Fatalf("expected click on unrostered spawn card to stay in thread view, got mode=%v", m.mainMode)
+	}
+
+	// Roster arrives with live worker 709: card updates in place with role, model, live status, activity, and open log.
+	m.Update(subagentsMsg{
+		token: m.subagentsFeed.token, threadID: "3",
+		update: sdk.SubagentUpdate{Workers: []sdk.Subagent{{
+			ID: "709", Title: "Inspect burst grouping", CWD: "/work/hush", ReadOnly: true, Status: "reading",
+			Model: "anthropic/claude-opus-4-5", Thinking: "high",
+			Text: "Checking transcript.\n→ read tui/v2/transcript_vp.go",
+		}}},
+	})
+	raw = m.View().Content
+	assertFrameGeometry(t, raw, 140, 34)
+	plain = ansi.Strip(raw)
+	for _, want := range []string{
+		"↳ reader · opus 4.5 · ◐ reading",
+		"alt+f open log",
+		"Inspect burst grouping in transcript_vp.go",
+		"→ read tui/v2/transcript_vp.go",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("expected %q in live spawn card:\n%s", want, plain)
+		}
+	}
+	if !strings.Contains(raw, m.palette.ChromeInk) {
+		t.Fatal("expected ChromeInk surface on subagent spawn card")
+	}
+
+	// Geometry holds at narrow (80x24) and tiny (30x12) terminal sizes.
+	for _, sz := range [][2]int{{80, 24}, {30, 12}, {140, 34}} {
+		m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		assertFrameGeometry(t, m.View().Content, sz[0], sz[1])
+	}
+
+	// Alt+F on empty prompt targets the live spawned worker.
+	_, altCmd := m.Update(tea.KeyPressMsg{Code: 'f', Mod: tea.ModAlt})
+	if altCmd == nil {
+		t.Fatal("expected alt+f to emit OpenAgentLogMsg for live spawn card")
+	}
+	if open, ok := altCmd().(OpenAgentLogMsg); !ok || open.WorkerID != "709" {
+		t.Fatalf("expected OpenAgentLogMsg for 709, got %#v", open)
+	}
+
+	// Clicking the live spawn card opens AgentLog for worker 709; Esc returns to thread.
+	plain = ansi.Strip(m.View().Content)
+	spawnY = -1
+	for y, ln := range strings.Split(plain, "\n") {
+		if strings.Contains(ln, "↳ reader · opus 4.5") {
+			spawnY = y
+			break
+		}
+	}
+	if spawnY < 0 {
+		t.Fatal("could not locate live spawn card row")
+	}
+	m.Update(tea.MouseClickMsg{X: m.railWidth() + 10, Y: spawnY, Button: tea.MouseLeft})
+	_, openCmd := m.Update(tea.MouseReleaseMsg{X: m.railWidth() + 10, Y: spawnY, Button: tea.MouseLeft})
+	drainCmds(t, m, openCmd, 3)
+	if m.mainMode != MainAgentLog || m.agentLog.workerID != "709" {
+		t.Fatalf("expected click on spawn card to open AgentLog 709, got mode=%v worker=%q", m.mainMode, m.agentLog.workerID)
+	}
+	_, escCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	drainCmds(t, m, escCmd, 2)
+	if m.mainMode != MainThread {
+		t.Fatalf("expected esc to return to MainThread, got mode=%v", m.mainMode)
+	}
+
+	// Terminal transitions update status glyph and hide live activity tail.
+	for _, tc := range []struct {
+		status string
+		want   string
+	}{
+		{"ok", "✓ ok"},
+		{"cancelled", "✗ cancelled"},
+		{"failed", "✗ failed"},
+	} {
+		m.Update(subagentsMsg{
+			token: m.subagentsFeed.token, threadID: "3",
+			update: sdk.SubagentUpdate{Workers: []sdk.Subagent{{
+				ID: "709", Title: "Inspect burst grouping", CWD: "/work/hush", ReadOnly: true, Status: tc.status,
+				Model: "anthropic/claude-opus-4-5", Text: "→ read tui/v2/transcript_vp.go\nDone.",
+			}}},
+		})
+		frame := ansi.Strip(m.View().Content)
+		if !strings.Contains(frame, tc.want) {
+			t.Fatalf("status=%s: expected %q in spawn card:\n%s", tc.status, tc.want, frame)
+		}
+		if strings.Contains(frame, "→ read tui/v2/transcript_vp.go") {
+			t.Fatalf("status=%s: terminal spawn card should not show live activity line:\n%s", tc.status, frame)
+		}
+	}
+}
+
+func TestSubagentSpawnCardInterleavedBurstsFailedAndPlanStep(t *testing.T) {
+	m, _ := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "terminal"})
+	defer m.Close()
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+
+	isErrFalse := false
+	isErrTrue := true
+	st := *m.store.ActiveState
+	st.Window.Entries = []sdk.Entry{
+		{
+			ID: "1", ThreadID: "3", Kind: "pi.user",
+			Messages: []sdk.Message{{Role: "user", Blocks: []sdk.Block{{Type: "text", Text: "Run checks"}}}},
+		},
+		{
+			ID: "2", ThreadID: "3", Kind: "model",
+			Messages: []sdk.Message{{
+				Role: "assistant",
+				Blocks: []sdk.Block{
+					{Type: "toolCall", ID: "c1", Name: "read", Arguments: json.RawMessage(`{"path":"a.go"}`)},
+					{Type: "toolCall", ID: "c2", Name: "subagent", Arguments: json.RawMessage(`{"prompt":"Audit \u001b[31mred\u001b[0m text","read_only":false,"worktree":"feat-x"}`)},
+					{Type: "toolCall", ID: "c3", Name: "read", Arguments: json.RawMessage(`{"path":"b.go"}`)},
+					{Type: "toolCall", ID: "c4", Name: "subagent", Arguments: json.RawMessage(`{"prompt":"Will fail"}`)},
+					{Type: "toolCall", ID: "c5", Name: "subagent", Arguments: json.RawMessage(`{"step":"review"}`)},
+				},
+			}},
+		},
+		{
+			ID: "3", ThreadID: "3", Kind: "model",
+			Messages: []sdk.Message{{Role: "toolResult", CallID: "c1", Name: "read", IsError: &isErrFalse, Blocks: []sdk.Block{{Type: "text", Text: "ok"}}}},
+		},
+		{
+			ID: "4", ThreadID: "3", Kind: "model",
+			Messages: []sdk.Message{{Role: "toolResult", CallID: "c2", Name: "subagent", IsError: &isErrFalse, Blocks: []sdk.Block{{Type: "text", Text: "Started subagent 801. Its result arrives when you end your turn."}}}},
+		},
+		{
+			ID: "5", ThreadID: "3", Kind: "model",
+			Messages: []sdk.Message{{Role: "toolResult", CallID: "c3", Name: "read", IsError: &isErrFalse, Blocks: []sdk.Block{{Type: "text", Text: "ok"}}}},
+		},
+		{
+			ID: "6", ThreadID: "3", Kind: "model",
+			Messages: []sdk.Message{{Role: "toolResult", CallID: "c4", Name: "subagent", IsError: &isErrTrue, Blocks: []sdk.Block{{Type: "text", Text: "Subagent start limit reached."}}}},
+		},
+		{
+			ID: "7", ThreadID: "3", Kind: "model",
+			Messages: []sdk.Message{{Role: "toolResult", CallID: "c5", Name: "subagent", IsError: &isErrFalse, Blocks: []sdk.Block{{Type: "text", Text: "Started subagent 802. Its result arrives when you end your turn."}}}},
+		},
+	}
+	m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 100, State: st}, m.now)
+
+	raw := m.View().Content
+	assertFrameGeometry(t, raw, 140, 34)
+	plain := ansi.Strip(raw)
+	for _, want := range []string{
+		"▸ read 1",
+		"↳ worker #801 · ⌥ feat-x · started",
+		"Audit ␛[31mred␛[0m text",
+		"▸ read 1 · 1 tool · 1 failed",
+		"↳ step review · started",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("expected %q in transcript:\n%s", want, plain)
+		}
+	}
+	if strings.Contains(plain, "Will fail") {
+		t.Fatalf("failed subagent call should stay inside collapsed burst, not render a spawn card:\n%s", plain)
+	}
+	// Unrostered plan step card must not duplicate "step review" on a second line.
+	if got := strings.Count(plain, "step review"); got != 1 {
+		t.Fatalf("expected step review once on unrostered plan-step card, got %d:\n%s", got, plain)
+	}
+}
+
+func TestSubagentSpawnCardBackfillModelRefAndLongWorktree(t *testing.T) {
+	m, _ := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "terminal"})
+	defer m.Close()
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+
+	isErrFalse := false
+	// Initial window starts at the toolResult without its preceding assistant toolCall.
+	st := *m.store.ActiveState
+	st.Window.Entries = []sdk.Entry{{
+		ID: "90", ThreadID: "3", Kind: "model",
+		Messages: []sdk.Message{{
+			Role: "toolResult", CallID: "c-backfill", Name: "subagent", IsError: &isErrFalse,
+			Blocks: []sdk.Block{{Type: "text", Text: "Started subagent 955. Its result arrives when you end your turn."}},
+		}},
+	}}
+	m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 110, State: st}, m.now)
+	before := ansi.Strip(m.View().Content)
+	if !strings.Contains(before, "↳ reader #955 · started") {
+		t.Fatalf("expected pre-backfill fallback card:\n%s", before)
+	}
+
+	// Backfill prepends the assistant toolCall with model_ref control chars, writable flag, and a very long worktree name.
+	m.store.ApplyHistory("3", sdk.HistoryPage{
+		Entries: []sdk.Entry{{
+			ID: "89", ThreadID: "3", Kind: "model",
+			Messages: []sdk.Message{{
+				Role: "assistant",
+				Blocks: []sdk.Block{{
+					Type: "toolCall", ID: "c-backfill", Name: "subagent",
+					Arguments: json.RawMessage(`{"prompt":"Backfilled prompt","read_only":false,"worktree":"feature/very-long-worktree-branch-name-that-would-clip-status","model_ref":{"provider":"p\u001b[31m","modelId":"claude-\n"}}`),
+				}},
+			}},
+		}},
+	})
+	raw := m.View().Content
+	assertFrameGeometry(t, raw, 80, 24)
+	plain := ansi.Strip(raw)
+	for _, want := range []string{"↳ worker #955", "started", "Backfilled prompt"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("expected %q after history backfill:\n%s", want, plain)
+		}
+	}
+	if strings.Contains(raw, "\x1b[31m") {
+		t.Fatalf("raw ESC sequence from model_ref leaked into rendered output")
+	}
+}
+
+func TestSubagentSpawnCardThemesAndSurfaces(t *testing.T) {
+	isErrFalse := false
+	for _, bg := range []struct {
+		name string
+		c    color.Color
+	}{
+		{"dark", color.NRGBA{0x0e, 0x11, 0x16, 255}},
+		{"light", color.NRGBA{0xf8, 0xf9, 0xfb, 255}},
+	} {
+		for _, fill := range []FillMode{FillOn, FillOff} {
+			for _, surf := range []theme.SurfaceMode{theme.SurfaceTransparent, theme.SurfaceTinted, theme.SurfaceSolid} {
+				t.Run(fmt.Sprintf("%s_%s_%s", bg.name, fill, surf), func(t *testing.T) {
+					m, _ := newGoldenFixtureModel(t, Options{Fills: fill, ThemeName: "terminal"})
+					defer m.Close()
+					m.Update(tea.ColorProfileMsg{Profile: colorprofile.TrueColor})
+					m.Update(tea.BackgroundColorMsg{Color: bg.c})
+					m.palette.Refresh(theme.NamedTheme{Name: theme.TerminalName, Surface: surf}, fill)
+					m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+
+					st := *m.store.ActiveState
+					st.Window.Entries = append(st.Window.Entries,
+						sdk.Entry{
+							ID: "70", ThreadID: "3", Kind: "model",
+							Messages: []sdk.Message{{Role: "assistant", Blocks: []sdk.Block{{
+								Type: "toolCall", ID: "tc1", Name: "subagent",
+								Arguments: json.RawMessage(`{"prompt":"Verify surface contrast","read_only":true}`),
+							}}}},
+						},
+						sdk.Entry{
+							ID: "71", ThreadID: "3", Kind: "model",
+							Messages: []sdk.Message{{Role: "toolResult", CallID: "tc1", Name: "subagent", IsError: &isErrFalse,
+								Blocks: []sdk.Block{{Type: "text", Text: "Started subagent 901. Its result arrives when you end your turn."}}}},
+						},
+					)
+					m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 101, State: st}, m.now)
+					m.store.ApplySubagents("3", sdk.SubagentUpdate{
+						Workers: []sdk.Subagent{{
+							ID: "901", Title: "reader", CWD: "/work/hush", ReadOnly: true, Status: "working",
+							Model: "anthropic/claude-opus-4-5", Text: "→ read tui/v2/subagent_card.go",
+						}},
+					}, m.now)
+					raw := m.View().Content
+					assertFrameGeometry(t, raw, 80, 24)
+					plain := ansi.Strip(raw)
+					if !strings.Contains(plain, "↳ reader · opus 4.5 · ◐ working") {
+						t.Fatalf("missing spawn card header:\n%s", plain)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestLatestVisibleCardWorkerPrefersBottomCard(t *testing.T) {
+	m, _ := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "terminal"})
+	defer m.Close()
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+
+	isErrFalse := false
+	st := *m.store.ActiveState
+	st.Window.Entries = append(st.Window.Entries,
+		sdk.Entry{
+			ID: "80", ThreadID: "3", Kind: "model",
+			Messages: []sdk.Message{{Role: "toolResult", CallID: "c1", Name: "subagent", IsError: &isErrFalse,
+				Blocks: []sdk.Block{{Type: "text", Text: "Started subagent 11. Its result arrives when you end your turn."}}}},
+		},
+		sdk.Entry{
+			ID: "81", ThreadID: "3", Kind: subagentResultsKind,
+			Messages: []sdk.Message{{Role: "assistant", Blocks: []sdk.Block{{Type: "text", Text: "Subagent results\nSubagent 12 · ok"}}}},
+		},
+	)
+	m.store.ApplySnapshot(sdk.Snapshot{Epoch: "e1", Rev: 102, State: st}, m.now)
+	m.store.ApplySubagents("3", sdk.SubagentUpdate{
+		Workers: []sdk.Subagent{
+			{ID: "11", Title: "first", CWD: "/work/hush", ReadOnly: true, Status: "ok"},
+			{ID: "12", Title: "second", CWD: "/work/hush", ReadOnly: true, Status: "ok", Text: sampleLongReview},
+		},
+	}, m.now)
+	_ = m.View()
+
+	_, cmd := m.Update(tea.KeyPressMsg{Code: 'f', Mod: tea.ModAlt})
+	if cmd == nil {
+		t.Fatal("expected alt+f command")
+	}
+	if open, ok := cmd().(OpenAgentLogMsg); !ok || open.WorkerID != "12" {
+		t.Fatalf("expected alt+f to target bottom-most card worker 12, got %#v", open)
 	}
 }
