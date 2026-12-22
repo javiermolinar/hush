@@ -15,7 +15,10 @@ binary, socket, thread, mode, draft = sys.argv[1:]
 master, slave = os.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 26, 124, 0, 0))
 args = [binary, "--socket", socket, "--fills", "off"]
-args += ["--local"] if mode in ("startup", "catalog") else ["--thread", thread]
+if mode != "startup-default":
+    # The original walkthroughs exercise the legacy leader menu and plan picker.
+    args += ["--mode", "v1"]
+args += ["--local"] if mode in ("startup", "startup-default", "catalog") else ["--thread", thread]
 child = subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave)
 ansi = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*?(?:\x07|\x1b\\)|[()][A-Za-z0-9]|[=>])")
 pending = bytearray()
@@ -87,6 +90,16 @@ try:
         os.write(master, b"\x1b")
         wait_for("Plans", "Interface preferences")
         os.write(master, b"\x1b")
+    elif mode == "startup-default":
+        wait_for("Message…")
+        os.write(master, b"keep this draft")
+        wait_for("keep this draft")
+        os.write(master, b"\x10")  # Ctrl+P opens the workspace tree.
+        wait_for("ALL PLANS", "Interface preferences")
+        os.write(master, b"\x1b[B\r")  # Move from the workspace to its first plan.
+        wait_for("Save preferences", "Restore preferences")
+        os.write(master, b"\x1b")
+        wait_for("keep this draft")
     elif mode == "startup":
         wait_for("ask anything")
         os.write(master, b"keep this draft")

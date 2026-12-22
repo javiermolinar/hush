@@ -184,7 +184,7 @@ func New(ctx context.Context, backend Backend, options Options) (*Model, error) 
 		ctx: life, cancel: cancel, backend: backend, options: options, host: reg,
 		threads: make(map[sdk.ID]*threadState), pending: make(map[uint64]pendingWork),
 		submissions: admission.New[promptSubmission](),
-		active: options.ThreadID, connection: extension.Connecting,
+		active:      options.ThreadID, connection: extension.Connecting,
 		focused: true, tabFeeds: make(map[sdk.ID]feedLease),
 		editor: newPrompt(), width: 80, height: 24, frame: &frameMemo{},
 		images: imageState{mode: options.Images}, localTime: local.Location(),

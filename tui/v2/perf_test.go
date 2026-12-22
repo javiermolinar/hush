@@ -745,6 +745,8 @@ func TestColdMarkdownJumpIsLazy(t *testing.T) {
 }
 
 func TestPlanStartsFastTick(t *testing.T) {
+	t.Setenv("HUSH_NO_ANIM", "0")
+	t.Setenv("TERM", "xterm-256color")
 	m := New(t.Context(), nil, Options{NoSaveTheme: true})
 	defer m.Close()
 	m.scheduleNextTick()

@@ -24,6 +24,9 @@ var updateGoldens = flag.Bool("update", false, "update tui/v2 golden files")
 
 func newGoldenFixtureModel(t *testing.T, opts Options) (*Model, *fakeBackend) {
 	t.Helper()
+	// The reference frames include the running spinner.
+	t.Setenv("HUSH_NO_ANIM", "0")
+	t.Setenv("TERM", "xterm-256color")
 	t0 := time.Date(2026, 4, 10, 12, 0, 0, 0, time.UTC)
 	plans, details, history := make26PlanFixture()
 

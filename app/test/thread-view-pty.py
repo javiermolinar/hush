@@ -73,19 +73,20 @@ with Hush(origin) as ui:
     ui.see(b"READY-ORIGIN-THREAD")
     ui.send(f"Open thread {target} here as a tab".encode() + b"\r")
     ui.see(b"TAB-REGISTERED-HERE")
-    ui.send(b"\t")
+    ui.send(b"\x0a")  # Ctrl+J cycles open threads; Tab focuses the rail.
     if live:
         ui.see(b"Always keep this target active")
-        ui.send(b"/close\r")
+        # Ctrl+W dismisses the current view; Ctrl+J switches to the remaining one.
+        ui.send(b"\x17\x0a")
         ui.see(b"READY-ORIGIN-THREAD")
         ui.send(f"Reopen thread {target} here as a tab".encode() + b"\r")
         ui.see(b"TAB-REREGISTERED-HERE")
-        ui.send(b"\t")
+        ui.send(b"\x0a")
         ui.see(b"Always keep this target active")
         with open(live[0], "w", encoding="utf-8"):
             pass
         ui.see(b"LATE-TARGET-ANSWER")
-        ui.send(b"\t")
+        ui.send(b"\x0a")
         ui.see(b"TAB-REREGISTERED-HERE")
         assert b"LATE-TARGET-ANSWER" not in ui.last
     else:

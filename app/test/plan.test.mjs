@@ -74,6 +74,7 @@ test("terminal UI browses plans at startup without creating a thread or sending 
   const { id: threadId } = await f.rpc("thread.new", {});
   await f.ask(threadId, createRequest);
   const before = await f.rpc("thread.list", { limit: 32 }), requests = f.provider.requests.length;
+  await f.pty("startup-default");
   await f.pty("startup");
   assert.deepEqual(await f.rpc("thread.list", { limit: 32 }), before);
   assert.equal(f.provider.requests.length, requests);
