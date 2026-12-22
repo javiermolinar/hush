@@ -44,7 +44,8 @@ unless the change explicitly replaces them.
   drag selects and copies via OSC 52, and the wheel scrolls. Show `✓ copied`
   on the code rule, with a brief sweep when motion is enabled.
 
-In `--mode v2`, `Ctrl+↑` and `Ctrl+↓` at an empty prompt move between user
+V2 is the default interactive UI; `--mode v1` selects the legacy shell. In V2,
+`Ctrl+↑` and `Ctrl+↓` at an empty prompt move between user
 turns. Click a worker card to fold or expand the preview. Click **full report**
 or press `Alt+F` at an empty prompt to open the latest visible worker report.
 

@@ -53,11 +53,11 @@ const usage = `Usage:
   hush metrics outliers [--limit N] [--since WINDOW] [--workspace PATH|ID] [--call-kind KIND] [--turns all|first|followup|switched] [--json]
   hush --mode protocol [--socket PATH]
 
-With terminal stdin and stdout, plain hush opens the TUI. Use --print (or -p)
-or -- before a prompt, or pipe it to hush on stdin. Persistent commands
-reuse or start the default local backend (use --backend or HUSH_BACKEND to
-select a bundle). --socket and HUSH_SOCKET are attach-only; --mode protocol
-just relays bytes. --no-session starts a private backend.
+With terminal stdin and stdout, plain hush opens the V2 TUI; --mode v1 selects
+the legacy shell. Use --print (or -p) or -- before a prompt, or pipe it to hush
+on stdin. Persistent commands reuse or start the default local backend (use
+--backend or HUSH_BACKEND to select a bundle). --socket and HUSH_SOCKET are
+attach-only; --mode protocol just relays bytes. --no-session starts a private backend.
 Auth commands default to openai-codex; use /login to see the local OAuth providers.
 `
 
@@ -94,7 +94,7 @@ type InteractiveOptions struct {
 	PaneEpoch                            string // private attach-only pane launch
 	Local                                *bool  // nil: infer from socket selection
 	Motion                               bool
-	V2                                   bool // true when --mode v2 or HUSH_TUI=v2
+	V2                                   bool // true by default; --mode v1 selects the legacy shell
 }
 
 type options struct {
@@ -324,9 +324,7 @@ func parse(args []string) (options, error) {
 	}
 	switch mode {
 	case "":
-		if strings.EqualFold(strings.TrimSpace(os.Getenv("HUSH_TUI")), "v2") {
-			o.ui.V2 = true
-		}
+		o.ui.V2 = true
 	case "v1":
 		o.ui.V2 = false
 	case "v2":

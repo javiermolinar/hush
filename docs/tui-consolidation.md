@@ -2,16 +2,16 @@
 
 ## Status and goal
 
-This is the initial parity and migration contract, not a completion report or
-approval to change the default. In the current checkout, an empty `--mode`
-selects V1 unless `HUSH_TUI=v2` is set; `--mode v1` and `--mode v2` are explicit
-overrides. The application constructs separate shells and option sets in
+This is the parity and migration contract, not a completion report. In the
+current checkout, an empty `--mode` selects V2; `--mode v1` retains the legacy
+shell as an explicit escape hatch. The application constructs separate shells
+and option sets in
 [`app/cmd/hush/interactive.go`](../app/cmd/hush/interactive.go), with mode parsing in
 [`app/internal/headless/options.go`](../app/internal/headless/options.go).
 
-The approved destination is **V2 as the default only after every gate below has
-evidence on the exact candidate**. Until then V1 remains the default. No gate is
-marked complete by this document.
+V2 became the default before the gates below had evidence on the exact
+candidate. They remain follow-up hardening and V1-retirement requirements; no
+gate is marked complete by this document.
 
 ## Target architecture
 
@@ -209,10 +209,10 @@ gates are satisfied.
   headless, resume/recovery, ACP, and artifact tests pass unchanged. Headless
   commands initialize no TUI, preserve output and exit codes, and require no new
   backend/protocol compatibility shim.
-- [ ] **One-release V1 escape hatch:** only after all gates above, make V2 the
-  default in a release with `--mode v1` documented and tested for that entire
-  release. Release notes link the approved interaction decisions and recovery
-  path. There is no date or imminence claim in this contract.
+- [ ] **One-release V1 escape hatch:** V2 is now the default. Keep `--mode v1`
+  documented and tested for the entire first V2-default release. Release notes
+  link the approved interaction decisions and recovery path. There is no date or
+  imminence claim in this contract.
 - [ ] **Retirement:** after that full escape-hatch release, rerun every gate on
   the retirement candidate and resolve all default-blocking parity, recovery,
   race, extension, and release defects. Remove V1 only in the following explicit
