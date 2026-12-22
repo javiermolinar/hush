@@ -1,5 +1,5 @@
    HUSH  ●  5-second timeout · waypoint                       12.4k tok · $0.04 
-  │ Make the fetch timeout configurable without changing the default.           
+│ Make the fetch timeout configurable without changing the default.             
                                                                                 
   A configurable timeout                                                        
                                                                                 

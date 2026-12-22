@@ -1,5 +1,5 @@
    HUSH  ▅▄▂▂ 2  ● up 18m │  replica apply · sdk-go · ⌥ main                                             ctx ▰▰▱▱▱ 31% · 184.0k tok · $1.42 
- ▾ WORKSPACES          27 │  │ Check why replica apply allocates extra slices on patch.                                                     
+ ▾ WORKSPACES          27 ││ Check why replica apply allocates extra slices on patch.                                                       
  ▸ open          ◐2 ⏎1 ✓1 │                                                                                                                 
                           │  The slice reallocation happens when ApplyPatch grows entries without pre-sizing.                               
  ▸ hush ·                 │                                                                                                                 
@@ -24,7 +24,7 @@
                           │                                                                                                                 
                           │                                                                                                                 
 ──────────────────────────│                                                                                                                 
- ▸ PLANS     ◐ 2 · 9 open │ WAITING  ⏎ 1 waiting · ctrl+j next                                                 ±1 +12 -4  claude-opus-4 max 
+ ▸ PLANS     ◐ 2 · 9 open │  WAITING  ⏎ 1 waiting · ctrl+j next                                                ±1 +12 -4  claude-opus-4 max 
 ──────────────────────────│╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
  ▸ AGENTS            none ││ you › Message…  ·  ? keys                                                                                     │
                           │╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

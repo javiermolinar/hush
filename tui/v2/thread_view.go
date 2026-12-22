@@ -592,6 +592,26 @@ func detectPastedImagePath(raw string) string {
 	if s == "" || strings.ContainsAny(s, "\r\n") {
 		return ""
 	}
+	// Terminal file drops shell-escape spaces and other special characters.
+	// Decode those escapes before checking or opening the path.
+	var unescaped strings.Builder
+	unescaped.Grow(len(s))
+	escaped := false
+	for _, r := range s {
+		switch {
+		case escaped:
+			unescaped.WriteRune(r)
+			escaped = false
+		case r == '\\':
+			escaped = true
+		default:
+			unescaped.WriteRune(r)
+		}
+	}
+	if escaped {
+		return ""
+	}
+	s = unescaped.String()
 	if strings.HasPrefix(s, "file://") {
 		u, err := url.Parse(s)
 		if err != nil || (u.Host != "" && u.Host != "localhost") || u.RawQuery != "" || u.Fragment != "" {
@@ -1787,12 +1807,12 @@ func renderEntry(store *Store, e sdk.Entry, burst *collapsedBurst, md markdown.R
 			if body != "" {
 				wrapped := text.Wrap(pal.Ink(theme.RoleStrong, text.SafeText(body)), max(4, bodyW-2))
 				for _, line := range wrapped {
-					out = append(out, "  "+pal.Ink(theme.RoleAccent, "│ ")+line)
+					out = append(out, pal.Ink(theme.RoleAccent, "│ ")+line)
 				}
 			}
 			for _, bi := range imgBlocks {
 				ref := sdk.ImageRef{ThreadID: store.ActiveThreadID, EntryID: e.ID, MessageIndex: mi, BlockIndex: bi}
-				out = append(out, renderImageBlock(store, ref, pal, bodyW, "  "+pal.Ink(theme.RoleAccent, "│ "), hideImages)...)
+				out = append(out, renderImageBlock(store, ref, pal, bodyW, pal.Ink(theme.RoleAccent, "│ "), hideImages)...)
 			}
 
 		case "assistant":
@@ -2260,16 +2280,22 @@ func (tv *ThreadViewModel) ViewBodyLines(store *Store, pal *theme.Palette, focus
 	if tv.statusInComposerBorder && tv.composerFramed() {
 		inset = 3
 	}
-	status, hits := tv.renderStatusRule(store, pal, now, layout, bodyW-2*inset)
+	// Outside the composer border, offset the status row by one cell so its
+	// pill text (which has one cell of padding) aligns with the composer prompt.
+	statusPad := 0
+	if inset == 0 {
+		statusPad = 1
+	}
+	status, hits := tv.renderStatusRule(store, pal, now, layout, bodyW-2*inset-statusPad)
 	for _, hit := range hits {
 		hit.y = len(lines)
-		hit.startX += inset
-		hit.endX += inset
+		hit.startX += inset + statusPad
+		hit.endX += inset + statusPad
 		tv.hitRegions = append(tv.hitRegions, hit)
 	}
 	compRows := tv.renderComposerAt(store, pal, bodyW)
 	if inset == 0 {
-		lines = append(lines, status)
+		lines = append(lines, text.Spaces(statusPad)+status)
 	} else if len(compRows) > 0 {
 		compRows[0] = renderRoundedTopBorder(status, "", bodyW, pal, tv.composerFocused)
 	}

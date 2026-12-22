@@ -322,6 +322,36 @@ func TestDraftAndCommandOwnershipAcrossSwitch(t *testing.T) {
 	}
 }
 
+func TestDetectPastedImagePathShellEscapes(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw, want string
+	}{
+		{
+			name: "macos screenshot drop",
+			raw:  `/Users/javi/Desktop/Screenshot\ 2026-12-22\ at\ 11.14.00\ \(1\).png`,
+			want: "/Users/javi/Desktop/Screenshot 2026-12-22 at 11.14.00 (1).png",
+		},
+		{
+			name: "quoted path",
+			raw:  `"/Users/javi/Desktop/Screenshot 2026-12-22.png"`,
+			want: "/Users/javi/Desktop/Screenshot 2026-12-22.png",
+		},
+		{
+			name: "file URL",
+			raw:  "file:///Users/javi/Desktop/Screenshot%202026-12-22.png",
+			want: "/Users/javi/Desktop/Screenshot 2026-12-22.png",
+		},
+		{name: "unfinished escape", raw: `/tmp/screenshot.png\`, want: ""},
+		{name: "not an image", raw: `/tmp/notes.txt`, want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := detectPastedImagePath(tc.raw); got != tc.want {
+				t.Fatalf("detectPastedImagePath(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestStartupDraftKeepsNewThreadTarget(t *testing.T) {
 	for _, scenario := range []string{"text", "image", "pending image", "delayed enter"} {
 		t.Run(scenario, func(t *testing.T) {

@@ -1,6 +1,6 @@
    HUSH  ●  ▅▄▃▂▄▆ 1  code look · hush       ctx ▰▰▱▱▱ 31% · 38.3M tok · $25.12 
  ◐ Apply review simplifications to workspace trust, plan tools … 7/8  ↳ 1 agent 
- ▾ WORKSPACES           5 │simplifications touch workspace trust.               
+ ▾ WORKSPACES           5 │mplifications touch workspace trust.                 
  ▾ open                 1 │                                                     
    ◐ code look         4m │efore changing anything.                             
                           │                                                     
@@ -18,7 +18,7 @@
    ○ Improve Hush de… 4/5 │                                                     
    ○ Live activity d… 1/7 │                                                     
      +4 pending           │                                                     
-   other · running        │ng on rev…  ±2 +195 -126  ctx 31%  claude-opus-4 max 
+   other · running        │ing on re…  ±2 +195 -126  ctx 31%  claude-opus-4 max 
 ──────────────────────────│────────────────────────────────────────────────────╮
  ▸ AGENTS             ◐ 1 │ys                                                  │
  ↵ open · + new · x close │────────────────────────────────────────────────────╯

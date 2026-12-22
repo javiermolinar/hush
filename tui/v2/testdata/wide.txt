@@ -1,5 +1,5 @@
    HUSH  ▅▄▂▂▄ 1  ● up 4m │  code look · hush · ⌥ main  ↳ 1                                              ctx ▰▰▱▱▱ 31% · 38.3M tok · $25.12 
- ▾ WORKSPACES           5 │  │ Look at how the review simplifications touch workspace trust.                                                
+ ▾ WORKSPACES           5 ││ Look at how the review simplifications touch workspace trust.                                                  
  ▾ open                 1 │                                                                                                                 
 ▎  ◐ code look         4m │  Waiting on the reviewer before changing anything.                                                              
                           │                                                                                                                 
@@ -28,7 +28,7 @@
                           │                                                                                                                 
                           │                                                                                                                 
 ──────────────────────────│                                                                                                                 
- ▸ PLANS     ◐ 2 · 9 open │ THINKING  ◐ 4m 00s · waiting on reviewer                                        ±2 +195 -126  claude-opus-4 max 
+ ▸ PLANS     ◐ 2 · 9 open │  THINKING  ◐ 4m 00s · waiting on reviewer                                       ±2 +195 -126  claude-opus-4 max 
 ──────────────────────────│╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
  ▸ AGENTS             ◐ 1 ││ steer › Message…  ·  ? keys                                                                                   │
                           │╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

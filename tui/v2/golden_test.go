@@ -183,21 +183,43 @@ func assertContentColumnAlignment(t *testing.T, label, frame string, originX int
 	headerCol := firstContentColumn(headerSeg, false)
 
 	transcriptCol := -1
+	statusCol := -1
 	composerCol := -1
 	for _, line := range lines[1:] {
 		seg := ansi.Cut(line, originX, ansi.StringWidth(line))
 		if transcriptCol < 0 && strings.Contains(seg, transcriptSubstr) {
 			transcriptCol = firstContentColumn(seg, false)
 		}
+		if statusCol < 0 && strings.Contains(seg, "THINKING") {
+			statusCol = firstContentColumn(seg, false)
+		}
 		if composerCol < 0 && strings.Contains(seg, composerSubstr) {
 			composerCol = firstContentColumn(seg, true)
 		}
 	}
-	if headerCol < 0 || transcriptCol < 0 || composerCol < 0 {
-		t.Fatalf("%s: failed to locate rows (headerCol=%d transcriptCol=%d composerCol=%d)", label, headerCol, transcriptCol, composerCol)
+	if headerCol < 0 || transcriptCol < 0 || statusCol < 0 || composerCol < 0 {
+		t.Fatalf("%s: failed to locate rows (headerCol=%d transcriptCol=%d statusCol=%d composerCol=%d)", label, headerCol, transcriptCol, statusCol, composerCol)
 	}
-	if headerCol != transcriptCol || headerCol != composerCol {
-		t.Fatalf("%s: first content column mismatch: header=%d transcript=%d composer=%d (want all equal)", label, headerCol, transcriptCol, composerCol)
+	if headerCol != transcriptCol || headerCol != composerCol || statusCol != composerCol {
+		t.Fatalf("%s: first content column mismatch: header=%d transcript=%d status=%d composer=%d (want all equal)", label, headerCol, transcriptCol, statusCol, composerCol)
+	}
+}
+
+func assertUserRuleAlignment(t *testing.T, label, frame string, originX int, userSubstr string) {
+	t.Helper()
+	lines := strings.Split(ansi.Strip(frame), "\n")
+	userCol, composerCol := -1, -1
+	for _, line := range lines {
+		seg := ansi.Cut(line, originX, ansi.StringWidth(line))
+		switch {
+		case strings.Contains(seg, userSubstr):
+			userCol = firstContentColumn(seg, false)
+		case strings.Contains(seg, "steer ›"):
+			composerCol = firstContentColumn(seg, false)
+		}
+	}
+	if userCol != 0 || composerCol != 0 {
+		t.Fatalf("%s: left rule mismatch: user=%d composer=%d (want both 0)", label, userCol, composerCol)
 	}
 }
 
@@ -209,6 +231,7 @@ func TestGoldenFrames(t *testing.T) {
 		frame := m.View().Content
 		assertGolden(t, "wide", frame, 140, 34)
 		assertContentColumnAlignment(t, "wide", frame, m.mainPaneOriginX(), "Waiting on the reviewer", "steer ›")
+		assertUserRuleAlignment(t, "wide", frame, m.mainPaneOriginX(), "Look at how the review")
 	})
 
 	t.Run("folded-paste", func(t *testing.T) {

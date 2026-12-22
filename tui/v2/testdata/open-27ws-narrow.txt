@@ -1,6 +1,6 @@
    HUSH  ●  replica apply · sdk-go           ctx ▰▰▱▱▱ 31% · 184.0k tok · $1.42 
  ◐ Apply review simplifications to workspace trust, plan tools and coding… 7/8  
-  │ Check why replica apply allocates extra slices on patch.                    
+│ Check why replica apply allocates extra slices on patch.                      
                                                                                 
   The slice reallocation happens when ApplyPatch grows entries without pre-     
   sizing.                                                                       
@@ -18,7 +18,7 @@
                                                                                 
                                                                                 
                                                                                 
- WAITING  ⏎ 1 waiting · ctrl+j next       ±1 +12 -4  ctx 31%  claude-opus-4 max 
+  WAITING  ⏎ 1 waiting · ctrl+j next      ±1 +12 -4  ctx 31%  claude-opus-4 max 
 ╭──────────────────────────────────────────────────────────────────────────────╮
 │ you › Message…  ·  ? keys                                                    │
 ╰──────────────────────────────────────────────────────────────────────────────╯
