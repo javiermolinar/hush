@@ -39,7 +39,7 @@ assert.deepEqual(readdirSync(join(notices, 'texts')).sort(), [...texts].sort().m
 const indexed = new Set(rows.map(([name, version]) => `${name}@${version}`));
 const lock = read('package-lock.json');
 const lockHash = sha(lock);
-assert.equal(lockHash, '17f134c27742e3109873983084d2038fc150b2742332de21f2f1c09c784b34d9', 'refresh attribution for a changed npm lock');
+assert.equal(lockHash, '96213dd8972f38a114cbc3f34c47324d00283b4e09fed965eb1ddddd98a28c5e', 'refresh attribution for a changed npm lock');
 const pkgs = JSON.parse(lock).packages;
 // pi-mcp is the standalone transport client. Neither the Pi CLI nor the MCP SDK ships with Hush.
 const piOnly = /(?:^|\/)node_modules\/(?:@earendil-works\/pi-(?:coding-agent|tui)|@modelcontextprotocol\/sdk)(?:\/|$)/;

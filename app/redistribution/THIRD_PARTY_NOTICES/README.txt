@@ -10,6 +10,7 @@ stored as HTML text.
 Hush bundles and transforms JavaScript and worker modules. It embeds locked
 WASM payloads, including the source-built Photon web module and its generated
 JavaScript. Notes on the inputs and rebuilds are in app/wasm/README.md at the
-release source. These archives do not contain Node.js.
+release source. The CLI tarballs do not contain Node.js. The macOS app
+includes a private Node.js runtime and its license in Resources/NODE-LICENSE.
 
 Hush makes no claim to third-party marks or endorsement.

@@ -204,6 +204,16 @@ through `status` exit (20 samples). The evidence includes light and dark product
 (`evidence/frames/*.ansi`); view each in its matching Catppuccin Latte or Mocha palette. These
 are model fixtures, not terminal-emulator screenshots.
 
+On macOS the workflow also packages the verified CLI, the Swift menu bar app,
+the project-pinned Node runtime and notices as `Hush-darwin-<arch>.dmg` with a
+SHA-256 sidecar. The job verifies the ad-hoc signatures and starts the mounted
+CLI through a temporary symlink with a fresh home and no Node on `PATH`.
+For a local image, run `mise run app:macos:dmg` on the target architecture
+with Xcode Command Line Tools installed. This builds the release CLI and checks
+the DMG but does not run the full `mise run release` suite. To verify a downloaded
+image, place the sidecar next to it and run `shasum -a 256 -c Hush-darwin-arm64.dmg.sha256`
+(substitute `amd64` for Intel). A checksum alone does not authenticate the publisher.
+
 After a successful matrix, run [Release PTY compatibility](.github/workflows/release-pty.yml)
 with its numeric run ID. It checks TUI login and model picking against the verified Linux amd64
 archive, measures attach through the first existing transcript text on a PTY, and uploads the
@@ -219,10 +229,30 @@ recovery, still fail the job. For a controlled measurement, run `mise run releas
 on a quiet native host with `HUSH_PERF_MODE` unset. Thresholds are enforced by default;
 a green hosted job is not evidence that a missed performance target passed.
 
-Artifacts expire after 14 days. No tag is created and nothing is signed or published. The checks
+Candidate artifacts expire after 14 days. Manual runs never create tags or publish releases.
+The macOS app is not notarized or signed with a Developer ID. The checks
 and captures don't replace visual review, authorized live-provider tests, or independent review of the
 exact artifacts before publication; see the [standalone candidate baseline](docs/standalone-release-baseline.md)
 and [operator runbook](docs/store-cutover.md). The tarballs carry Hush's license
 and hash-indexed third-party notices. If linked Go modules, npm contributors or
 WASM inputs change, refresh the [redistribution inventory](app/redistribution/README.md)
 and review the new archives before publishing.
+
+## Publish a release
+
+After reviewing a green candidate, push a **new stable tag** on the reviewed
+commit from `main`. For example, with that commit checked out:
+
+```sh
+git tag -a v0.1.0 -m 'Hush v0.1.0'
+git push origin refs/tags/v0.1.0
+```
+
+[Publish release](.github/workflows/release.yml) accepts `vMAJOR.MINOR.PATCH`
+only. Branch pushes and prerelease tags such as `v0.1.0-rc.1` do not publish.
+The workflow checks that the commit is on `main`, reruns the candidate matrix
+at the tag, and stamps the macOS app with the tag version. It verifies the
+commit, target and checksums before publishing four CLI archives, two DMGs and
+six SHA-256 files to GitHub Releases with generated notes. Build logs and test
+evidence stay in Actions. If a build fails, rerun the failed jobs rather than
+moving the tag.

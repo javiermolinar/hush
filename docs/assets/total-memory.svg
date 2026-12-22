@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="448" viewBox="10 134 760 448" font-family="Arial, sans-serif">
+<title>Total physical memory of all open clients (MiB)</title>
+<rect x="10" y="134" width="760" height="448" fill="white"/>
+<polyline points="43,154 67,154" fill="none" stroke="#007264" stroke-linejoin="round" stroke-width="2.4"/>
+<g transform="translate(55,154)" fill="#007264" stroke="white" stroke-width="1"><circle r="5.4"/></g>
+<text x="74" y="159" font-size="14" font-weight="700" text-anchor="start" fill="#162d41">Hush</text>
+<polyline points="143,154 167,154" fill="none" stroke="#a53c04" stroke-linejoin="round" stroke-width="2.4"/>
+<g transform="translate(155,154)" fill="#a53c04" stroke="white" stroke-width="1"><rect x="-4.4" y="-4.4" width="8.8" height="8.8"/></g>
+<text x="174" y="159" font-size="14" font-weight="700" text-anchor="start" fill="#162d41">Crush</text>
+<polyline points="246,154 270,154" fill="none" stroke="#6350a0" stroke-linejoin="round" stroke-width="2.4"/>
+<g transform="translate(258,154)" fill="#6350a0" stroke="white" stroke-width="1"><polygon points="0,-6 6,5 -6,5"/></g>
+<text x="277" y="159" font-size="14" font-weight="700" text-anchor="start" fill="#162d41">Claude Code</text>
+<polyline points="402,154 426,154" fill="none" stroke="#087ec1" stroke-linejoin="round" stroke-width="2.4"/>
+<g transform="translate(414,154)" fill="#087ec1" stroke="white" stroke-width="1"><polygon points="0,-6 6,0 0,6 -6,0"/></g>
+<text x="433" y="159" font-size="14" font-weight="700" text-anchor="start" fill="#162d41">Goose</text>
+<polyline points="519,154 543,154" fill="none" stroke="#ad2867" stroke-linejoin="round" stroke-width="2.4"/>
+<g transform="translate(531,154)" fill="#ad2867" stroke="white" stroke-width="1"><polygon points="0,6 6,-5 -6,-5"/></g>
+<text x="550" y="159" font-size="14" font-weight="700" text-anchor="start" fill="#162d41">Codex</text>
+<polyline points="639,154 663,154" fill="none" stroke="#23394b" stroke-linejoin="round" stroke-width="2.4"/>
+<g transform="translate(651,154)" fill="#23394b" stroke="white" stroke-width="1"><path d="M-6,-2 H-2 V-6 H2 V-2 H6 V2 H2 V6 H-2 V2 H-6 Z"/></g>
+<text x="670" y="159" font-size="14" font-weight="700" text-anchor="start" fill="#162d41">Pi</text>
+<polyline points="42,177 738,177" fill="none" stroke="#d3dce1" stroke-linejoin="round" stroke-width="1"/>
+<g transform="translate(0,-415)">
+<text x="42" y="626" font-size="22" font-weight="700" text-anchor="start" fill="#162d41">Total physical memory  /  MiB</text>
+<text x="42" y="650" font-size="14" font-weight="400" text-anchor="start" fill="#40596b">Combined footprint of all open clients and their supporting processes. Shared backends count once.</text>
+<polyline points="83,934.0 545,934.0" fill="none" stroke="#40596b" stroke-linejoin="round" stroke-width="1"/>
+<text x="74" y="938.0" font-size="13" font-weight="400" text-anchor="end" fill="#40596b">0</text>
+<polyline points="83,891.67 545,891.67" fill="none" stroke="#d3dce1" stroke-linejoin="round" stroke-width="1"/>
+<text x="74" y="895.67" font-size="13" font-weight="400" text-anchor="end" fill="#40596b">100</text>
+<polyline points="83,849.33 545,849.33" fill="none" stroke="#d3dce1" stroke-linejoin="round" stroke-width="1"/>
+<text x="74" y="853.33" font-size="13" font-weight="400" text-anchor="end" fill="#40596b">200</text>
+<polyline points="83,807.0 545,807.0" fill="none" stroke="#d3dce1" stroke-linejoin="round" stroke-width="1"/>
+<text x="74" y="811.0" font-size="13" font-weight="400" text-anchor="end" fill="#40596b">300</text>
+<polyline points="83,764.67 545,764.67" fill="none" stroke="#d3dce1" stroke-linejoin="round" stroke-width="1"/>
+<text x="74" y="768.67" font-size="13" font-weight="400" text-anchor="end" fill="#40596b">400</text>
+<polyline points="83,722.33 545,722.33" fill="none" stroke="#d3dce1" stroke-linejoin="round" stroke-width="1"/>
+<text x="74" y="726.33" font-size="13" font-weight="400" text-anchor="end" fill="#40596b">500</text>
+<polyline points="83,680.0 545,680.0" fill="none" stroke="#d3dce1" stroke-linejoin="round" stroke-width="1"/>
+<text x="74" y="684.0" font-size="13" font-weight="400" text-anchor="end" fill="#40596b">600</text>
+<text x="87.0" y="956" font-size="14" font-weight="700" text-anchor="middle" fill="#162d41">1</text>
+<text x="151.71" y="956" font-size="14" font-weight="700" text-anchor="middle" fill="#162d41">2</text>
+<text x="216.43" y="956" font-size="14" font-weight="700" text-anchor="middle" fill="#162d41">3</text>
+<text x="281.14" y="956" font-size="14" font-weight="700" text-anchor="middle" fill="#162d41">4</text>
+<text x="345.86" y="956" font-size="14" font-weight="700" text-anchor="middle" fill="#162d41">5</text>
+<text x="410.57" y="956" font-size="14" font-weight="700" text-anchor="middle" fill="#162d41">6</text>
+<text x="475.29" y="956" font-size="14" font-weight="700" text-anchor="middle" fill="#162d41">7</text>
+<text x="540.0" y="956" font-size="14" font-weight="700" text-anchor="middle" fill="#162d41">8</text>
+<text x="313.5" y="977" font-size="14" font-weight="400" text-anchor="middle" fill="#40596b">Open conversations</text>
+<text x="574" y="668" font-size="11" font-weight="700" text-anchor="start" fill="#40596b">AT EIGHT</text>
+<polyline points="87.0,899.28 151.71,865.04 216.43,831.20 281.14,802.75 345.86,774.08 410.57,745.92 475.29,717.12 540.0,689.07" fill="none" stroke="#23394b" stroke-linejoin="round" stroke-width="2.1"/>
+<polyline points="540.0,689.07 548,689.07 568,689.07 575,689.07" fill="none" stroke="#23394b" stroke-linejoin="round" stroke-width="1.25"/>
+<text x="580" y="693.07" font-size="13" font-weight="700" text-anchor="start" fill="#23394b">Pi</text>
+<text x="730" y="693.07" font-size="14" font-weight="700" text-anchor="end" fill="#23394b">578.6</text>
+<polyline points="87.0,918.67 151.71,903.38 216.43,886.17 281.14,870.38 345.86,853.64 410.57,836.84 475.29,820.08 540.0,802.93" fill="none" stroke="#ad2867" stroke-linejoin="round" stroke-width="2.1"/>
+<polyline points="540.0,802.93 548,802.93 568,826.02 575,826.02" fill="none" stroke="#ad2867" stroke-linejoin="round" stroke-width="1.25"/>
+<text x="580" y="830.02" font-size="13" font-weight="700" text-anchor="start" fill="#ad2867">Codex</text>
+<text x="730" y="830.02" font-size="14" font-weight="700" text-anchor="end" fill="#ad2867">309.6</text>
+<polyline points="87.0,916.94 151.71,906.56 216.43,889.50 281.14,872.14 345.86,854.95 410.57,843.46 475.29,833.38 540.0,824.76" fill="none" stroke="#087ec1" stroke-linejoin="round" stroke-width="2.1"/>
+<polyline points="540.0,824.76 548,824.76 568,846.02 575,846.02" fill="none" stroke="#087ec1" stroke-linejoin="round" stroke-width="1.25"/>
+<text x="580" y="850.02" font-size="13" font-weight="700" text-anchor="start" fill="#087ec1">Goose</text>
+<text x="730" y="850.02" font-size="14" font-weight="700" text-anchor="end" fill="#087ec1">258.1</text>
+<polyline points="87.0,916.86 151.71,899.80 216.43,882.92 281.14,865.78 345.86,848.97 410.57,832.05 475.29,815.08 540.0,798.15" fill="none" stroke="#6350a0" stroke-linejoin="round" stroke-width="2.1"/>
+<polyline points="540.0,798.15 548,798.15 568,806.02 575,806.02" fill="none" stroke="#6350a0" stroke-linejoin="round" stroke-width="1.25"/>
+<text x="580" y="810.02" font-size="13" font-weight="700" text-anchor="start" fill="#6350a0">Claude Code</text>
+<text x="730" y="810.02" font-size="14" font-weight="700" text-anchor="end" fill="#6350a0">320.9</text>
+<polyline points="87.0,912.36 151.71,892.27 216.43,873.60 281.14,855.91 345.86,839.26 410.57,823.49 475.29,803.84 540.0,786.02" fill="none" stroke="#a53c04" stroke-linejoin="round" stroke-width="2.1"/>
+<polyline points="540.0,786.02 548,786.02 568,786.02 575,786.02" fill="none" stroke="#a53c04" stroke-linejoin="round" stroke-width="1.25"/>
+<text x="580" y="790.02" font-size="13" font-weight="700" text-anchor="start" fill="#a53c04">Crush</text>
+<text x="730" y="790.02" font-size="14" font-weight="700" text-anchor="end" fill="#a53c04">349.6</text>
+<polyline points="87.0,902.76 151.71,898.10 216.43,890.74 281.14,885.98 345.86,878.88 410.57,871.28 475.29,864.50 540.0,856.94" fill="none" stroke="#007264" stroke-linejoin="round" stroke-width="3.4"/>
+<polyline points="540.0,856.94 548,856.94 568,866.02 575,866.02" fill="none" stroke="#007264" stroke-linejoin="round" stroke-width="1.25"/>
+<text x="580" y="870.02" font-size="13" font-weight="700" text-anchor="start" fill="#007264">Hush</text>
+<text x="730" y="870.02" font-size="14" font-weight="700" text-anchor="end" fill="#007264">182.0</text>
+<g transform="translate(87.0,899.28)" fill="#23394b" stroke="white" stroke-width="1"><path d="M-6,-2 H-2 V-6 H2 V-2 H6 V2 H2 V6 H-2 V2 H-6 Z"/></g>
+<g transform="translate(151.71,865.04)" fill="#23394b" stroke="white" stroke-width="1"><path d="M-6,-2 H-2 V-6 H2 V-2 H6 V2 H2 V6 H-2 V2 H-6 Z"/></g>
+<g transform="translate(216.43,831.20)" fill="#23394b" stroke="white" stroke-width="1"><path d="M-6,-2 H-2 V-6 H2 V-2 H6 V2 H2 V6 H-2 V2 H-6 Z"/></g>
+<g transform="translate(281.14,802.75)" fill="#23394b" stroke="white" stroke-width="1"><path d="M-6,-2 H-2 V-6 H2 V-2 H6 V2 H2 V6 H-2 V2 H-6 Z"/></g>
+<g transform="translate(345.86,774.08)" fill="#23394b" stroke="white" stroke-width="1"><path d="M-6,-2 H-2 V-6 H2 V-2 H6 V2 H2 V6 H-2 V2 H-6 Z"/></g>
+<g transform="translate(410.57,745.92)" fill="#23394b" stroke="white" stroke-width="1"><path d="M-6,-2 H-2 V-6 H2 V-2 H6 V2 H2 V6 H-2 V2 H-6 Z"/></g>
+<g transform="translate(475.29,717.12)" fill="#23394b" stroke="white" stroke-width="1"><path d="M-6,-2 H-2 V-6 H2 V-2 H6 V2 H2 V6 H-2 V2 H-6 Z"/></g>
+<g transform="translate(540.0,689.07)" fill="#23394b" stroke="white" stroke-width="1"><path d="M-6,-2 H-2 V-6 H2 V-2 H6 V2 H2 V6 H-2 V2 H-6 Z"/></g>
+<g transform="translate(87.0,918.67)" fill="#ad2867" stroke="white" stroke-width="1"><polygon points="0,6 6,-5 -6,-5"/></g>
+<g transform="translate(151.71,903.38)" fill="#ad2867" stroke="white" stroke-width="1"><polygon points="0,6 6,-5 -6,-5"/></g>
+<g transform="translate(216.43,886.17)" fill="#ad2867" stroke="white" stroke-width="1"><polygon points="0,6 6,-5 -6,-5"/></g>
+<g transform="translate(281.14,870.38)" fill="#ad2867" stroke="white" stroke-width="1"><polygon points="0,6 6,-5 -6,-5"/></g>
+<g transform="translate(345.86,853.64)" fill="#ad2867" stroke="white" stroke-width="1"><polygon points="0,6 6,-5 -6,-5"/></g>
+<g transform="translate(410.57,836.84)" fill="#ad2867" stroke="white" stroke-width="1"><polygon points="0,6 6,-5 -6,-5"/></g>
+<g transform="translate(475.29,820.08)" fill="#ad2867" stroke="white" stroke-width="1"><polygon points="0,6 6,-5 -6,-5"/></g>
+<g transform="translate(540.0,802.93)" fill="#ad2867" stroke="white" stroke-width="1"><polygon points="0,6 6,-5 -6,-5"/></g>
+<g transform="translate(87.0,916.94)" fill="#087ec1" stroke="white" stroke-width="1"><polygon points="0,-6 6,0 0,6 -6,0"/></g>
+<g transform="translate(151.71,906.56)" fill="#087ec1" stroke="white" stroke-width="1"><polygon points="0,-6 6,0 0,6 -6,0"/></g>
+<g transform="translate(216.43,889.50)" fill="#087ec1" stroke="white" stroke-width="1"><polygon points="0,-6 6,0 0,6 -6,0"/></g>
+<g transform="translate(281.14,872.14)" fill="#087ec1" stroke="white" stroke-width="1"><polygon points="0,-6 6,0 0,6 -6,0"/></g>
+<g transform="translate(345.86,854.95)" fill="#087ec1" stroke="white" stroke-width="1"><polygon points="0,-6 6,0 0,6 -6,0"/></g>
+<g transform="translate(410.57,843.46)" fill="#087ec1" stroke="white" stroke-width="1"><polygon points="0,-6 6,0 0,6 -6,0"/></g>
+<g transform="translate(475.29,833.38)" fill="#087ec1" stroke="white" stroke-width="1"><polygon points="0,-6 6,0 0,6 -6,0"/></g>
+<g transform="translate(540.0,824.76)" fill="#087ec1" stroke="white" stroke-width="1"><polygon points="0,-6 6,0 0,6 -6,0"/></g>
+<g transform="translate(87.0,916.86)" fill="#6350a0" stroke="white" stroke-width="1"><polygon points="0,-6 6,5 -6,5"/></g>
+<g transform="translate(151.71,899.80)" fill="#6350a0" stroke="white" stroke-width="1"><polygon points="0,-6 6,5 -6,5"/></g>
+<g transform="translate(216.43,882.92)" fill="#6350a0" stroke="white" stroke-width="1"><polygon points="0,-6 6,5 -6,5"/></g>
+<g transform="translate(281.14,865.78)" fill="#6350a0" stroke="white" stroke-width="1"><polygon points="0,-6 6,5 -6,5"/></g>
+<g transform="translate(345.86,848.97)" fill="#6350a0" stroke="white" stroke-width="1"><polygon points="0,-6 6,5 -6,5"/></g>
+<g transform="translate(410.57,832.05)" fill="#6350a0" stroke="white" stroke-width="1"><polygon points="0,-6 6,5 -6,5"/></g>
+<g transform="translate(475.29,815.08)" fill="#6350a0" stroke="white" stroke-width="1"><polygon points="0,-6 6,5 -6,5"/></g>
+<g transform="translate(540.0,798.15)" fill="#6350a0" stroke="white" stroke-width="1"><polygon points="0,-6 6,5 -6,5"/></g>
+<g transform="translate(87.0,912.36)" fill="#a53c04" stroke="white" stroke-width="1"><rect x="-4.4" y="-4.4" width="8.8" height="8.8"/></g>
+<g transform="translate(151.71,892.27)" fill="#a53c04" stroke="white" stroke-width="1"><rect x="-4.4" y="-4.4" width="8.8" height="8.8"/></g>
+<g transform="translate(216.43,873.60)" fill="#a53c04" stroke="white" stroke-width="1"><rect x="-4.4" y="-4.4" width="8.8" height="8.8"/></g>
+<g transform="translate(281.14,855.91)" fill="#a53c04" stroke="white" stroke-width="1"><rect x="-4.4" y="-4.4" width="8.8" height="8.8"/></g>
+<g transform="translate(345.86,839.26)" fill="#a53c04" stroke="white" stroke-width="1"><rect x="-4.4" y="-4.4" width="8.8" height="8.8"/></g>
+<g transform="translate(410.57,823.49)" fill="#a53c04" stroke="white" stroke-width="1"><rect x="-4.4" y="-4.4" width="8.8" height="8.8"/></g>
+<g transform="translate(475.29,803.84)" fill="#a53c04" stroke="white" stroke-width="1"><rect x="-4.4" y="-4.4" width="8.8" height="8.8"/></g>
+<g transform="translate(540.0,786.02)" fill="#a53c04" stroke="white" stroke-width="1"><rect x="-4.4" y="-4.4" width="8.8" height="8.8"/></g>
+<g transform="translate(87.0,902.76)" fill="#007264" stroke="white" stroke-width="1"><circle r="5.4"/></g>
+<g transform="translate(151.71,898.10)" fill="#007264" stroke="white" stroke-width="1"><circle r="5.4"/></g>
+<g transform="translate(216.43,890.74)" fill="#007264" stroke="white" stroke-width="1"><circle r="5.4"/></g>
+<g transform="translate(281.14,885.98)" fill="#007264" stroke="white" stroke-width="1"><circle r="5.4"/></g>
+<g transform="translate(345.86,878.88)" fill="#007264" stroke="white" stroke-width="1"><circle r="5.4"/></g>
+<g transform="translate(410.57,871.28)" fill="#007264" stroke="white" stroke-width="1"><circle r="5.4"/></g>
+<g transform="translate(475.29,864.50)" fill="#007264" stroke="white" stroke-width="1"><circle r="5.4"/></g>
+<g transform="translate(540.0,856.94)" fill="#007264" stroke="white" stroke-width="1"><circle r="5.4"/></g>
+</g>
+</svg>

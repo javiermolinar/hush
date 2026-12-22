@@ -1,0 +1,74 @@
+name: Publish release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require a stable version on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo 'Expected a stable vMAJOR.MINOR.PATCH tag' >&2
+            exit 1
+          fi
+          base=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq '.merge_base_commit.sha')
+          test "$base" = "$GITHUB_SHA"
+
+  verify:
+    needs: validate
+    # Both forms use the caller's SHA. actionlint 1.7.12 does not yet accept $/.
+    uses: ./.github/workflows/release-candidate.yml  # zizmor: ignore[self-repository]
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: hush-*-${{ github.sha }}-*
+          path: candidates
+      - name: Check release assets against the tagged build
+        shell: bash
+        run: |
+          mkdir assets
+          for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
+            # A rerun of failed jobs keeps successful matrix artifacts from earlier attempts.
+            for ((attempt=GITHUB_RUN_ATTEMPT; attempt>=1; attempt--)); do
+              dir="candidates/hush-$target-$GITHUB_SHA-$attempt"
+              if [[ -d "$dir" ]]; then break; fi
+            done
+            grep -Fx "commit: $GITHUB_SHA" "$dir/evidence/candidate.txt"
+            grep -Fx "target: $target" "$dir/evidence/candidate.txt"
+            files=("hush-$target.tar.gz")
+            if [[ $target == darwin-* ]]; then files+=("Hush-$target.dmg"); fi
+            for file in "${files[@]}"; do
+              test -s "$dir/$file"
+              (cd "$dir" && sha256sum "$file" | cmp - "$file.sha256")
+              cp "$dir/$file" "$dir/$file.sha256" assets/
+            done
+          done
+      - name: Publish the verified archives, disk images and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq '.sha')
+          test "$commit" = "$GITHUB_SHA"
+          gh release create "$GITHUB_REF_NAME" assets/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "Hush $GITHUB_REF_NAME" --generate-notes

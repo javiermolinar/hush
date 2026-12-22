@@ -73,8 +73,27 @@ func findNode(ctx context.Context) (path, version string, err error) {
 	return
 }
 
+// A packaged macOS CLI uses its private runtime even through the user's CLI
+// symlink. Do not put it on PATH: workspace commands use the user's own Node.
+func nodeExecutable() (string, error) {
+	if runtime.GOOS == "darwin" && len(releaseBackend) != 0 {
+		exe, err := os.Executable()
+		if err != nil {
+			return "", err
+		}
+		real, err := filepath.EvalSymlinks(exe)
+		if err != nil {
+			return "", err
+		}
+		if strings.HasSuffix(real, ".app/Contents/MacOS/hush") {
+			return filepath.Join(filepath.Dir(real), "node"), nil
+		}
+	}
+	return exec.LookPath("node")
+}
+
 func findNodeCached(ctx context.Context, agent string) (path, version string, fromCache bool, err error) {
-	path, err = exec.LookPath("node")
+	path, err = nodeExecutable()
 	if err != nil {
 		return "", "", false, errors.New("starting a local backend requires Node.js 22.19.0 or newer on PATH")
 	}

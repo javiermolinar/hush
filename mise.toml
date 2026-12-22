@@ -69,6 +69,11 @@ description = "Build and install Hush.app in /Applications and restart its devel
 depends = ["app:macos"]
 run = "sh app/macos/install.sh dist/macos/Hush.app /Applications/Hush.app dist/hush-backend.mjs"
 
+[tasks."app:macos:dmg"]
+description = "Build a self-contained macOS DMG and smoke-test the mounted app"
+depends = ["release:build"]
+run = "sh app/macos/dmg.sh"
+
 [tasks."release:build"]
 description = "Build the installable hush with its embedded backend (without verification)"
 run = "sh app/release.sh build"

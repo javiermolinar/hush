@@ -80,7 +80,7 @@ what that run reported, not the plan's current step statuses.
 
 When Rex **Program Activity** is active, Hush suppresses its own terminal
 progress and desktop notification escapes. See
-[Rex activity and notifications](../README.md#rex-activity-and-notifications).
+[Rex activity and notifications](usage.md#rex-activity-and-notifications).
 
 ### Workspace paths
 

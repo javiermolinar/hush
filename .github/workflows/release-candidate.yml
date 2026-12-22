@@ -2,6 +2,7 @@ name: Release candidate
 
 on:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -21,7 +22,7 @@ env:
 jobs:
   build:
     name: Verify (${{ matrix.target }})
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'push' && github.ref_type == 'tag')
     strategy:
       fail-fast: false
       matrix:
@@ -52,12 +53,23 @@ jobs:
           test -z "$(git status --porcelain --untracked-files=all)"
           mise run release
           test -s "dist/release/$TARGET/hush-$TARGET.tar.gz"
+      - name: Package the verified CLI with the pinned Node runtime
+        if: runner.os == 'macOS'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [[ $GITHUB_REF_TYPE == tag ]]; then export HUSH_RELEASE_VERSION="${GITHUB_REF_NAME#v}"; fi
+          mise exec -- sh app/macos/dmg.sh
+          test -s "dist/release/$TARGET/Hush-$TARGET.dmg"
+          test -s "dist/release/$TARGET/Hush-$TARGET.dmg.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hush-${{ matrix.target }}-${{ github.sha }}-${{ github.run_attempt }}
           path: |
             dist/release/${{ matrix.target }}/hush-${{ matrix.target }}.tar.gz
             dist/release/${{ matrix.target }}/hush-${{ matrix.target }}.tar.gz.sha256
+            dist/release/${{ matrix.target }}/Hush-${{ matrix.target }}.dmg
+            dist/release/${{ matrix.target }}/Hush-${{ matrix.target }}.dmg.sha256
             dist/release/${{ matrix.target }}/evidence/
           if-no-files-found: error
           retention-days: 14
