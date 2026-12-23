@@ -281,7 +281,6 @@ export class MetricsCollector {
   readonly #unsettledConversations = new Set<ConversationId>();
   readonly #pendingConversations = new Set<ConversationId>();
   #hadProjectionError = false;
-  #lostSpan = false;
   #historyFailed = false;
 
   #session?: Session;
@@ -444,7 +443,7 @@ export class MetricsCollector {
     // publish the IDs before returning, so drain those IDs here rather than
     // waiting for a later drain behind unrelated work. Projection itself
     // never enqueues follow-up writes.
-    return this.#enqueue(() => this.#drainDirtyConversations(), options?.strict ? "strict" : "background");
+    return this.#enqueue(() => this.#drainDirtyConversations(), options?.strict);
   }
 
   close(): Promise<void> {
@@ -455,7 +454,8 @@ export class MetricsCollector {
     this.#detachCommits?.();
     this.#detachCommits = undefined;
     try {
-      await this.flush({ strict: true });
+      // Drain accepted work, but only history failures should fail shutdown.
+      await this.flush();
     } finally {
       this.#closed = true;
       this.#life.abort();
@@ -463,7 +463,6 @@ export class MetricsCollector {
         this.#store.close();
       } catch (error) {
         this.#onError("metrics_close_failed", error);
-        throw error;
       } finally {
         await this.#historyOwner?.close(BACKGROUND_CONTEXT);
       }
@@ -632,7 +631,7 @@ export class MetricsCollector {
       if (parentSpan && parentSpan.name === "pi.durable.phase") {
         parentSpan.childAiRequests.push(aiReq);
       } else {
-        this.#enqueue(() => this.#recordStandaloneAiRequest(aiReq), "span");
+        this.#enqueue(() => this.#recordStandaloneAiRequest(aiReq));
       }
       return;
     }
@@ -642,7 +641,7 @@ export class MetricsCollector {
       if (taskName === "pi.compaction") {
         const compactionEntry = state.committedEntries.find(e => e.kind === CompactionEntry.kind)?.id;
         for (const aiReq of state.childAiRequests) {
-          this.#enqueue(() => this.#recordCompactionAiRequest(aiReq, compactionEntry), "span");
+          this.#enqueue(() => this.#recordCompactionAiRequest(aiReq, compactionEntry));
         }
         return;
       }
@@ -655,17 +654,17 @@ export class MetricsCollector {
           const entryId = assistantEntries[i]!.id;
           const aiReq = state.childAiRequests[offset + i] ?? state.childAiRequests.at(-1)!;
           this.#rememberEntryTiming(entryId, aiReq);
-          this.#enqueue(() => this.#recordEntryAiTiming(entryId, aiReq), "span");
+          this.#enqueue(() => this.#recordEntryAiTiming(entryId, aiReq));
         }
         for (let i = 0; i < offset; i++) {
           const retryReq = state.childAiRequests[i]!;
-          this.#enqueue(() => this.#recordFailedAttempt(retryReq), "span");
+          this.#enqueue(() => this.#recordFailedAttempt(retryReq));
         }
       } else {
         // No AssistantEntry was committed in this phase (e.g., retryable 429 or transient error).
         for (const aiReq of state.childAiRequests) {
           if (aiReq.stopReason === "deferred" || aiReq.stopReason === "pending") continue;
-          this.#enqueue(() => this.#recordFailedAttempt(aiReq), "span");
+          this.#enqueue(() => this.#recordFailedAttempt(aiReq));
         }
       }
     }
@@ -861,24 +860,21 @@ export class MetricsCollector {
     });
   }
 
-  #enqueue(work: () => Promise<void>, kind: "background" | "strict" | "span" = "background"): Promise<void> {
+  #enqueue(work: () => Promise<void>, strict = false): Promise<void> {
     const run = this.#queue.then(async () => {
       if (this.#closed) return;
       if (this.#historyFailed) {
-        if (kind === "strict") throw new Error("Metrics incomplete: history failed");
+        if (strict) throw new Error("Metrics incomplete: history failed");
         return;
       }
       try {
         await work();
       } catch (error) {
         if (this.#life.signal.aborted || this.#closed) return;
-        // Dirty IDs survive a failed projection. A span's timing and standalone
-        // requests do not exist in history; later successes cannot repair them.
-        if (kind === "span") this.#lostSpan = true;
         this.#onError("metrics_write_failed", error);
-        if (kind === "strict") throw error;
+        if (strict) throw error;
       }
-      if (kind === "strict" && (this.#lostSpan || this.#backfillComplete === false)) {
+      if (strict && this.#backfillComplete === false) {
         throw new Error("Metrics incomplete");
       }
     });

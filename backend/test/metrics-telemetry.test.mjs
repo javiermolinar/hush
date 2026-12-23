@@ -598,8 +598,9 @@ test("idempotent history.sqlite backfill and fault-tolerant writes when metrics.
   assert.equal(liveRes.status, "done");
   await collector.flush();
   assert.ok(errors.includes("metrics_write_failed"), "expected safe error report when metrics DB is closed");
-  // The run still succeeds, but shutdown must not report a complete drain.
-  await assert.rejects(collector.close(), { code: "ERR_INVALID_STATE" });
+  // A current query must fail, but the broken metrics store cannot block shutdown.
+  await assert.rejects(collector.flush({ strict: true }), { code: "ERR_INVALID_STATE" });
+  await collector.close();
 });
 
 test("startBackend wires MetricsCollector into Harness.open and writes metrics.sqlite in --data-dir", t => checkBackendMetrics(t, false));
@@ -964,9 +965,10 @@ test("close includes the projection scheduled by an accepted phase timing", asyn
   assert.deepEqual(events, ["detach", "timing", "run", "close"]);
 });
 
-test("a lost span write fails subsequent strict reads and close, even after a successful write", async () => {
+test("a lost span write is logged without disabling later reads or shutdown", async () => {
   let attempts = 0, closes = 0;
-  const collector = new MetricsCollector({ store: {
+  const errors = [];
+  const collector = new MetricsCollector({ onError: label => errors.push(label), store: {
     upsertGeneration() { if (++attempts === 1) throw Error("injected"); },
     close() { closes++; },
   } });
@@ -975,8 +977,9 @@ test("a lost span write fails subsequent strict reads and close, even after a su
   }
   await collector.flush();
   assert.equal(attempts, 2);
-  await assert.rejects(collector.flush({ strict: true }), /incomplete/);
-  await assert.rejects(collector.close(), /incomplete/);
+  await collector.flush({ strict: true });
+  await collector.close();
+  assert.deepEqual(errors, ["metrics_write_failed"]);
   assert.equal(closes, 1);
 });
 
@@ -1000,6 +1003,19 @@ test("strict flush rejects after an incomplete backfill until a successful rerun
   await collector.flush({ strict: true });
 });
 
+test("metrics close errors are logged without masking a history close failure", async () => {
+  const errors = [];
+  const collector = new MetricsCollector({
+    store: { close() { throw Error("metrics"); } },
+    onError: label => errors.push(label),
+  });
+  const history = new MemoryStorage();
+  history.close = async () => { throw Error("history"); };
+  collector.retainHistory(history);
+  await assert.rejects(collector.close(), /history/);
+  assert.deepEqual(errors, ["metrics_close_failed"]);
+});
+
 test("failed history is closed exactly once and never lent to a final Session", async () => {
   let closes = 0, reads = 0;
   const store = new MemoryStorage();
@@ -1015,7 +1031,8 @@ test("failed history is closed exactly once and never lent to a final Session", 
   collector.attach(harness, store, { runBackfill: false });
   await assert.rejects(collector.closeHarness(harness), /failed history/);
   await collector.telemetry.startSpan({ name: "pi.ai.request", attributes: { "conversation.id": 1 } }, async () => {});
-  await assert.rejects(collector.close(), /incomplete/);
+  await assert.rejects(collector.flush({ strict: true }), /incomplete/);
+  await collector.close();
   assert.equal(reads, 0);
   assert.equal(closes, 1);
 });
