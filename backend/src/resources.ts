@@ -123,16 +123,21 @@ async function standaloneInstructions(profileDir: string, cwd: string, includeWo
   ]);
   const seen = new Set(files.map(file => file.path));
   let remaining = workspaceLimit;
-  for (const dir of parents.reverse()) {
-    for (const name of ["AGENTS.md", ".agents/AGENTS.md"]) {
-      if (!remaining) return files;
-      if (seen.has(join(dir, name))) continue;
-      const file = await readSupplement(dir, name, "workspace", Math.min(promptFileLimit, remaining), signal);
-      if (!file) continue;
+  // Only issue parallel probes when every file in the batch can fit even
+  // at the maximum size. Commit results in the original precedence order.
+  const paths = parents.reverse().flatMap(dir => ["AGENTS.md", ".agents/AGENTS.md"].map(name => ({ dir, name })));
+  for (let i = 0; i < paths.length && remaining;) {
+    const width = Math.max(1, Math.min(4, Math.floor(remaining / promptFileLimit)));
+    const batch = paths.slice(i, i + width);
+    const results = await Promise.all(batch.map(({ dir, name }) => seen.has(join(dir, name)) ? undefined :
+      readSupplement(dir, name, "workspace", Math.min(promptFileLimit, remaining), signal)));
+    for (const file of results) {
+      if (!file || seen.has(file.path)) continue;
       remaining -= file.length;
       seen.add(file.path);
       files.push(file);
     }
+    i += width;
   }
   return files;
 }
