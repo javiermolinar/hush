@@ -281,6 +281,8 @@ export class MetricsCollector {
   readonly #unsettledConversations = new Set<ConversationId>();
   readonly #pendingConversations = new Set<ConversationId>();
   #hadProjectionError = false;
+  #lostSpan = false;
+  #historyFailed = false;
 
   #session?: Session;
   #historyOwner?: Pick<Storage, "close">;
@@ -289,7 +291,7 @@ export class MetricsCollector {
   #life = new AbortController();
   #queue: Promise<void> = Promise.resolve();
   #dirtyScheduled = false;
-  #backfillComplete = false;
+  #backfillComplete?: boolean; // undefined when backfill was not requested
   #maxObservedWatermark = 0;
   #closed = false;
   #closing?: Promise<void>;
@@ -392,10 +394,18 @@ export class MetricsCollector {
     // still enqueue jobs, but none can query the sealed Harness. A plain
     // Session provides typed snapshots without starting another scheduler.
     const stopping = this.#queue.then(async () => {
-      await harness.close(BACKGROUND_CONTEXT);
-      if (this.#historyOwner && this.#storage) {
-        this.#session = createSession(this.#storage);
-        this.#historyOwner = this.#session;
+      try {
+        await harness.close(BACKGROUND_CONTEXT);
+        // Pi can resolve close() after an earlier fatal storage error.
+        const end = await harness.closed;
+        if (end.kind === "failed") throw end.error;
+        if (this.#historyOwner && this.#storage) {
+          this.#session = createSession(this.#storage);
+          this.#historyOwner = this.#session;
+        }
+      } catch (error) {
+        this.#historyFailed = true;
+        throw error;
       }
     });
     this.#queue = stopping.catch(() => {});
@@ -434,7 +444,7 @@ export class MetricsCollector {
     // publish the IDs before returning, so drain those IDs here rather than
     // waiting for a later drain behind unrelated work. Projection itself
     // never enqueues follow-up writes.
-    return this.#enqueue(() => this.#drainDirtyConversations(), options?.strict);
+    return this.#enqueue(() => this.#drainDirtyConversations(), options?.strict ? "strict" : "background");
   }
 
   close(): Promise<void> {
@@ -622,7 +632,7 @@ export class MetricsCollector {
       if (parentSpan && parentSpan.name === "pi.durable.phase") {
         parentSpan.childAiRequests.push(aiReq);
       } else {
-        this.#enqueue(() => this.#recordStandaloneAiRequest(aiReq));
+        this.#enqueue(() => this.#recordStandaloneAiRequest(aiReq), "span");
       }
       return;
     }
@@ -632,7 +642,7 @@ export class MetricsCollector {
       if (taskName === "pi.compaction") {
         const compactionEntry = state.committedEntries.find(e => e.kind === CompactionEntry.kind)?.id;
         for (const aiReq of state.childAiRequests) {
-          this.#enqueue(() => this.#recordCompactionAiRequest(aiReq, compactionEntry));
+          this.#enqueue(() => this.#recordCompactionAiRequest(aiReq, compactionEntry), "span");
         }
         return;
       }
@@ -645,17 +655,17 @@ export class MetricsCollector {
           const entryId = assistantEntries[i]!.id;
           const aiReq = state.childAiRequests[offset + i] ?? state.childAiRequests.at(-1)!;
           this.#rememberEntryTiming(entryId, aiReq);
-          this.#enqueue(() => this.#recordEntryAiTiming(entryId, aiReq));
+          this.#enqueue(() => this.#recordEntryAiTiming(entryId, aiReq), "span");
         }
         for (let i = 0; i < offset; i++) {
           const retryReq = state.childAiRequests[i]!;
-          this.#enqueue(() => this.#recordFailedAttempt(retryReq));
+          this.#enqueue(() => this.#recordFailedAttempt(retryReq), "span");
         }
       } else {
         // No AssistantEntry was committed in this phase (e.g., retryable 429 or transient error).
         for (const aiReq of state.childAiRequests) {
           if (aiReq.stopReason === "deferred" || aiReq.stopReason === "pending") continue;
-          this.#enqueue(() => this.#recordFailedAttempt(aiReq));
+          this.#enqueue(() => this.#recordFailedAttempt(aiReq), "span");
         }
       }
     }
@@ -851,15 +861,25 @@ export class MetricsCollector {
     });
   }
 
-  #enqueue(work: () => Promise<void>, strict = false): Promise<void> {
+  #enqueue(work: () => Promise<void>, kind: "background" | "strict" | "span" = "background"): Promise<void> {
     const run = this.#queue.then(async () => {
       if (this.#closed) return;
+      if (this.#historyFailed) {
+        if (kind === "strict") throw new Error("Metrics incomplete: history failed");
+        return;
+      }
       try {
         await work();
       } catch (error) {
         if (this.#life.signal.aborted || this.#closed) return;
+        // Dirty IDs survive a failed projection. A span's timing and standalone
+        // requests do not exist in history; later successes cannot repair them.
+        if (kind === "span") this.#lostSpan = true;
         this.#onError("metrics_write_failed", error);
-        if (strict) throw error;
+        if (kind === "strict") throw error;
+      }
+      if (kind === "strict" && (this.#lostSpan || this.#backfillComplete === false)) {
+        throw new Error("Metrics incomplete");
       }
     });
     this.#queue = run.then(() => undefined, () => undefined);
@@ -1161,6 +1181,7 @@ export class MetricsCollector {
 
   async #runBackfill(): Promise<void> {
     if (!this.#session || !this.#storage) return;
+    this.#backfillComplete = false;
     const ctx = BACKGROUND_CONTEXT;
 
     const initialWatermark = this.#store.getMeta().backfillWatermark;
@@ -1268,12 +1289,12 @@ export class MetricsCollector {
       }
     }
 
-    this.#backfillComplete = true;
     this.#hadProjectionError = false;
     if (maxWatermark > this.#maxObservedWatermark) this.#maxObservedWatermark = maxWatermark;
     if (this.#unsettledConversations.size === 0 && maxWatermark > this.#store.getMeta().backfillWatermark) {
       this.#store.setBackfillWatermark(maxWatermark);
     }
+    this.#backfillComplete = true;
   }
 
   async #scanDocumentsOfKind(

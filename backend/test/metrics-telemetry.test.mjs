@@ -961,6 +961,62 @@ test("close includes the projection scheduled by an accepted phase timing", asyn
   assert.deepEqual(events, ["detach", "timing", "run", "close"]);
 });
 
+test("a lost span write fails subsequent strict reads and close, even after a successful write", async () => {
+  let attempts = 0, closes = 0;
+  const collector = new MetricsCollector({ store: {
+    upsertGeneration() { if (++attempts === 1) throw Error("injected"); },
+    close() { closes++; },
+  } });
+  for (let i = 0; i < 2; i++) {
+    await collector.telemetry.startSpan({ name: "pi.ai.request" }, async () => {});
+  }
+  await collector.flush();
+  assert.equal(attempts, 2);
+  await assert.rejects(collector.flush({ strict: true }), /incomplete/);
+  await assert.rejects(collector.close(), /incomplete/);
+  assert.equal(closes, 1);
+});
+
+test("strict flush rejects after an incomplete backfill until a successful rerun", async t => {
+  let fail = true;
+  const collector = new MetricsCollector({ store: {
+    getMeta() { return { backfillWatermark: 0 }; },
+    getConversationProgress() {
+      if (fail) throw Error("injected");
+      return new Map();
+    },
+    close() {},
+  } });
+  t.after(() => collector.close());
+  collector.attach({ observeCommits() { return { detach() {} }; } }, {
+    async scanConversations() { return { items: [] }; },
+  });
+  await assert.rejects(collector.flush({ strict: true }), /incomplete/);
+  fail = false;
+  await collector.backfill();
+  await collector.flush({ strict: true });
+});
+
+test("failed history is closed exactly once and never lent to a final Session", async () => {
+  let closes = 0, reads = 0;
+  const store = new MemoryStorage();
+  store.close = async () => { closes++; };
+  store.conversation = async () => { reads++; throw Error("unexpected read"); };
+  const collector = new MetricsCollector({ store: { close() {} } });
+  const harness = {
+    observeCommits() { return { detach() {} }; },
+    async close() {},
+    closed: Promise.resolve({ kind: "failed", error: Error("failed history") }),
+  };
+  collector.retainHistory(store);
+  collector.attach(harness, store, { runBackfill: false });
+  await assert.rejects(collector.closeHarness(harness), /failed history/);
+  await collector.telemetry.startSpan({ name: "pi.ai.request", attributes: { "conversation.id": 1 } }, async () => {});
+  await assert.rejects(collector.close(), /incomplete/);
+  assert.equal(reads, 0);
+  assert.equal(closes, 1);
+});
+
 test("flush does not follow a later blocked telemetry job", async t => {
   const { collector, events, storage, publish } = barrierFixture(t);
   const gate = Promise.withResolvers();
