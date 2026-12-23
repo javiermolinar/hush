@@ -602,7 +602,10 @@ test("idempotent history.sqlite backfill and fault-tolerant writes when metrics.
   await assert.rejects(collector.close(), { code: "ERR_INVALID_STATE" });
 });
 
-test("startBackend wires MetricsCollector into Harness.open and writes metrics.sqlite in --data-dir", async t => {
+test("startBackend wires MetricsCollector into Harness.open and writes metrics.sqlite in --data-dir", t => checkBackendMetrics(t, false));
+test("a linked timing received while Harness closes survives reopen", t => checkBackendMetrics(t, true));
+
+async function checkBackendMetrics(t, lateTiming) {
   const dir = await mkdtemp(join(tmpdir(), "hush-telemetry-backend-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const agentDir = join(dir, "profile");
@@ -632,19 +635,21 @@ test("startBackend wires MetricsCollector into Harness.open and writes metrics.s
   const result = await sub.wait(context);
   assert.equal(result.status, "done");
   await app.metrics.flush();
-  // Force a final linked timing after Pi seals admission but before close
-  // returns. The collector must still be able to read the agent and run.
-  const closeHarness = app.harness.close.bind(app.harness);
-  app.harness.close = async ctx => {
-    const closing = closeHarness(ctx);
-    await app.metrics.telemetry.startSpan({ name: "pi.durable.phase", attributes: {
-      "conversation.id": app.root.id, attempt: 7,
-    } }, async phase => {
-      await phase.startSpan({ name: "pi.ai.request" }, async span => span.addEvent("pi.ai.first_chunk"));
-      phase.addEvent("pi.durable.entry", { "entry.id": result.answer, "entry.kind": "pi.assistant" });
-    });
-    await closing;
-  };
+  if (lateTiming) {
+    // Force a final linked timing after Pi seals admission but before close
+    // returns. The collector must still be able to read the agent and run.
+    const closeHarness = app.harness.close.bind(app.harness);
+    app.harness.close = async ctx => {
+      const closing = closeHarness(ctx);
+      await app.metrics.telemetry.startSpan({ name: "pi.durable.phase", attributes: {
+        "conversation.id": app.root.id, attempt: 7,
+      } }, async phase => {
+        await phase.startSpan({ name: "pi.ai.request" }, async span => span.addEvent("pi.ai.first_chunk"));
+        phase.addEvent("pi.durable.entry", { "entry.id": result.answer, "entry.kind": "pi.assistant" });
+      });
+      await closing;
+    };
+  }
   await app.close();
   closed = true;
 
@@ -664,14 +669,14 @@ test("startBackend wires MetricsCollector into Harness.open and writes metrics.s
     assert.equal(runs[0].workspaceName, "work");
     const gens = manifestStore.queryGenerations();
     assert.equal(gens.length, 1);
-    assert.equal(gens[0].attempt, 7);
+    assert.equal(gens[0].attempt, lateTiming ? 7 : 1);
     assert.ok(gens[0].ttftMs !== null && gens[0].ttftMs >= 0);
     assert.ok(gens[0].durationMs !== null && gens[0].durationMs >= gens[0].ttftMs);
     assert.ok(metricsName === "metrics.sqlite");
   } finally {
     manifestStore.close();
   }
-});
+}
 
 test("incremental per-turn projection avoids full-history rescans and backfill skips up-to-date conversations", async t => {
   const dir = await mkdtemp(join(tmpdir(), "hush-telemetry-inc-"));
