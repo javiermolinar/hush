@@ -2,8 +2,8 @@
 
 
 
-  Themes ──────────────────────────────────────────────────────────── 9 themes
-    terminal                     Current │ violet
+  Themes ─────────────────────────────────────────────────────────── 10 themes
+    aurora                               │ violet
     gruvbox                              │ Preview the theme and fills before
     ink                                  │ saving
     keanu                                │

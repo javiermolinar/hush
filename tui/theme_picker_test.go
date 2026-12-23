@@ -13,6 +13,7 @@ import (
 	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/x/ansi"
 	x "github.com/javiermolinar/hush/tui/extension"
+	"github.com/javiermolinar/hush/tui/internal/theme"
 )
 
 func darkThemeTerminal(m *Model) {
@@ -74,7 +75,7 @@ func chooseThemeForTest(t *testing.T, m *Model, d *dialog, name string) {
 
 func TestThemePickerPreviewCancelAndSave(t *testing.T) {
 	store, dir := themeFixture(t)
-	pref := filepath.Join(store.home, ".hush", "theme")
+	pref := filepath.Join(store.Home(), ".hush", "theme")
 	writeThemeFixture(t, dir, "broken.json", `{"version":1,"base":"terminal","colors":{"accent":"not a color"}}`)
 	m, _ := demo(t, Options{Fills: FillOff, ReducedMotion: true})
 	darkThemeTerminal(m)
@@ -102,7 +103,7 @@ func TestThemePickerPreviewCancelAndSave(t *testing.T) {
 	pickerBefore := assertFrame(t, m)
 	geometry := *m.frame
 	chooseThemeForTest(t, m, d, "violet")
-	if m.themes.active.name != "violet" || m.palette.roles[roleAccent].ink.start != "\x1b[38;2;139;157;245m" ||
+	if m.themes.active.Name != "violet" || m.palette.roles[roleAccent].ink.start != "\x1b[38;2;139;157;245m" ||
 		m.paint(x.Warning, "warn") != "\x1b[33mwarn\x1b[39m" {
 		t.Fatal("arrow preview didn't apply partial roles")
 	}
@@ -112,7 +113,7 @@ func TestThemePickerPreviewCancelAndSave(t *testing.T) {
 		t.Fatal("preview didn't move the selection in place")
 	}
 	press(m, tea.KeyEscape, 0)
-	if m.focusedDialog() != p || m.themes.active.name != terminalTheme {
+	if m.focusedDialog() != p || m.themes.active.Name != terminalTheme {
 		t.Fatal("Escape didn't restore palette/action focus")
 	}
 	press(m, tea.KeyEscape, 0)
@@ -133,15 +134,15 @@ func TestThemePickerPreviewCancelAndSave(t *testing.T) {
 		t.Fatalf("failed to save selection: %+v", saved)
 	}
 	m.Update(saved)
-	if m.focusedDialog() != nil || m.themes.active.name != "violet" {
+	if m.focusedDialog() != nil || m.themes.active.Name != "violet" {
 		t.Fatal("saved choice didn't close the picker and retain the theme")
 	}
 	reattach, _ := demo(t, Options{Fills: FillOff, WorkspaceLocal: false, ReducedMotion: true})
-	if reattach.themes.active.name != "violet" {
+	if reattach.themes.active.Name != "violet" {
 		t.Fatal("saved theme did not survive a fresh (remote-workspace) model")
 	}
 	chosen, _ := demo(t, Options{ThemeName: "ink"})
-	if chosen.themes.active.name != "ink" {
+	if chosen.themes.active.Name != "ink" {
 		t.Fatal("launch theme didn't override saved name")
 	}
 	raw, err := os.ReadFile(pref)
@@ -186,13 +187,13 @@ func TestThemeSlashPreviewsAndAppliesPreset(t *testing.T) {
 	d := open()
 	chooseThemeForTest(t, m, d, "gruvbox")
 	body := assertFrame(t, m)
-	if m.themes.active.name != "gruvbox" || !strings.Contains(body, "\x1b[38;2;250;189;47mAccent") ||
+	if m.themes.active.Name != "gruvbox" || !strings.Contains(body, "\x1b[38;2;250;189;47mAccent") ||
 		!strings.Contains(ansi.Strip(body), "↵ apply") {
 		t.Fatalf("missing live preset preview or apply hint:\n%s", ansi.Strip(body))
 	}
 	assertNotSaved()
 	press(m, tea.KeyEscape, 0)
-	if m.themes.active.name != terminalTheme || m.focusedDialog() != nil {
+	if m.themes.active.Name != terminalTheme || m.focusedDialog() != nil {
 		t.Fatal("Esc did not cancel the preset preview")
 	}
 	assertNotSaved()
@@ -207,7 +208,7 @@ func TestThemeSlashPreviewsAndAppliesPreset(t *testing.T) {
 		return cmd
 	}
 	click()
-	if m.themes.active.name != "rose-pine" || d.themePicker.saving {
+	if m.themes.active.Name != "rose-pine" || d.themePicker.saving {
 		t.Fatal("click must preview without applying")
 	}
 	assertNotSaved()
@@ -223,7 +224,7 @@ func TestThemeSlashPreviewsAndAppliesPreset(t *testing.T) {
 	}
 	m.Update(saved)
 	reattach := modelFor(t, Options{})
-	if m.focusedDialog() != nil || m.themes.active.name != "rose-pine" || m.themes.active != reattach.themes.active {
+	if m.focusedDialog() != nil || m.themes.active.Name != "rose-pine" || m.themes.active != reattach.themes.active {
 		t.Fatal("applied preset did not persist")
 	}
 }
@@ -255,7 +256,7 @@ func TestThemeStarterRowCopiesOnClick(t *testing.T) {
 	}
 	_, cmd := m.Update(tea.MouseClickMsg(tea.Mouse{X: f.dialogX + 3, Y: f.dialogY + row, Button: tea.MouseLeft}))
 	finishThemeWork(t, m, cmd)
-	if clipboard != ThemeTemplate() || m.focusedDialog() != nil || m.themes.active.name != terminalTheme {
+	if clipboard != ThemeTemplate() || m.focusedDialog() != nil || m.themes.active.Name != terminalTheme {
 		t.Fatal("one click on the starter row didn't copy it")
 	}
 	if _, err := os.Stat(filepath.Join(home, ".hush")); !os.IsNotExist(err) {
@@ -275,7 +276,7 @@ func TestThemePickerExplainsFallbacks(t *testing.T) {
 		{"NO_COLOR", "gruvbox", "1", "NO_COLOR is set: showing terminal colors", colorprofile.TrueColor, themeRGB(0x282828)},
 		{"unknown background", "gruvbox", "", "background unknown: showing terminal colors", colorprofile.TrueColor, nil},
 		{"one role", "gruvbox", "", "error uses its terminal color for contrast", colorprofile.TrueColor, themeRGB(0x32302f)},
-		{"two roles", "rose-pine", "", "muted and syntax_comment use terminal colors for contrast", colorprofile.TrueColor, themeRGB(0x282c34)},
+		{"two roles", "rose-pine", "", "error and running use terminal colors for contrast", colorprofile.TrueColor, themeRGB(0x3b3f4a)},
 		{"every role", "gruvbox", "", "low contrast here: showing terminal colors", colorprofile.TrueColor, themeRGB(0x6b6b6b)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -322,25 +323,25 @@ func TestPresetFollowsTerminalBackground(t *testing.T) {
 	for _, tc := range []struct {
 		bg   color.Color
 		want themeColors
-	}{{themeRGB(0x191724), preset.colors}, {themeRGB(0xfaf4ed), rosePineDawn}, {themeRGB(0x1e1e2e), preset.colors}} {
+	}{{themeRGB(0x191724), preset.Colors}, {themeRGB(0xfaf4ed), rosePineDawn}, {themeRGB(0x1e1e2e), preset.Colors}} {
 		m.Update(tea.BackgroundColorMsg{Color: tc.bg})
-		for role, def := range colorRoles {
-			if def.name != "" && (!m.palette.roles[role].custom || m.palette.roles[role].rgb != tc.want[role]) {
-				t.Fatalf("on %v, %s didn't use the set for that background", tc.bg, def.name)
+		for _, role := range theme.SemanticRoles {
+			if !m.palette.roles[role].custom || m.palette.roles[role].rgb != tc.want[role] {
+				t.Fatalf("on %v, %s didn't use the set for that background", tc.bg, colorRoles[role].name)
 			}
 		}
-		if m.themes.active.name != "rose-pine" || m.themeNote() != "" {
+		if m.themes.active.Name != "rose-pine" || m.themeNote() != "" {
 			t.Fatalf("background change replaced the choice or fell back: %q", m.themeNote())
 		}
 	}
 	// A JSON theme has one set, used on any background.
-	custom := namedTheme{name: "custom", colors: themeColors{roleAccent: themeRGB(0x402886)}}
+	custom := namedTheme{Name: "custom", Colors: themeColors{roleAccent: themeRGB(0x402886)}}
 	m.applyTheme(custom)
 	if m.palette.roles[roleAccent].custom || m.themeNote() != "low contrast here: showing terminal colors" {
 		t.Fatal("dark ink applied on a dark background")
 	}
 	m.Update(tea.BackgroundColorMsg{Color: themeRGB(0xfaf4ed)})
-	if !m.palette.roles[roleAccent].custom || m.palette.roles[roleAccent].rgb != custom.colors[roleAccent] {
+	if !m.palette.roles[roleAccent].custom || m.palette.roles[roleAccent].rgb != custom.Colors[roleAccent] {
 		t.Fatal("a one-set theme didn't apply on a light background")
 	}
 }
@@ -446,7 +447,7 @@ func TestInvalidThemePreservesLastUsablePalette(t *testing.T) {
 	if m.focusedDialog() != d || m.themes.active != start || !strings.Contains(d.themePicker.problem, "version 1") {
 		t.Fatalf("late invalid edit replaced the last usable palette: %+v", d.themePicker)
 	}
-	if _, err := os.Stat(filepath.Join(store.home, ".hush/theme")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(store.Home(), ".hush/theme")); !os.IsNotExist(err) {
 		t.Fatalf("saved an invalid choice: %v", err)
 	}
 	press(m, tea.KeyEscape, 0)
@@ -458,14 +459,14 @@ func TestInvalidThemePreservesLastUsablePalette(t *testing.T) {
 	}
 	press(m, tea.KeyEscape, 0)
 	invalid, _ := demo(t, Options{ThemeName: "violet"})
-	if invalid.themes.active.name != terminalTheme || !strings.Contains(invalid.themeProblem, "violet.json") {
+	if invalid.themes.active.Name != terminalTheme || !strings.Contains(invalid.themeProblem, "violet.json") {
 		t.Fatal("invalid explicit launch theme neither reported an error nor fell back")
 	}
-	last, err := store.load("ink")
+	last, err := store.Load("ink")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.save(t.Context(), last); err != nil {
+	if err := store.Save(t.Context(), last); err != nil {
 		t.Fatal(err)
 	}
 	invalid, _ = demo(t, Options{ThemeName: "violet"})
@@ -484,10 +485,10 @@ func TestThemeTemplateCopiesWithoutSaving(t *testing.T) {
 	d := openTestThemes(t, m)
 	chooseThemeForTest(t, m, d, themeTemplateChoice)
 	finishThemeWork(t, m, press(m, tea.KeyEnter, 0))
-	if clipboard != ThemeTemplate() || m.themes.active.name != "ink" || m.focusedDialog() != nil {
+	if clipboard != ThemeTemplate() || m.themes.active.Name != "ink" || m.focusedDialog() != nil {
 		t.Fatal("template did not copy or changed the selected theme")
 	}
-	if _, err := os.Stat(filepath.Join(store.home, ".hush/theme")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(store.Home(), ".hush/theme")); !os.IsNotExist(err) {
 		t.Fatalf("copying template wrote the selection: %v", err)
 	}
 }
@@ -519,16 +520,16 @@ func TestThemeCapabilityAndContrastFallbacks(t *testing.T) {
 				m.Update(tea.BackgroundColorMsg{Color: tc.bg})
 			}
 			body := assertFrame(t, m)
-			if m.themes.active.name != tc.selected || strings.Contains(m.paint(x.Accent, "text"), "\x1b[38;2;") != tc.wantRGB ||
+			if m.themes.active.Name != tc.selected || strings.Contains(m.paint(x.Accent, "text"), "\x1b[38;2;") != tc.wantRGB ||
 				m.theme.Fills != tc.wantFill || !tc.wantFill && strings.Contains(body, "\x1b[48;") {
-				t.Fatalf("unexpected color policy: selected=%q theme=%+v accent=%q", m.themes.active.name, m.theme, m.paint(x.Accent, "text"))
+				t.Fatalf("unexpected color policy: selected=%q theme=%+v accent=%q", m.themes.active.Name, m.theme, m.paint(x.Accent, "text"))
 			}
 			if tc.wantRGB {
 				if contrastRatio(m.palette.swatch(roleAccent), tc.bg) < 4.5 {
 					t.Fatal("custom ink did not meet minimum contrast")
 				}
 				m.Update(tea.ColorProfileMsg{Profile: colorprofile.ANSI256})
-				if m.themes.active.name != tc.selected || m.palette.roles[roleAccent].custom || m.theme.Fills {
+				if m.themes.active.Name != tc.selected || m.palette.roles[roleAccent].custom || m.theme.Fills {
 					t.Fatal("capability downgrade kept custom ink or lost selection")
 				}
 			}

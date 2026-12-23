@@ -10,6 +10,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/javiermolinar/hush/sdk"
+	"github.com/javiermolinar/hush/tui/internal/theme"
 )
 
 func TestStartupStaysOnIntroScreenInsteadOfAutoSelectingLatestThread(t *testing.T) {
@@ -281,6 +282,56 @@ func TestStartupFirstSubmitCreatesThreadWithImagesAndExplicitThreadFlagBypassesI
 	})
 }
 
+func TestBrandWaveLoop(t *testing.T) {
+	if 24*brandWavePeriod != 3*time.Second {
+		t.Fatalf("frame period: %v", brandWavePeriod)
+	}
+	pal := &theme.Palette{NoColor: true}
+	seen := make(map[string]bool)
+	for frame := range uint64(24) {
+		line := renderBrandActivity(12, frame, false, pal)
+		wave, count, _ := strings.Cut(line, " ")
+		if ansi.StringWidth(wave) != 6 || count != "12" || seen[wave] {
+			t.Fatalf("frame %d: %q", frame, line)
+		}
+		seen[wave] = true
+		cells := []rune(wave)
+		want := string(cells[5]) + string(cells[:5]) + " 12"
+		if got := renderBrandActivity(12, (frame+4)%24, false, pal); got != want {
+			t.Fatalf("frame %d should drift right to %q, got %q", frame, want, got)
+		}
+	}
+	const start = "▂▃▅▆▄▂ 12"
+	if got := renderBrandActivity(12, 24, false, pal); got != start {
+		t.Fatalf("loop start: %q", got)
+	}
+	if got := renderBrandActivity(12, 7, true, pal); got != start {
+		t.Fatalf("reduced motion: %q", got)
+	}
+}
+
+func TestBrandWaveColors(t *testing.T) {
+	pal := &theme.Palette{TrueColor: true}
+	for _, bg := range []uint32{0x101010, 0xFFFFFF} {
+		pal.Background = theme.RGB(bg)
+		for _, name := range []string{"panther", "gruvbox"} {
+			preset, _ := theme.Preset(name)
+			pal.Refresh(preset, theme.FillOn)
+			wave := pal.V2().BrandWave
+			if wave[4] != pal.Ink(theme.RoleAccent, "▆") {
+				t.Fatalf("%s on #%06x: crest does not match the accent", name, bg)
+			}
+			for level, glyph := range []rune("▂▃▄▅") {
+				c := theme.Blend(pal.Chrome, pal.Swatch(theme.RoleAccent), 0.5+float64(level)/8)
+				want := ansi.NewStyle().ForegroundColor(c).String() + string(glyph) + theme.ResetForeground
+				if wave[level] != want {
+					t.Fatalf("%s on #%06x level %d: %q, want %q", name, bg, level, wave[level], want)
+				}
+			}
+		}
+	}
+}
+
 func TestBrandWaveAnimationLifecycle(t *testing.T) {
 	t.Setenv("HUSH_NO_ANIM", "0")
 	t.Setenv("TERM", "xterm-256color")
@@ -324,7 +375,7 @@ func TestBrandWaveAnimationLifecycle(t *testing.T) {
 	}
 
 	frame0 := strings.Split(ansi.Strip(m.View().Content), "\n")[0]
-	if !strings.ContainsAny(frame0, "▁▂▃▄▅▆▇█") || !strings.Contains(frame0, " 1 ") {
+	if !strings.Contains(frame0, "▂▃▅▆▄▂ 1 ") {
 		t.Fatalf("expected wave glyphs + running count 1 on running brand row, got %q", frame0)
 	}
 

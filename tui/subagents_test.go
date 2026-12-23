@@ -133,7 +133,7 @@ func TestGoldenSubagentRoster(t *testing.T) {
 	m.Update(tea.ColorProfileMsg{Profile: colorprofile.TrueColor})
 	preset, _ := presetTheme("panther")
 	for _, mode := range []surfaceMode{surfaceTransparent, surfaceTinted, surfaceSolid} {
-		preset.surface = mode
+		preset.Surface = mode
 		m.applyTheme(preset)
 		for _, width := range []int{42, 80} {
 			m.Update(tea.WindowSizeMsg{Width: width, Height: 24})

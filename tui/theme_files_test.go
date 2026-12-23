@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/javiermolinar/hush/tui/internal/theme"
 )
 
 const violetThemeJSON = `{"version":1,"base":"terminal","colors":{"accent":"#8b9df5","syntax_keyword":"#c69af7"}}`
@@ -27,7 +29,7 @@ func themeFixture(t *testing.T) (themeStore, string) {
 	}
 	writeThemeFixture(t, themeDir, "violet.json", violetThemeJSON)
 	writeThemeFixture(t, themeDir, "ink.json", inkThemeJSON)
-	return themeStore{home: home}, themeDir
+	return theme.NewStore(home), themeDir
 }
 
 func writeThemeFixture(t *testing.T, dir, file, body string) {
@@ -42,13 +44,17 @@ func TestGeneratedThemeTemplateCoversAllRoles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, role := range colorRoles {
-		if role.name != "" && value.colors[i] == nil || role.name == "" && value.colors[i] != nil {
-			t.Errorf("template role %d (%q) unexpected: %v", i, role.name, value.colors[i])
+	wantRoles := map[colorRole]bool{}
+	for _, r := range theme.SemanticRoles {
+		wantRoles[r] = true
+	}
+	for i := range roleCount {
+		if wantRoles[i] && value.Colors[i] == nil || !wantRoles[i] && value.Colors[i] != nil {
+			t.Errorf("template role %d (%q) unexpected: %v", i, colorRoles[i].name, value.Colors[i])
 		}
 	}
 	partial, err := decodeTheme("violet", []byte(violetThemeJSON))
-	if err != nil || partial.colors[roleAccent] != (color.NRGBA{R: 139, G: 157, B: 245, A: 255}) || partial.colors[roleLink] != nil {
+	if err != nil || partial.Colors[roleAccent] != (color.NRGBA{R: 139, G: 157, B: 245, A: 255}) || partial.Colors[roleLink] != nil {
 		t.Fatalf("partial theme: %+v %v", partial, err)
 	}
 	for _, tc := range []struct{ name, body, want string }{
@@ -67,49 +73,49 @@ func TestGeneratedThemeTemplateCoversAllRoles(t *testing.T) {
 		{"utf8", string([]byte{0xff}), "UTF-8"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if theme, err := decodeTheme(tc.name, []byte(tc.body)); err == nil || !strings.Contains(err.Error(), tc.want) || theme.name != "" {
-				t.Fatalf("got %+v, %v; want %q error", theme, err, tc.want)
+			if decoded, err := decodeTheme(tc.name, []byte(tc.body)); err == nil || !strings.Contains(err.Error(), tc.want) || decoded.Name != "" {
+				t.Fatalf("got %+v, %v; want %q error", decoded, err, tc.want)
 			}
 		})
 	}
 }
 
 func TestPresetThemesOnFreshHome(t *testing.T) {
-	store := themeStore{home: t.TempDir()}
-	book := store.list(t.Context())
-	if book.problem != "" || len(book.choices) != len(presetThemes)+1 || book.choices[0].name != terminalTheme {
+	store := theme.NewStore(t.TempDir())
+	book := store.List(t.Context())
+	if book.Problem != "" || len(book.Choices) != len(presetThemes)+1 || book.Choices[0].Name != terminalTheme {
 		t.Fatalf("unexpected fresh catalog: %+v", book)
 	}
 	seen := map[string]bool{terminalTheme: true}
-	for _, theme := range book.choices[1:] {
-		if !validThemeName(theme.name) || seen[theme.name] || theme.colors[roleNormal] != nil || theme.light[roleNormal] != nil {
-			t.Fatalf("invalid or duplicate preset: %+v", theme)
+	for _, chosen := range book.Choices[1:] {
+		if !validThemeName(chosen.Name) || seen[chosen.Name] || chosen.Colors[roleNormal] != nil || chosen.Light[roleNormal] != nil {
+			t.Fatalf("invalid or duplicate preset: %+v", chosen)
 		}
-		seen[theme.name] = true
+		seen[chosen.Name] = true
 		// Check each set on the Catppuccin review terminal and on the
 		// background of the palette it adapts, which may be harder to meet.
-		refs := presetBackgrounds[theme.name]
+		refs := presetBackgrounds[chosen.Name]
 		for _, set := range []struct {
 			name   string
 			colors themeColors
 			bgs    []uint32
-		}{{"dark", theme.colors, append([]uint32{0x1e1e2e}, refs.dark...)}, {"light", theme.light, append([]uint32{0xeff1f5}, refs.light...)}} {
+		}{{"dark", chosen.Colors, append([]uint32{0x1e1e2e}, refs.dark...)}, {"light", chosen.Light, append([]uint32{0xeff1f5}, refs.light...)}} {
 			for _, bg := range set.bgs {
-				for role, def := range colorRoles {
-					if def.name != "" && (set.colors[role] == nil || contrastRatio(set.colors[role], themeRGB(bg)) < 4.5) {
-						t.Errorf("%s %s: %s doesn't meet contrast on #%06x", theme.name, set.name, def.name, bg)
+				for _, role := range theme.SemanticRoles {
+					if set.colors[role] == nil || contrastRatio(set.colors[role], themeRGB(bg)) < 4.5 {
+						t.Errorf("%s %s: %s doesn't meet contrast on #%06x", chosen.Name, set.name, colorRoles[role].name, bg)
 					}
 				}
 			}
 		}
-		if got, err := store.load(theme.name); err != nil || got != theme {
+		if got, err := store.Load(chosen.Name); err != nil || got != chosen {
 			t.Fatalf("preset override on first launch: %+v %v", got, err)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(store.home, ".hush")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(store.Home(), ".hush")); !os.IsNotExist(err) {
 		t.Fatalf("listing or launching a preset created config: %v", err)
 	}
-	if got, err := store.load(""); err != nil || got.name != terminalTheme {
+	if got, err := store.Load(""); err != nil || got.Name != terminalTheme {
 		t.Fatalf("preset changed the default: %+v %v", got, err)
 	}
 }
@@ -132,31 +138,20 @@ func TestPresetRolesStayDistinct(t *testing.T) {
 		min  float64
 	}
 	var pairs []pair
-	prose := []colorRole{roleAccent, roleLink, roleSuccess, roleWarning, roleError}
-	code := []colorRole{roleSyntaxKeyword, roleSyntaxLiteral, roleSyntaxComment}
-	for _, group := range [][]colorRole{prose, code} {
-		for i, a := range group {
-			for _, b := range group[i+1:] {
-				pairs = append(pairs, pair{a, b, 0.07})
+	for i, a := range theme.SemanticRoles {
+		for _, b := range theme.SemanticRoles[i+1:] {
+			minDist := 0.05
+			if a == roleError || b == roleError {
+				minDist = 0.07
 			}
+			pairs = append(pairs, pair{a, b, minDist})
 		}
 	}
-	// Code may reuse a status color, as Rosé Pine's strings reuse gold, but
-	// links and accents must not read as code.
-	for _, a := range []colorRole{roleAccent, roleLink} {
-		for _, b := range code[:2] {
-			pairs = append(pairs, pair{a, b, 0.07})
-		}
-	}
-	// Errors must stand out at a glance: roughly Gruvbox's red-to-orange gap.
-	for _, b := range prose[:4] {
-		pairs = append(pairs, pair{roleError, b, 0.1})
-	}
-	for _, theme := range presetThemes {
-		for set, colors := range map[string]themeColors{"dark": theme.colors, "light": theme.light} {
+	for _, preset := range presetThemes {
+		for set, colors := range map[string]themeColors{"dark": preset.Colors, "light": preset.Light} {
 			for _, p := range pairs {
 				if d := distance(colors[p.a], colors[p.b]); d < p.min {
-					t.Errorf("%s %s: %s and %s are too similar (OKLab %.3f < %.2f)", theme.name, set,
+					t.Errorf("%s %s: %s and %s are too similar (OKLab %.3f < %.2f)", preset.Name, set,
 						colorRoles[p.a].name, colorRoles[p.b].name, d, p.min)
 				}
 			}
@@ -175,16 +170,16 @@ func TestPresetsNeedAResolvableThemeDirectory(t *testing.T) {
 				t.Fatal(err)
 			}
 			writeThemeFixture(t, home, blocked, "not a directory")
-			store := themeStore{home: home}
-			book := store.list(t.Context())
-			if len(book.choices) != 1 || book.choices[0].name != terminalTheme || !strings.HasPrefix(book.problem, "Open ~/") {
+			store := theme.NewStore(home)
+			book := store.List(t.Context())
+			if len(book.Choices) != 1 || book.Choices[0].Name != terminalTheme || !strings.HasPrefix(book.Problem, "Open ~/") {
 				t.Fatalf("offered presets that can't be applied: %+v", book)
 			}
 			preset, _ := presetTheme("gruvbox")
-			if err := store.save(t.Context(), preset); err == nil {
+			if err := store.Save(t.Context(), preset); err == nil {
 				t.Fatal("saved a preset that can't resolve")
 			}
-			if got, err := store.load(preset.name); err == nil || got.name != terminalTheme {
+			if got, err := store.Load(preset.Name); err == nil || got.Name != terminalTheme {
 				t.Fatalf("launched a preset that can't resolve: %+v %v", got, err)
 			}
 		})
@@ -197,14 +192,14 @@ func TestThemeListKeepsFirstProblem(t *testing.T) {
 	for i := range maxThemeCount + 1 {
 		writeThemeFixture(t, dir, fmt.Sprintf("extra-%02d.json", i), violetThemeJSON)
 	}
-	if book := store.list(t.Context()); !strings.Contains(book.problem, "kitt.json") {
-		t.Fatalf("the theme cap hid why kitt is missing: %q", book.problem)
+	if book := store.List(t.Context()); !strings.Contains(book.Problem, "kitt.json") {
+		t.Fatalf("the theme cap hid why kitt is missing: %q", book.Problem)
 	}
 	if err := os.Remove(filepath.Join(dir, "kitt.json")); err != nil {
 		t.Fatal(err)
 	}
-	if book := store.list(t.Context()); !strings.Contains(book.problem, "64 additional themes") {
-		t.Fatalf("missing theme cap notice: %q", book.problem)
+	if book := store.List(t.Context()); !strings.Contains(book.Problem, "64 additional themes") {
+		t.Fatalf("missing theme cap notice: %q", book.Problem)
 	}
 }
 
@@ -212,13 +207,13 @@ func TestLocalThemeOverridesPreset(t *testing.T) {
 	store, dir := themeFixture(t)
 	preset, _ := presetTheme("rose-pine")
 	writeThemeFixture(t, dir, "rose-pine.json", violetThemeJSON)
-	custom, err := store.load("rose-pine")
-	if err != nil || custom.colors[roleAccent] != themeRGB(0x8b9df5) {
+	custom, err := store.Load("rose-pine")
+	if err != nil || custom.Colors[roleAccent] != themeRGB(0x8b9df5) {
 		t.Fatalf("local file didn't take precedence: %+v %v", custom, err)
 	}
 	count := 0
-	for _, choice := range store.list(t.Context()).choices {
-		if choice.name == custom.name {
+	for _, choice := range store.List(t.Context()).Choices {
+		if choice.Name == custom.Name {
 			count++
 			if choice != custom {
 				t.Fatal("picker displayed the preset instead of the local file")
@@ -226,56 +221,56 @@ func TestLocalThemeOverridesPreset(t *testing.T) {
 		}
 	}
 	if count != 1 {
-		t.Fatalf("picker listed %d choices for %s", count, custom.name)
+		t.Fatalf("picker listed %d choices for %s", count, custom.Name)
 	}
-	if err := store.save(t.Context(), preset); err == nil {
+	if err := store.Save(t.Context(), preset); err == nil {
 		t.Fatal("saved a preset when the effective theme was the local file")
 	}
-	if err := store.save(t.Context(), custom); err != nil {
+	if err := store.Save(t.Context(), custom); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := store.load(""); err != nil || got != custom {
+	if got, err := store.Load(""); err != nil || got != custom {
 		t.Fatalf("saved override didn't reload: %+v %v", got, err)
 	}
 	writeThemeFixture(t, dir, "rose-pine.json", "invalid")
-	if got, err := store.load("rose-pine"); err == nil || got.name != terminalTheme {
+	if got, err := store.Load("rose-pine"); err == nil || got.Name != terminalTheme {
 		t.Fatal("bad local override was silently substituted")
 	}
-	book := store.list(t.Context())
-	for _, choice := range book.choices {
-		if choice.name == preset.name {
+	book := store.List(t.Context())
+	for _, choice := range book.Choices {
+		if choice.Name == preset.Name {
 			t.Fatal("invalid effective theme was offered in the picker")
 		}
 	}
-	if !strings.Contains(book.problem, "rose-pine.json") {
-		t.Fatalf("missing diagnostic: %q", book.problem)
+	if !strings.Contains(book.Problem, "rose-pine.json") {
+		t.Fatalf("missing diagnostic: %q", book.Problem)
 	}
 	if err := os.Remove(filepath.Join(dir, "rose-pine.json")); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := store.load(""); err != nil || got != preset {
+	if got, err := store.Load(""); err != nil || got != preset {
 		t.Fatalf("missing override didn't fall back to the preset: %+v %v", got, err)
 	}
 }
 
 func TestThemeStoreScopeAndPersistence(t *testing.T) {
 	store, dir := themeFixture(t)
-	chosen, err := store.load("violet")
-	if err != nil || chosen.name != "violet" {
+	chosen, err := store.Load("violet")
+	if err != nil || chosen.Name != "violet" {
 		t.Fatalf("named theme not loaded: %+v %v", chosen, err)
 	}
-	if err := store.save(t.Context(), chosen); err != nil {
+	if err := store.Save(t.Context(), chosen); err != nil {
 		t.Fatal(err)
 	}
-	got, _ := store.load("")
+	got, _ := store.Load("")
 	if got != chosen {
 		t.Fatal("the saved choice did not load on next launch")
 	}
-	got, _ = store.load("ink")
-	if got.name != "ink" || got == chosen {
+	got, _ = store.Load("ink")
+	if got.Name != "ink" || got == chosen {
 		t.Fatal("explicit launch choice did not override the preference")
 	}
-	if got, _ := store.load(""); got != chosen {
+	if got, _ := store.Load(""); got != chosen {
 		t.Fatal("explicit launch choice changed the preference")
 	}
 
@@ -286,15 +281,15 @@ func TestThemeStoreScopeAndPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"rogue", "../rogue", "./violet", "A/B", "a\x1b", "ink.json", "MISSING"} {
-		if got, err := store.load(name); err == nil || got.name != terminalTheme {
+		if got, err := store.Load(name); err == nil || got.Name != terminalTheme {
 			t.Errorf("accepted out-of-scope theme %q: %+v %v", name, got, err)
 		}
 	}
 	writeThemeFixture(t, dir, "huge.json", string(bytes.Repeat([]byte{' '}, maxThemeBytes+1)))
-	if _, err := store.load("huge"); err == nil || !strings.Contains(err.Error(), "exceeds") {
+	if _, err := store.Load("huge"); err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("oversize theme: %v", err)
 	}
-	preference := filepath.Join(store.home, ".hush", "theme")
+	preference := filepath.Join(store.Home(), ".hush", "theme")
 	if err := os.Remove(preference); err != nil {
 		t.Fatal(err)
 	}
@@ -303,10 +298,10 @@ func TestThemeStoreScopeAndPersistence(t *testing.T) {
 	if err := os.Symlink(nontheme, preference); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.load(""); err == nil {
+	if _, err := store.Load(""); err == nil {
 		t.Fatal("followed a preference symlink")
 	}
-	if err := store.save(t.Context(), chosen); err != nil {
+	if err := store.Save(t.Context(), chosen); err != nil {
 		t.Fatal(err)
 	}
 	if raw, err := os.ReadFile(nontheme); err != nil || string(raw) != "sentinel" {

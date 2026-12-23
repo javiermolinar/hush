@@ -35,14 +35,15 @@ func (t AdaptiveToken) Resolve(light bool, profile colorprofile.Profile) color.C
 	)
 }
 
-// SemanticTokens holds the canonical Hush TUI v2 palette tokens:
-// exactly two background surfaces (Chrome + Ground) plus one blue-leaning
-// Highlight surface, cool-tinted text roles, and semantic accents.
+// SemanticTokens holds the canonical Hush TUI v2 palette tokens (Aurora):
+// transparent Ground, a 3-step accent-tinted sidebar ramp (Chrome, Group,
+// Highlight), cool-tinted text roles, and 6 semantic accents.
 type SemanticTokens struct {
-	// Surfaces (exactly 2 surfaces + 1 highlight)
-	Ground      AdaptiveToken // main column: transcript, status line, composer
-	Chrome      AdaptiveToken // unified frame: header band, rail, key-hint bar, quiet pill, code
-	Highlight   AdaptiveToken // distinct blue-leaning surface: `open` group & selected rows
+	// Surfaces (transparent Ground + 3-step opaque sidebar ramp)
+	Ground      AdaptiveToken // main column: transcript, status line, composer (inherits terminal bg)
+	Chrome      AdaptiveToken // sidebar base & unified frame: header band, rail, quiet pill, code
+	Group       AdaptiveToken // active workspace group (`open`) tint
+	Highlight   AdaptiveToken // selected session / row tint (strongest)
 	RailDivider AdaptiveToken // hairline where Chrome meets Ground
 
 	// Text hierarchy & decoration
@@ -52,32 +53,37 @@ type SemanticTokens struct {
 	Dim       AdaptiveToken
 	Faint     AdaptiveToken // decoration only (>= 3:1), never text
 
-	// Semantic accents
-	Blue   AdaptiveToken // cursor, focus, user prompt bar, selected bar
-	Orange AdaptiveToken // running
-	Amber  AdaptiveToken // input-needed / warning
-	Green  AdaptiveToken // finished / diff add
-	Violet AdaptiveToken // subagents
-	Red    AdaptiveToken // errors only / diff del
+	// Semantic accents (Aurora defaults)
+	Blue   AdaptiveToken // accent (jade): HUSH badge, wave crest, selection, input focus
+	Orange AdaptiveToken // running (campfire amber): live commands & running indicators
+	Amber  AdaptiveToken // warn: warnings & actions needing attention
+	Green  AdaptiveToken // ok: success & completion checks
+	Violet AdaptiveToken // subagent (mountain blue): subagent names & activity markers
+	Red    AdaptiveToken // err: errors & failed commands
 }
 
-// DefaultTokens is the single source of truth for Hush's semantic colour tokens.
+// DefaultTokens is the single source of truth for Hush's default Aurora palette.
 var DefaultTokens = SemanticTokens{
-	// Surfaces: Chrome + Ground + Highlight
+	// Surfaces: Ground + Aurora sidebar base (pale sage / ink navy) + Group + Highlight
 	Ground: AdaptiveToken{
 		DarkTrue: RGB(0x0e1116), LightTrue: RGB(0xf8f9fb),
 		Dark256: lipgloss.Color("233"), Light256: lipgloss.Color("255"),
 		DarkANSI: lipgloss.Black, LightANSI: lipgloss.White,
 	},
 	Chrome: AdaptiveToken{
-		DarkTrue: RGB(0x151a22), LightTrue: RGB(0xf6f7f9),
-		Dark256: lipgloss.Color("232"), Light256: lipgloss.Color("254"),
+		DarkTrue: RGB(0x10232e), LightTrue: RGB(0xedf4ef),
+		Dark256: lipgloss.Color("23"), Light256: lipgloss.Color("254"),
 		DarkANSI: lipgloss.Black, LightANSI: lipgloss.White,
 	},
+	Group: AdaptiveToken{
+		DarkTrue: RGB(0x162d36), LightTrue: RGB(0xe0ebe6),
+		Dark256: lipgloss.Color("23"), Light256: lipgloss.Color("253"),
+		DarkANSI: lipgloss.BrightBlack, LightANSI: lipgloss.White,
+	},
 	Highlight: AdaptiveToken{
-		DarkTrue: RGB(0x1e2840), LightTrue: RGB(0xd0def7),
-		Dark256: lipgloss.Color("236"), Light256: lipgloss.Color("153"),
-		DarkANSI: lipgloss.BrightBlack, LightANSI: lipgloss.BrightBlue,
+		DarkTrue: RGB(0x1d393f), LightTrue: RGB(0xd1e0db),
+		Dark256: lipgloss.Color("24"), Light256: lipgloss.Color("152"),
+		DarkANSI: lipgloss.BrightBlack, LightANSI: lipgloss.BrightCyan,
 	},
 	RailDivider: AdaptiveToken{
 		DarkTrue: RGB(0x3a4254), LightTrue: RGB(0xc5ccd8),
@@ -112,35 +118,35 @@ var DefaultTokens = SemanticTokens{
 		DarkANSI: lipgloss.BrightBlack, LightANSI: lipgloss.BrightBlack,
 	},
 
-	// Semantic accents
+	// Semantic accents (Aurora)
 	Blue: AdaptiveToken{
-		DarkTrue: RGB(0x6ba4f8), LightTrue: RGB(0x2056cd),
-		Dark256: lipgloss.Color("75"), Light256: lipgloss.Color("26"),
-		DarkANSI: lipgloss.BrightBlue, LightANSI: lipgloss.Blue,
+		DarkTrue: RGB(0x88e7bd), LightTrue: RGB(0x08655c),
+		Dark256: lipgloss.Color("115"), Light256: lipgloss.Color("23"),
+		DarkANSI: lipgloss.BrightCyan, LightANSI: lipgloss.Cyan,
 	},
 	Orange: AdaptiveToken{
-		DarkTrue: RGB(0xf59e42), LightTrue: RGB(0x8b5107),
+		DarkTrue: RGB(0xedb369), LightTrue: RGB(0x85510c),
 		Dark256: lipgloss.Color("215"), Light256: lipgloss.Color("94"),
 		DarkANSI: lipgloss.Yellow, LightANSI: lipgloss.Yellow,
 	},
 	Amber: AdaptiveToken{
-		DarkTrue: RGB(0xf2c14e), LightTrue: RGB(0x875206),
-		Dark256: lipgloss.Color("221"), Light256: lipgloss.Color("94"),
+		DarkTrue: RGB(0xff9566), LightTrue: RGB(0x9c451b),
+		Dark256: lipgloss.Color("209"), Light256: lipgloss.Color("130"),
 		DarkANSI: lipgloss.BrightYellow, LightANSI: lipgloss.Yellow,
 	},
 	Green: AdaptiveToken{
-		DarkTrue: RGB(0x5bd48a), LightTrue: RGB(0x286b32),
-		Dark256: lipgloss.Color("78"), Light256: lipgloss.Color("28"),
+		DarkTrue: RGB(0xa6d78b), LightTrue: RGB(0x416c32),
+		Dark256: lipgloss.Color("150"), Light256: lipgloss.Color("65"),
 		DarkANSI: lipgloss.BrightGreen, LightANSI: lipgloss.Green,
 	},
 	Violet: AdaptiveToken{
-		DarkTrue: RGB(0xb794f6), LightTrue: RGB(0x7236db),
-		Dark256: lipgloss.Color("141"), Light256: lipgloss.Color("92"),
-		DarkANSI: lipgloss.BrightMagenta, LightANSI: lipgloss.Magenta,
+		DarkTrue: RGB(0xa5c7f5), LightTrue: RGB(0x405f88),
+		Dark256: lipgloss.Color("153"), Light256: lipgloss.Color("60"),
+		DarkANSI: lipgloss.BrightBlue, LightANSI: lipgloss.Blue,
 	},
 	Red: AdaptiveToken{
-		DarkTrue: RGB(0xf87171), LightTrue: RGB(0xb42318),
-		Dark256: lipgloss.Color("210"), Light256: lipgloss.Color("124"),
+		DarkTrue: RGB(0xff8d9f), LightTrue: RGB(0xac304b),
+		Dark256: lipgloss.Color("211"), Light256: lipgloss.Color("125"),
 		DarkANSI: lipgloss.BrightRed, LightANSI: lipgloss.Red,
 	},
 }
@@ -158,8 +164,6 @@ func RoleToken(role Role) (AdaptiveToken, bool) {
 		return DefaultTokens.Dim, true
 	case RoleFaint:
 		return DefaultTokens.Faint, true
-	case RoleControl:
-		return DefaultTokens.Secondary, true
 	case RoleAccent, RoleCursor, RoleLink, RoleLive:
 		return DefaultTokens.Blue, true
 	case RoleRunning:

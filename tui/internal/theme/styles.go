@@ -16,8 +16,17 @@ func (p *Palette) PaintChrome(row string) string {
 	return Surface(row, p.ChromeInk)
 }
 
-// PaintHighlight paints a row on the blue-leaning Highlight surface (`open`
-// group tint and selected rows). Falls back to PaintChrome when fills are off.
+// PaintGroup paints a row on the active workspace group (`open`) surface
+// (a slightly stronger accent tint than Chrome). Falls back to PaintChrome when fills are off.
+func (p *Palette) PaintGroup(row string) string {
+	if p == nil || p.GroupInk == "" {
+		return p.PaintChrome(row)
+	}
+	return Surface(row, p.GroupInk)
+}
+
+// PaintHighlight paints a row on the selected-row Highlight surface (the
+// strongest accent tint). Falls back to PaintChrome when fills are off.
 func (p *Palette) PaintHighlight(row string) string {
 	if p == nil || p.HighlightInk == "" {
 		return p.PaintChrome(row)
@@ -37,8 +46,56 @@ func (p *Palette) PaintSelectedRow(row string, focused bool) string {
 	return ReverseSelection.Paint(row)
 }
 
-// PaintSelectedBarRow paints a focused cursor row on HighlightInk with a 1-col
-// blue accent left bar ("▎") on column 0, preserving exact row width.
+// PaintSidebar paints a left-rail row on the sidebar base surface.
+// Returns row unchanged when fills are off.
+func (p *Palette) PaintSidebar(row string) string {
+	if p == nil || p.SidebarInk == "" {
+		return row
+	}
+	return Surface(row, p.SidebarInk)
+}
+
+// PaintSidebarGroup paints a row in the active workspace group (`open`) on the
+// sidebar group surface. Falls back to PaintSidebar when fills are off.
+func (p *Palette) PaintSidebarGroup(row string) string {
+	if p == nil || p.SidebarGroupInk == "" {
+		return p.PaintSidebar(row)
+	}
+	return Surface(row, p.SidebarGroupInk)
+}
+
+// InkSidebar paints text in a semantic role adapted for the sidebar surface
+// (normal sidebar/group background when selected is false, or the solid accent
+// selection surface in light mode when selected is true).
+func (p *Palette) InkSidebar(role Role, selected bool, s string) string {
+	if p == nil {
+		return s
+	}
+	if selected {
+		return p.SidebarSelectedRoles[role].Ink.Paint(s)
+	}
+	return p.SidebarRoles[role].Ink.Paint(s)
+}
+
+// PaintSidebarSelectedBarRow paints a selected sidebar row with a 1-col left
+// bar ("▎") on column 0 and the SidebarSelected fill when fills are enabled.
+// When fills are disabled, it keeps the accent bar without reverse video.
+func (p *Palette) PaintSidebarSelectedBarRow(row string, focused bool) string {
+	if p == nil || !focused {
+		return row
+	}
+	bar := p.InkSidebar(RoleAccent, true, "▎")
+	rest := ansi.Cut(row, 1, ansi.StringWidth(row))
+	out := bar + rest
+	if p.SidebarSelectedInk != "" {
+		return Surface(out, p.SidebarSelectedInk)
+	}
+	return out
+}
+
+// PaintSelectedBarRow paints a focused cursor row with a 1-col accent left bar
+// ("▎") on column 0, adding the Highlight surface when fills are enabled. When
+// highlight fills are disabled, it keeps the accent bar without reverse video.
 func (p *Palette) PaintSelectedBarRow(row string, focused bool) string {
 	if p == nil || !focused {
 		return row
@@ -49,7 +106,7 @@ func (p *Palette) PaintSelectedBarRow(row string, focused bool) string {
 	if p.HighlightInk != "" {
 		return Surface(out, p.HighlightInk)
 	}
-	return ReverseSelection.Paint(row)
+	return out
 }
 
 // HelpStyles returns Bubbles help.Styles derived from the active Palette.

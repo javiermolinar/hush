@@ -194,11 +194,11 @@ func New(ctx context.Context, backend Backend, options Options) (*Model, error) 
 	}
 	m.palette.resolveRoles(false, false)
 	m.palette.noColor = os.Getenv("NO_COLOR") != ""
-	m.themes.active.name = terminalTheme
+	m.themes.active.Name = terminalTheme
 	store, storeErr := clientThemeStore()
 	m.themes.fills = options.Fills
 	if m.themes.fills == "" && storeErr == nil {
-		saved, err := store.loadFills()
+		saved, err := store.LoadFills()
 		if err != nil {
 			m.fillsProblem = err.Error()
 		}
@@ -210,11 +210,11 @@ func New(ctx context.Context, backend Backend, options Options) (*Model, error) 
 	m.options.Fills = effectiveFills(m.themes.fills)
 	if storeErr == nil {
 		m.themes.store = store
-		chosen, err := store.launch(options.ThemeName)
+		chosen, err := store.Launch(options.ThemeName)
 		if err != nil {
 			m.themeProblem = err.Error()
 		}
-		if chosen.name != terminalTheme {
+		if chosen.Name != terminalTheme {
 			m.applyTheme(chosen)
 		}
 	} else if options.ThemeName != "" && options.ThemeName != terminalTheme {
@@ -271,7 +271,7 @@ func (m *Model) Init() tea.Cmd {
 	}
 	var problems []string
 	if m.themeProblem != "" {
-		problems = append(problems, m.themeProblem+" · using "+m.themes.active.name+" theme")
+		problems = append(problems, m.themeProblem+" · using "+m.themes.active.Name+" theme")
 	}
 	if m.fillsProblem != "" {
 		problems = append(problems, m.fillsProblem+" · using auto fills")

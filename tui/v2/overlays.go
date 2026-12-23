@@ -215,6 +215,7 @@ type OverlayModel struct {
 	// Theme picker state
 	themeChoices  []theme.NamedTheme
 	themeFillsIdx int
+	themeProblem  string
 	origTheme     themePreview
 
 	// Provider OAuth login picker state
@@ -313,6 +314,7 @@ func (o *OverlayModel) OpenThemePicker(active theme.NamedTheme, fills theme.Fill
 	o.Close()
 	o.kind = OverlayThemePicker
 	o.origTheme = themePreview{theme: active, fills: fills}
+	o.themeProblem = ""
 	choices := make([]theme.NamedTheme, 0, 1+len(theme.Presets))
 	choices = append(choices, theme.NamedTheme{Name: theme.TerminalName})
 	for _, p := range theme.Presets {
@@ -322,6 +324,37 @@ func (o *OverlayModel) OpenThemePicker(active theme.NamedTheme, fills theme.Fill
 	o.themeFillsIdx = max(0, slices.Index(allFillModes, fills))
 	for i, c := range choices {
 		if c.Name == active.Name {
+			o.cursor = i
+			break
+		}
+	}
+}
+
+// SetThemeBook updates the open theme picker with local ~/.hush/themes choices
+// while keeping the highlighted theme selected.
+func (o *OverlayModel) SetThemeBook(book theme.Book) {
+	if o.kind != OverlayThemePicker || len(book.Choices) == 0 {
+		return
+	}
+	selectedName := o.origTheme.theme.Name
+	if o.cursor >= 0 && o.cursor < len(o.themeChoices) {
+		selectedName = o.themeChoices[o.cursor].Name
+	}
+	onFillsRow := o.cursor == len(o.themeChoices)
+	choices := make([]theme.NamedTheme, len(book.Choices))
+	copy(choices, book.Choices)
+	if len(choices) > 1 {
+		slices.SortFunc(choices[1:], func(a, b theme.NamedTheme) int { return strings.Compare(a.Name, b.Name) })
+	}
+	o.themeChoices = choices
+	o.themeProblem = book.Problem
+	if onFillsRow {
+		o.cursor = len(choices)
+		return
+	}
+	o.cursor = 0
+	for i, c := range choices {
+		if c.Name == selectedName {
 			o.cursor = i
 			break
 		}
@@ -1370,7 +1403,7 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 			if c.Name == o.origTheme.theme.Name {
 				mark = pal.Ink(theme.RoleSuccess, "✓")
 			}
-			sample := pal.Ink(theme.RoleAccent, "●") + " " + pal.Ink(theme.RoleSuccess, "✓") + " " + pal.Ink(theme.RoleWarning, "◐") + " " + pal.Ink(theme.RoleError, "✗")
+			sample := pal.Ink(theme.RoleAccent, "●") + " " + pal.Ink(theme.RoleSuccess, "✓") + " " + pal.Ink(theme.RoleRunning, "◐") + " " + pal.Ink(theme.RoleError, "✗")
 			return mark + " " + c.Name, sample
 		})
 	}

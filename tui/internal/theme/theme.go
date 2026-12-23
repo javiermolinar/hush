@@ -20,7 +20,7 @@ const (
 	RoleLive
 	RoleLink
 	RoleCursor
-	RoleControl
+	RoleSecondary
 	RoleAccent
 	RoleSuccess
 	RoleWarning
@@ -28,14 +28,41 @@ const (
 	RoleSyntaxKeyword
 	RoleSyntaxLiteral
 	RoleSyntaxComment
-	// Phase 1 semantic v2 roles appended after RoleSyntaxComment so indices 0..13
-	// remain identical to v1's colorRole enum used by tui/syntax.go.
-	RoleSecondary
 	RoleFaint
 	RoleRunning
 	RoleSubagent
 	RoleCount
 )
+
+// SemanticRoles lists the 6 canonical accent roles configurable by themes.
+var SemanticRoles = [...]Role{
+	RoleAccent,
+	RoleRunning,
+	RoleWarning,
+	RoleSuccess,
+	RoleSubagent,
+	RoleError,
+}
+
+// SemanticKey returns the JSON v2 key for one of the 6 semantic accent roles.
+func SemanticKey(r Role) (string, bool) {
+	switch r {
+	case RoleAccent:
+		return "accent", true
+	case RoleRunning:
+		return "running", true
+	case RoleWarning:
+		return "warn", true
+	case RoleSuccess:
+		return "ok", true
+	case RoleSubagent:
+		return "subagent", true
+	case RoleError:
+		return "err", true
+	default:
+		return "", false
+	}
+}
 
 const (
 	ResetForeground  = "\x1b[39m"
@@ -79,7 +106,6 @@ var RoleDefs = [RoleCount]RoleDefinition{
 	RoleLive:          {Terminal: RoleInk{"\x1b[3m", "\x1b[23m"}},
 	RoleLink:          {Name: "link"},
 	RoleCursor:        {},
-	RoleControl:       {Name: "control"},
 	RoleAccent:        {Name: "accent", Terminal: RoleInk{"\x1b[34m", ResetForeground}},
 	RoleRunning:       {Name: "running", Terminal: RoleInk{"\x1b[33m", ResetForeground}},
 	RoleSuccess:       {Name: "success", Terminal: RoleInk{"\x1b[32m", ResetForeground}},
@@ -155,16 +181,31 @@ type Palette struct {
 	Fills            bool
 	Revision         uint64
 	Roles            [RoleCount]ResolvedRole
-	// Exactly two background surfaces (Chrome + Ground) plus one Highlight surface.
-	Ground         color.Color
-	Chrome         color.Color
-	Highlight      color.Color
-	RailDivider    color.Color
-	ChromeInk      string
-	HighlightInk   string
-	RailDividerInk RoleInk
-	AccentBoldInk  RoleInk
-	DottedLinkInk  RoleInk
+	// Transparent terminal Ground plus a 3-step accent-derived surface ramp
+	// (Chrome: header/code/cards, Group, Highlight: overlays) and sidebar-scoped
+	// surfaces/roles so light-mode solid accent selection does not darken shared
+	// Chrome (header, transcript inline code) or global text roles.
+	Ground               color.Color
+	Chrome               color.Color
+	Group                color.Color
+	Highlight            color.Color
+	Sidebar              color.Color
+	SidebarGroup         color.Color
+	SidebarSelected      color.Color
+	SidebarSelectedFg    color.Color
+	RailDivider          color.Color
+	ChromeInk            string
+	GroupInk             string
+	HighlightInk         string
+	SidebarInk           string
+	SidebarGroupInk      string
+	SidebarSelectedInk   string
+	SidebarSolidSelected bool
+	SidebarRoles         [RoleCount]ResolvedRole
+	SidebarSelectedRoles [RoleCount]ResolvedRole
+	RailDividerInk       RoleInk
+	AccentBoldInk        RoleInk
+	DottedLinkInk        RoleInk
 
 	colorSchemeGen uint64
 	v2Rev          uint64
@@ -228,9 +269,9 @@ func (p *Palette) Refresh(active NamedTheme, fillMode FillMode) {
 	}
 	p.SurfaceMode = surfaceMode
 	p.Fills = surfaceMode != SurfaceTransparent
-	var l, a, b float64
+	var l float64
 	if bg != nil {
-		l, a, b = OKLab(bg)
+		l, _, _ = OKLab(bg)
 	}
 	p.Light = bg != nil && l >= 0.6
 	switch active.Base {
@@ -244,42 +285,55 @@ func (p *Palette) Refresh(active NamedTheme, fillMode FillMode) {
 	p.LightOverrides = active.Light
 
 	p.Ground = bg
-	p.Chrome, p.Highlight = nil, nil
-	p.ChromeInk, p.HighlightInk = "", ""
+	p.Chrome, p.Group, p.Highlight = nil, nil, nil
+	p.ChromeInk, p.GroupInk, p.HighlightInk = "", "", ""
+	p.Sidebar, p.SidebarGroup, p.SidebarSelected, p.SidebarSelectedFg = nil, nil, nil, nil
+	p.SidebarInk, p.SidebarGroupInk, p.SidebarSelectedInk = "", "", ""
+	p.SidebarSolidSelected = false
+	var activeAccent color.Color
 	if p.Fills {
-		chrome := DefaultTokens.Chrome.Resolve(p.Light, profile)
-		highlight := DefaultTokens.Highlight.Resolve(p.Light, profile)
-		end := contrastEndpoint(bg)
-		if surfaceMode == SurfaceSolid {
-			chrome = bg
-		} else if !p.Light && chrome != nil {
-			// Ensure dark Chrome stays visibly elevated above the terminal ground
-			// even on mid-dark terminals (e.g. #151a22 or Mocha #1e1e2e).
-			if lc, _, _ := OKLab(chrome); math.Abs(lc-l) < 0.03 {
-				if lifted := FromLab(l+0.045, a, b); ContrastRatio(end, lifted) >= MinTextContrast {
-					chrome = lifted
-				}
-			}
-			if highlight != nil {
-				lc, _, _ := OKLab(chrome)
-				if lh, _, _ := OKLab(highlight); lh-lc < 0.03 {
-					if lifted := Blend(chrome, DefaultTokens.Blue.DarkTrue, 0.16); ContrastRatio(end, lifted) >= MinTextContrast {
-						highlight = lifted
-					}
-				}
-			}
+		req := active.Colors
+		if p.Light && active.Light != (Colors{}) {
+			req = active.Light
 		}
+		activeAccent = req[RoleAccent]
+		if activeAccent == nil {
+			activeAccent = DefaultTokens.Blue.Resolve(p.Light, profile)
+		}
+		chrome, group, highlight := deriveSidebarSurfaces(bg, activeAccent, p.Light, surfaceMode, profile)
+		end := contrastEndpoint(bg)
 		// Forced dark/light palettes may be opposite to the real terminal. In
-		// that case no single foreground can be read on both surfaces.
-		if ContrastRatio(end, chrome) < MinTextContrast || ContrastRatio(end, highlight) < MinTextContrast {
+		// that case no single foreground can be read on all surfaces.
+		if ContrastRatio(end, chrome) < MinTextContrast ||
+			ContrastRatio(end, group) < MinTextContrast ||
+			ContrastRatio(end, highlight) < MinTextContrast {
 			p.SurfaceMode, p.Fills = SurfaceTransparent, false
 		} else {
-			p.Chrome, p.Highlight = chrome, highlight
+			p.Chrome, p.Group, p.Highlight = chrome, group, highlight
 			p.ChromeInk = ansi.NewStyle().BackgroundColor(chrome).String()
+			p.GroupInk = ansi.NewStyle().BackgroundColor(group).String()
 			p.HighlightInk = ansi.NewStyle().BackgroundColor(highlight).String()
+
+			if p.Light {
+				sb, sbGroup, sbSel, sbFg := deriveLightSidebarSurfaces(bg, activeAccent, surfaceMode, profile)
+				if ContrastRatio(end, sb) >= MinTextContrast && ContrastRatio(end, sbGroup) >= MinTextContrast && sbSel != nil && sbFg != nil {
+					p.Sidebar, p.SidebarGroup, p.SidebarSelected, p.SidebarSelectedFg = sb, sbGroup, sbSel, sbFg
+					p.SidebarInk = ansi.NewStyle().BackgroundColor(sb).String()
+					p.SidebarGroupInk = ansi.NewStyle().BackgroundColor(sbGroup).String()
+					p.SidebarSelectedInk = ansi.NewStyle().BackgroundColor(sbSel).String()
+					p.SidebarSolidSelected = true
+				} else {
+					p.Sidebar, p.SidebarGroup, p.SidebarSelected = chrome, group, highlight
+					p.SidebarInk, p.SidebarGroupInk, p.SidebarSelectedInk = p.ChromeInk, p.GroupInk, p.HighlightInk
+				}
+			} else {
+				p.Sidebar, p.SidebarGroup, p.SidebarSelected = chrome, group, highlight
+				p.SidebarInk, p.SidebarGroupInk, p.SidebarSelectedInk = p.ChromeInk, p.GroupInk, p.HighlightInk
+			}
 		}
 	}
 	p.resolveRoles(profile)
+	p.resolveSidebarRoles(active, profile)
 
 	// Decorative rail/main divider foreground works across all profiles (including FillOff).
 	p.RailDivider = DefaultTokens.RailDivider.Resolve(p.Light, profile)
@@ -362,12 +416,21 @@ func (p *Palette) resolveRoles(profile colorprofile.Profile) {
 		p.Roles[r] = ResolvedRole{RGB: col, Ink: ink, Custom: custom}
 	}
 	if !p.Roles[RoleSyntaxComment].Custom {
-		p.Roles[RoleSyntaxComment] = p.Roles[RoleQuiet]
+		p.Roles[RoleSyntaxComment] = withSyntaxReset(p.Roles[RoleQuiet])
 	}
 	accent := p.Roles[RoleAccent]
-	if p.SemanticTheme {
-		p.Roles[RoleLink], p.Roles[RoleSyntaxKeyword] = accent, accent
-		p.Roles[RoleSyntaxLiteral] = p.Roles[RoleSuccess]
+	if !p.Roles[RoleLink].Custom {
+		p.Roles[RoleLink] = accent
+	}
+	if !p.Roles[RoleSyntaxKeyword].Custom {
+		kw := p.Roles[RoleSubagent]
+		if !kw.Custom && p.SemanticTheme && accent.Custom {
+			kw = accent
+		}
+		p.Roles[RoleSyntaxKeyword] = withSyntaxReset(kw)
+	}
+	if !p.Roles[RoleSyntaxLiteral].Custom {
+		p.Roles[RoleSyntaxLiteral] = withSyntaxReset(p.Roles[RoleSuccess])
 	}
 	p.Roles[RoleCursor] = accent
 	live := RoleDefs[RoleLive].Terminal
@@ -375,8 +438,244 @@ func (p *Palette) resolveRoles(profile colorprofile.Profile) {
 	p.Roles[RoleLive] = accent
 }
 
+func withSyntaxReset(r ResolvedRole) ResolvedRole {
+	if r.Ink.Start != "" {
+		r.Ink.End = ResetSyntax
+	}
+	return r
+}
+
 func (p *Palette) readable(fg color.Color, minimum float64) bool {
-	return ContrastRatio(fg, p.Background) >= minimum && (!p.Fills || (ContrastRatio(fg, p.Chrome) >= minimum && ContrastRatio(fg, p.Highlight) >= minimum))
+	return ContrastRatio(fg, p.Background) >= minimum &&
+		(!p.Fills || (ContrastRatio(fg, p.Chrome) >= minimum &&
+			ContrastRatio(fg, p.Group) >= minimum &&
+			ContrastRatio(fg, p.Highlight) >= minimum))
+}
+
+// deriveSidebarSurfaces derives the three progressive sidebar fills from the
+// light/dark sidebar base and the active theme's accent:
+//   - chrome:    faint accent tint for the whole sidebar
+//   - group:     slightly stronger tint for the active workspace group (`open`)
+//   - highlight: strongest tint for the selected session/row
+func deriveSidebarSurfaces(bg, accent color.Color, light bool, surfaceMode SurfaceMode, profile colorprofile.Profile) (chrome, group, highlight color.Color) {
+	gl, _, _ := OKLab(bg)
+	defaultChrome := DefaultTokens.Chrome.Resolve(light, profile)
+	defaultAccent := DefaultTokens.Blue.Resolve(light, profile)
+	if accent == nil {
+		accent = defaultAccent
+	}
+
+	if surfaceMode == SurfaceSolid {
+		chrome = bg
+		if light {
+			return chrome, Blend(chrome, accent, 0.06), Blend(chrome, accent, 0.13)
+		}
+		return chrome, Blend(chrome, accent, 0.08), Blend(chrome, accent, 0.16)
+	}
+
+	// Aurora (default accent) uses its curated pale-sage (#EDF4EF) and
+	// ink-navy (#10232E) sidebar bases, tinting Group and Highlight toward jade.
+	if sameColor(accent, defaultAccent) {
+		chrome = defaultChrome
+		if !light && chrome != nil {
+			lc, ca, cb := OKLab(chrome)
+			if lc-gl < 0.03 {
+				end := contrastEndpoint(bg)
+				if lifted := FromLab(gl+0.045, ca, cb); ContrastRatio(end, lifted) >= MinTextContrast {
+					chrome = lifted
+				}
+			}
+		}
+		return chrome, Blend(chrome, accent, 0.06), Blend(chrome, accent, 0.13)
+	}
+
+	// All other built-in and custom themes derive all three fills in OKLab
+	// from the neutral light/dark sidebar base toward the theme's accent hue.
+	_, aa, ab := OKLab(accent)
+	c := math.Hypot(aa, ab)
+	var ua, ub float64
+	if c > 1e-4 {
+		ua, ub = aa/c, ab/c
+	}
+	if light {
+		const baseL = 0.960
+		chrome = FromLab(baseL, ua*0.011, ub*0.011)
+		group = FromLab(baseL-0.024, ua*0.021, ub*0.021)
+		highlight = FromLab(baseL-0.052, ua*0.032, ub*0.032)
+		return chrome, group, highlight
+	}
+	baseL := max(0.220, gl+0.040)
+	chrome = FromLab(baseL, ua*0.014, ub*0.014)
+	group = FromLab(baseL+0.034, ua*0.024, ub*0.024)
+	highlight = FromLab(baseL+0.068, ua*0.036, ub*0.036)
+	return chrome, group, highlight
+}
+
+// deriveLightSidebarSurfaces computes the light-mode sidebar surfaces scoped
+// strictly to the left rail: subtle Sidebar and SidebarGroup fills plus a solid
+// accent SidebarSelected fill with a high-contrast foreground.
+func deriveLightSidebarSurfaces(bg, accent color.Color, surfaceMode SurfaceMode, profile colorprofile.Profile) (sidebar, group, selected, selectedFg color.Color) {
+	defaultAccent := DefaultTokens.Blue.Resolve(true, profile)
+	if accent == nil {
+		accent = defaultAccent
+	}
+	selected = accent
+
+	_, aa, ab := OKLab(accent)
+	c := math.Hypot(aa, ab)
+	var ua, ub float64
+	if c > 1e-4 {
+		ua, ub = aa/c, ab/c
+	}
+
+	isAurora := sameColor(accent, defaultAccent)
+	switch {
+	case surfaceMode == SurfaceSolid:
+		sidebar = bg
+		group = Blend(bg, accent, 0.08)
+	case isAurora:
+		sidebar = RGB(0xe3ece8)
+		group = RGB(0xccded6)
+	default:
+		sidebar = FromLab(0.935, ua*0.012, ub*0.012)
+		group = FromLab(0.885, ua*0.022, ub*0.022)
+	}
+
+	if isAurora {
+		selectedFg = RGB(0xf5fffa)
+		return sidebar, group, selected, selectedFg
+	}
+	if ContrastRatio(color.White, selected) >= ContrastRatio(color.Black, selected) {
+		cand := FromLab(0.992, ua*0.010, ub*0.010)
+		if ContrastRatio(cand, selected) >= MinTextContrast {
+			selectedFg = cand
+		} else {
+			selectedFg = color.White
+		}
+	} else {
+		cand := FromLab(0.16, ua*0.010, ub*0.010)
+		if ContrastRatio(cand, selected) >= MinTextContrast {
+			selectedFg = cand
+		} else {
+			selectedFg = color.Black
+		}
+	}
+	return sidebar, group, selected, selectedFg
+}
+
+// resolveSidebarRoles derives sidebar-scoped role inks without mutating the
+// global Roles used by the header, transcript, and overlays.
+func (p *Palette) resolveSidebarRoles(active NamedTheme, profile colorprofile.Profile) {
+	p.SidebarRoles = p.Roles
+	p.SidebarSelectedRoles = p.Roles
+	if !p.SidebarSolidSelected || profile != colorprofile.TrueColor || p.SidebarSelected == nil || p.SidebarSelectedFg == nil {
+		return
+	}
+
+	// Ensure non-selected sidebar inks meet contrast on both Sidebar and SidebarGroup.
+	end := contrastEndpoint(p.Sidebar)
+	for i := range RoleCount {
+		r := Role(i)
+		cur := p.SidebarRoles[r]
+		if cur.RGB == nil {
+			continue
+		}
+		minimum := MinTextContrast
+		if r == RoleFaint {
+			minimum = MinFaintContrast
+		}
+		if ContrastRatio(cur.RGB, p.Sidebar) >= minimum && ContrastRatio(cur.RGB, p.SidebarGroup) >= minimum {
+			continue
+		}
+		adj := adjustContrastOnAll(cur.RGB, end, minimum, p.Sidebar, p.SidebarGroup)
+		p.SidebarRoles[r] = makeResolvedRole(r, adj, cur.Custom)
+	}
+
+	// Build readable inks for the solid-accent selected sidebar row.
+	selBg := p.SidebarSelected
+	selFg := p.SidebarSelectedFg
+	selMuted := Blend(selFg, selBg, 0.14)
+	if ContrastRatio(selMuted, selBg) < MinTextContrast {
+		selMuted = selFg
+	}
+	selFaint := Blend(selFg, selBg, 0.30)
+	if ContrastRatio(selFaint, selBg) < MinFaintContrast {
+		selFaint = selFg
+	}
+	lightOnDark := contrastEndpoint(selBg) == color.White
+
+	for i := range RoleCount {
+		r := Role(i)
+		switch r {
+		case RoleStrong, RoleNormal, RoleSecondary, RoleCursor, RoleLink, RoleAccent:
+			p.SidebarSelectedRoles[r] = makeResolvedRole(r, selFg, p.Roles[r].Custom)
+		case RoleQuiet:
+			p.SidebarSelectedRoles[r] = makeResolvedRole(r, selMuted, p.Roles[r].Custom)
+		case RoleFaint:
+			p.SidebarSelectedRoles[r] = makeResolvedRole(r, selFaint, p.Roles[r].Custom)
+		case RoleRunning, RoleWarning, RoleSuccess, RoleSubagent, RoleError:
+			seed := p.Roles[r].RGB
+			if lightOnDark {
+				if active.Light != (Colors{}) && active.Colors[r] != nil {
+					seed = active.Colors[r]
+				} else if p.Requested[r] == nil {
+					if tok, ok := RoleToken(r); ok && tok.DarkTrue != nil {
+						seed = tok.DarkTrue
+					}
+				}
+			}
+			if seed == nil {
+				seed = selFg
+			}
+			adj := adjustContrastOnAll(seed, selFg, MinTextContrast, selBg)
+			p.SidebarSelectedRoles[r] = makeResolvedRole(r, adj, p.Roles[r].Custom)
+		}
+	}
+	p.SidebarSelectedRoles[RoleSyntaxKeyword] = withSyntaxReset(p.SidebarSelectedRoles[RoleSubagent])
+	p.SidebarSelectedRoles[RoleSyntaxLiteral] = withSyntaxReset(p.SidebarSelectedRoles[RoleSuccess])
+	p.SidebarSelectedRoles[RoleSyntaxComment] = withSyntaxReset(p.SidebarSelectedRoles[RoleQuiet])
+	live := RoleDefs[RoleLive].Terminal
+	acc := p.SidebarSelectedRoles[RoleAccent]
+	acc.Ink = RoleInk{acc.Ink.Start + live.Start, live.End + acc.Ink.End}
+	p.SidebarSelectedRoles[RoleLive] = acc
+}
+
+func makeResolvedRole(r Role, col color.Color, custom bool) ResolvedRole {
+	def := RoleDefs[r]
+	ink := RoleInk{Start: ansi.NewStyle().ForegroundColor(col).String(), End: ResetForeground}
+	if def.Terminal.End == ResetSyntax {
+		ink.End = ResetSyntax
+	}
+	if r == RoleStrong {
+		ink.Start += def.Terminal.Start
+		ink.End = def.Terminal.End + ink.End
+	}
+	return ResolvedRole{RGB: col, Ink: ink, Custom: custom}
+}
+
+func adjustContrastOnAll(fg, end color.Color, minimum float64, bgs ...color.Color) color.Color {
+	ok := func(c color.Color) bool {
+		for _, bg := range bgs {
+			if bg != nil && ContrastRatio(c, bg) < minimum {
+				return false
+			}
+		}
+		return true
+	}
+	if ok(fg) {
+		return fg
+	}
+	lo, hi := 0.0, 1.0
+	best := end
+	for range 12 {
+		mid := (lo + hi) / 2
+		if c := Blend(fg, end, mid); ok(c) {
+			best, hi = c, mid
+		} else {
+			lo = mid
+		}
+	}
+	return best
 }
 
 func (p *Palette) adjustContrast(fg color.Color, profile colorprofile.Profile, minimum float64) color.Color {

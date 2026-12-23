@@ -1240,6 +1240,34 @@ func (m *Model) loadSettingsCmd() tea.Cmd {
 	}
 }
 
+func (m *Model) loadThemesCmd() tea.Cmd {
+	ctx := m.ctx
+	return func() tea.Msg {
+		store, err := theme.ClientStore()
+		if err != nil {
+			return themesLoadedMsg{book: theme.Book{Problem: err.Error()}}
+		}
+		return themesLoadedMsg{book: store.List(ctx)}
+	}
+}
+
+func (m *Model) saveThemeCmd(chosen theme.NamedTheme, fills theme.FillMode) tea.Cmd {
+	ctx := m.ctx
+	return func() tea.Msg {
+		store, err := theme.ClientStore()
+		if err != nil {
+			return themeSavedMsg{name: chosen.Name, fills: fills, err: err}
+		}
+		if err := store.Save(ctx, chosen); err != nil {
+			return themeSavedMsg{name: chosen.Name, fills: fills, err: err}
+		}
+		if err := store.SaveFills(ctx, fills); err != nil {
+			return themeSavedMsg{name: chosen.Name, fills: fills, err: err}
+		}
+		return themeSavedMsg{name: chosen.Name, fills: fills}
+	}
+}
+
 func (m *Model) loadDiffSummaryCmd(baseline string) tea.Cmd {
 	b := m.backend
 	ctx := m.ctx
@@ -1513,6 +1541,9 @@ func (m *Model) executeAction(id string) tea.Cmd {
 		return tea.Batch(m.setFocus(FocusComposer), m.loadSettingsCmd())
 	case "theme":
 		m.overlay.OpenThemePicker(m.activeTheme, m.fills)
+		if !m.opts.NoSaveTheme {
+			return tea.Batch(m.setFocus(FocusComposer), m.loadThemesCmd())
+		}
 		return m.setFocus(FocusComposer)
 	case "agents":
 		m.store.AgentsSectionExpanded = !m.store.AgentsSectionExpanded
@@ -2603,6 +2634,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case RefreshDiffMsg:
 		return m, m.loadDiffSummaryCmd(msg.Baseline)
 
+	case themesLoadedMsg:
+		m.overlay.SetThemeBook(msg.book)
+		if msg.book.Problem != "" {
+			m.store.Notice = text.OneLine(msg.book.Problem)
+			m.store.NoticeRole = theme.RoleWarning
+		}
+		return m, nil
+
+	case themeSavedMsg:
+		if msg.err != nil {
+			m.store.Notice = "Theme applied (save failed: " + text.OneLine(msg.err.Error()) + ")"
+			m.store.NoticeRole = theme.RoleWarning
+		}
+		return m, nil
+
 	case PreviewThemeMsg:
 		m.activeTheme = msg.Theme.theme
 		m.fills = msg.Theme.fills
@@ -2618,10 +2664,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.store.Notice = "Theme: " + m.activeTheme.Name + " (" + string(m.fills) + " fills)"
 		m.store.NoticeRole = theme.RoleQuiet
 		if !m.opts.NoSaveTheme {
-			if err := theme.SaveSelection(m.activeTheme.Name, m.fills); err != nil {
-				m.store.Notice = "Theme applied (save failed: " + text.OneLine(err.Error()) + ")"
-				m.store.NoticeRole = theme.RoleWarning
-			}
+			return m, m.saveThemeCmd(m.activeTheme, m.fills)
 		}
 		return m, nil
 
@@ -3423,7 +3466,7 @@ func (m *Model) renderFrame() string {
 		}
 	} else if m.focus == FocusRail && m.mainMode == MainThread {
 		if running := m.store.RunningThreadCount(); running > 0 {
-			brand = renderBrandActivity(brandWaveMaxCols, running, m.waveFrame, m.reducedMotion, &m.palette)
+			brand = renderBrandActivity(running, m.waveFrame, m.reducedMotion, &m.palette)
 		}
 	}
 	var headerLines []string

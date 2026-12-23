@@ -217,32 +217,37 @@ click a row to preview it. The sample shows the active accent, link, status, and
 Press Enter or click the row again to apply and save locally, or Esc to restore the previous theme
 without saving.
 
-Built-in choices are `panther`, `gruvbox`, `keanu`, `kitt`, `rose-pine`, and `rose-pine-moon`.
-They only change foreground colors, so each has a set for dark terminals and one for light
-terminals, and Hush picks the set from the background the terminal reports. On a light terminal
-both Rosé Pine presets use Dawn. Gruvbox and Rosé Pine use foreground adaptations of the MIT-licensed
+Built-in choices are `aurora` (the main Hush theme: jade focus, campfire amber activity, mountain
+blue subagents, pale sage `#EDF4EF` / ink navy `#10232E` sidebar), `panther`, `gruvbox`, `keanu`,
+`kitt`, `rose-pine`, and `rose-pine-moon`. Each preset defines dark and light sets for the six
+semantic accents, and Hush derives three progressive opaque sidebar fills (sidebar base, active
+`open` workspace group, and selected row) from `accent` while keeping the main transcript
+transparent to the terminal background. On a light terminal both Rosé Pine presets use Dawn.
+Gruvbox and Rosé Pine use foreground adaptations of the MIT-licensed
 [Gruvbox palette](https://github.com/ellisonleao/gruvbox.nvim) and
 [Rosé Pine palette](https://github.com/rose-pine/rose-pine-palette)
 ([notices](../app/redistribution/THIRD_PARTY_NOTICES/INDEX.tsv)). Panther, Keanu, and KITT are Hush
 interpretations of the palettes previewed in Crush.
 
-Custom themes live in `~/.hush/themes/<name>.json`. Version 2 declares four semantic
-colors, a surface, and a base. For example:
+Custom themes live in `~/.hush/themes/<name>.json`. Version 2 declares up to six semantic
+accent colors, a surface, and a base. For example:
 
 ```json
-{"version":2,"base":"auto","surface":"tinted","colors":{"accent":"#8b9df5","ok":"#a6e3a1","warn":"#f9e2af","err":"#f38ba8"}}
+{"version":2,"base":"auto","surface":"tinted","colors":{"accent":"#8b9df5","running":"#f59e42","warn":"#f9e2af","ok":"#a6e3a1","subagent":"#c69af7","err":"#f38ba8"}}
 ```
 
-Choose `transparent`, `tinted`, or `solid` for `surface`, and `auto`, `dark`, or `light` for
-`base`. Auto uses the OSC 11 terminal background report. Solid panels use that background color;
-Hush never changes the terminal background itself. In v2, DEC mode 2031 dark/light notifications
-trigger a fresh OSC 11 query, and focusing the pane queries again for terminals without those
-notifications. Omit a color to use the terminal default.
+Built-in presets use the same six semantic accents (`accent`, `running`, `warn`, `ok`, `subagent`,
+`err`) per polarity; link, cursor, live, and syntax roles derive from them and the terminal text
+hierarchy automatically. Choose `transparent`, `tinted`, or `solid` for `surface`, and `auto`,
+`dark`, or `light` for `base`. Auto uses the OSC 11 terminal background report. Solid panels use
+that background color; Hush never changes the terminal background itself. In v2, DEC mode 2031
+dark/light notifications trigger a fresh OSC 11 query, and focusing the pane queries again for
+terminals without those notifications. Omit a color to use the default token.
 The client raises measurable low-contrast roles to about 4.5:1 when it can emit RGB.
 
 Use a lowercase name with letters, digits, hyphens or underscores (starting with a letter or
 digit). Existing version 1 files with `base: "terminal"` and individual foreground roles still
-load; **Copy starter JSON** copies the version 1 template.
+load; **Copy starter JSON** copies the version 2 template.
 
 Reopen `/theme` to load the file. A local JSON file takes precedence over a built-in theme
 of the same name; `terminal` is reserved. `hush --theme NAME` overrides the saved choice for

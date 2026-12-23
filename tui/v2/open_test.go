@@ -691,21 +691,21 @@ func TestOpen27WorkspacesDarkAndLight(t *testing.T) {
 				}
 			}
 
-			// Verify full-width Highlight on `open`, Primary bold `open` name, and blank Chrome spacing row below.
+			// Verify full-width Group tint on `open`, Primary bold `open` name, and blank Chrome spacing row below.
 			m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
 			wideFrame := m.View().Content
 			assertFrameGeometry(t, wideFrame, 140, 30)
 			rawLines := strings.Split(wideFrame, "\n")
 			openHeaderLine := rawLines[m.lastTopH+m.rail.openStartY]
-			if !strings.HasPrefix(openHeaderLine, m.palette.HighlightInk) {
-				t.Errorf("%s: expected `open` header row painted full-width with HighlightInk", p.name)
+			if !strings.HasPrefix(openHeaderLine, m.palette.SidebarGroupInk) {
+				t.Errorf("%s: expected `open` header row painted full-width with SidebarGroupInk", p.name)
 			}
-			if !strings.Contains(openHeaderLine, m.palette.Ink(theme.RoleStrong, "open")) {
+			if !strings.Contains(openHeaderLine, m.palette.InkSidebar(theme.RoleStrong, false, "open")) {
 				t.Errorf("%s: expected `open` name styled in Primary bold (RoleStrong)", p.name)
 			}
 			firstChildLine := rawLines[m.lastTopH+m.rail.openStartY+1]
-			if !strings.HasPrefix(firstChildLine, m.palette.HighlightInk) {
-				t.Errorf("%s: expected `open` child row painted full-width with HighlightInk", p.name)
+			if !strings.HasPrefix(firstChildLine, m.palette.SidebarGroupInk) && !strings.HasPrefix(firstChildLine, m.palette.SidebarSelectedInk) {
+				t.Errorf("%s: expected `open` child row painted full-width with SidebarGroupInk or SidebarSelectedInk", p.name)
 			}
 			sepPlain := ansi.Strip(strings.Split(rawLines[m.lastTopH+m.rail.openEndY], "│")[0])
 			if sepPlain != strings.Repeat(" ", RailWidth) {

@@ -25,13 +25,17 @@ func rgbTriple(c color.Color) string {
 }
 
 // assertSurfaceBudget verifies that every 24-bit background colour emitted in
-// frame belongs strictly to {Chrome, Ground, Highlight, pill fills}.
+// frame belongs strictly to {Chrome, Group, Ground, Highlight, Sidebar*, pill fills}.
 func assertSurfaceBudget(t *testing.T, label, frame string, pal *theme.Palette) {
 	t.Helper()
 	allowed := map[string]string{
 		rgbTriple(pal.Chrome):                    "Chrome",
+		rgbTriple(pal.Group):                     "Group",
 		rgbTriple(pal.Ground):                    "Ground",
 		rgbTriple(pal.Highlight):                 "Highlight",
+		rgbTriple(pal.Sidebar):                   "Sidebar",
+		rgbTriple(pal.SidebarGroup):              "SidebarGroup",
+		rgbTriple(pal.SidebarSelected):           "SidebarSelected",
 		rgbTriple(pal.Swatch(theme.RoleAccent)):  "PillAccent",
 		rgbTriple(pal.Swatch(theme.RoleRunning)): "PillRunning",
 		rgbTriple(pal.Swatch(theme.RoleWarning)): "PillWarning",
@@ -42,7 +46,7 @@ func assertSurfaceBudget(t *testing.T, label, frame string, pal *theme.Palette) 
 	for _, m := range reTrueColorBg.FindAllStringSubmatch(frame, -1) {
 		triple := m[1] + ";" + m[2] + ";" + m[3]
 		if _, ok := allowed[triple]; !ok {
-			t.Errorf("%s: unexpected background RGB %s outside {Chrome, Ground, Highlight, pill fills}", label, triple)
+			t.Errorf("%s: unexpected background RGB %s outside allowed surfaces", label, triple)
 			break
 		}
 	}

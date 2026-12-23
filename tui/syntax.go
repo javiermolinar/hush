@@ -21,7 +21,7 @@ func (a *syntaxAdapter) tokens(l string, st hlState) ([]codeSpan, hlState) {
 	spans, next := a.sx.Tokens(l, st)
 	out := make([]codeSpan, len(spans))
 	for i, sp := range spans {
-		out[i] = codeSpan{s: sp.Text, role: colorRole(sp.Role)}
+		out[i] = codeSpan{s: sp.Text, role: sp.Role}
 	}
 	return out, next
 }

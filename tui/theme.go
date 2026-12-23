@@ -9,20 +9,20 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	x "github.com/javiermolinar/hush/tui/extension"
+	"github.com/javiermolinar/hush/tui/internal/theme"
 )
 
-// FillMode controls background fills. FillAuto disables them in Rex.
-type FillMode string
+// FillMode controls background fills. FillAuto disables them in Rex for legacy v1.
+type FillMode = theme.FillMode
 
 const (
-	FillAuto FillMode = "auto"
-	FillOn   FillMode = "on"
-	FillOff  FillMode = "off"
+	FillAuto FillMode = theme.FillAuto
+	FillOn   FillMode = theme.FillOn
+	FillOff  FillMode = theme.FillOff
 )
 
 var fillModes = []string{string(FillAuto), string(FillOn), string(FillOff)}
@@ -38,20 +38,20 @@ func effectiveFills(mode FillMode) FillMode {
 	return FillOn
 }
 
-type surfaceMode string
+type surfaceMode = theme.SurfaceMode
 
 const (
-	surfaceTransparent surfaceMode = "transparent"
-	surfaceTinted      surfaceMode = "tinted"
-	surfaceSolid       surfaceMode = "solid"
+	surfaceTransparent surfaceMode = theme.SurfaceTransparent
+	surfaceTinted      surfaceMode = theme.SurfaceTinted
+	surfaceSolid       surfaceMode = theme.SurfaceSolid
 )
 
-type themeBase string
+type themeBase = theme.Base
 
 const (
-	baseAuto  themeBase = "auto"
-	baseDark  themeBase = "dark"
-	baseLight themeBase = "light"
+	baseAuto  themeBase = theme.BaseAuto
+	baseDark  themeBase = theme.BaseDark
+	baseLight themeBase = theme.BaseLight
 )
 
 type palette struct {
@@ -69,26 +69,13 @@ type palette struct {
 	softInk, activeTab                 string
 }
 
-func fill(s string, c color.Color) string {
-	if c == nil || s == "" {
-		return s
-	}
-	return lipgloss.NewStyle().Background(c).Render(s)
-}
+func fill(s string, c color.Color) string { return theme.Fill(s, c) }
 
-const resetBackground = "\x1b[49m"
+const resetBackground = theme.ResetBackground
 
 // A row's surface resumes after its own nested fills (tabs, chips, diffs)
 // and after a full reset from a formatted block.
-func surface(s, ink string) string {
-	if ink == "" || s == "" {
-		return s
-	}
-	s = strings.ReplaceAll(s, resetBackground, ink)
-	s = strings.ReplaceAll(s, ansi.ResetStyle, ansi.ResetStyle+ink)
-	s = strings.ReplaceAll(s, "\x1b[0m", "\x1b[0m"+ink)
-	return ink + s + resetBackground
-}
+func surface(s, ink string) string { return theme.Surface(s, ink) }
 
 func (m *Model) control(s string) string { return m.ink(roleControl, s) }
 
@@ -163,7 +150,7 @@ func (m *Model) refreshTheme() {
 	p := &m.palette
 	bg := p.background
 	m.theme.BackgroundKnown = bg != nil
-	p.surfaceMode = m.themes.active.surface
+	p.surfaceMode = m.themes.active.Surface
 	if p.surfaceMode == "" {
 		p.surfaceMode = surfaceTinted
 	}
@@ -177,13 +164,13 @@ func (m *Model) refreshTheme() {
 		l, a, b = oklab(bg)
 	}
 	m.theme.Light = bg != nil && l >= 0.6
-	switch m.themes.active.base {
+	switch m.themes.active.Base {
 	case baseDark:
 		m.theme.Light = false
 	case baseLight:
 		m.theme.Light = true
 	}
-	p.semanticTheme = m.themes.active.base != ""
+	p.semanticTheme = m.themes.active.Base != ""
 	p.resolveRoles(m.theme.TrueColor && !p.noColor, m.theme.Light)
 	p.ensureContrast(m.theme.TrueColor && !p.noColor)
 	if p.surfaceMode == surfaceSolid {
@@ -211,7 +198,7 @@ func (m *Model) refreshTheme() {
 	if math.Abs(next-l) >= 0.015 && readable(soft) {
 		p.soft = soft
 		p.softInk = ansi.NewStyle().BackgroundColor(soft).String()
-		if m.themes.active.surface == surfaceTinted && p.surfaceMode == surfaceTinted {
+		if m.themes.active.Surface == surfaceTinted && p.surfaceMode == surfaceTinted {
 			p.panelInk = p.softInk // explicit v2 tinted panels use the derived surface
 		}
 		if key := fromLab(l+1.8*step, a, b); readable(key) {
@@ -250,53 +237,11 @@ func (p *palette) roleFill(role colorRole, amount float64) color.Color {
 	return fill
 }
 
-func linearColor(x uint32) float64 {
-	f := float64(x) / 65535
-	if f <= 0.04045 {
-		return f / 12.92
-	}
-	return math.Pow((f+0.055)/1.055, 2.4)
-}
-
-func contrastRatio(a, b color.Color) float64 {
-	luminance := func(c color.Color) float64 {
-		r, g, b, _ := c.RGBA()
-		return .2126*linearColor(r) + .7152*linearColor(g) + .0722*linearColor(b)
-	}
-	first, second := luminance(a), luminance(b)
-	return (max(first, second) + .05) / (min(first, second) + .05)
-}
-
-func oklab(c color.Color) (float64, float64, float64) {
-	rr, gg, bb, _ := c.RGBA()
-	r, g, b := linearColor(rr), linearColor(gg), linearColor(bb)
-	l := math.Cbrt(0.4122214708*r + 0.5363325363*g + 0.0514459929*b)
-	m := math.Cbrt(0.2119034982*r + 0.6806995451*g + 0.1073969566*b)
-	s := math.Cbrt(0.0883024619*r + 0.2817188376*g + 0.6299787005*b)
-	return 0.2104542553*l + 0.793617785*m - 0.0040720468*s, 1.9779984951*l - 2.428592205*m + 0.4505937099*s, 0.0259040371*l + 0.7827717662*m - 0.808675766*s
-}
-
-func fromLab(L, a, b float64) color.Color {
-	l, m, s := L+0.3963377774*a+0.2158037573*b, L-0.1055613458*a-0.0638541728*b, L-0.0894841775*a-1.291485548*b
-	l, m, s = l*l*l, m*m*m, s*s*s
-	u8 := func(v float64) uint8 {
-		if v <= 0.0031308 {
-			v *= 12.92
-		} else {
-			v = 1.055*math.Pow(v, 1/2.4) - 0.055
-		}
-		return uint8(math.Round(max(0, min(1, v)) * 255))
-	}
-	return color.NRGBA{R: u8(4.0767416621*l - 3.3077115913*m + 0.2309699292*s), G: u8(-1.2684380046*l + 2.6097574011*m - 0.3413193965*s), B: u8(-0.0041960863*l - 0.7034186147*m + 1.707614701*s), A: 255}
-}
-
+func contrastRatio(a, b color.Color) float64          { return theme.ContrastRatio(a, b) }
+func oklab(c color.Color) (float64, float64, float64) { return theme.OKLab(c) }
+func fromLab(L, a, b float64) color.Color             { return theme.FromLab(L, a, b) }
 func blendPalette(first, second color.Color, amount float64) color.Color {
-	if first == nil || second == nil {
-		return nil
-	}
-	l, a, b := oklab(first)
-	p, q, r := oklab(second)
-	return fromLab(l+(p-l)*amount, a+(q-a)*amount, b+(r-b)*amount)
+	return theme.Blend(first, second, amount)
 }
 
 var foregroundSGR = regexp.MustCompile("^\x1b\\[(?:[012345679]|2[2345789]|3[0-79]|9[0-7])(?:;(?:[012345679]|2[2345789]|3[0-79]|9[0-7]))*m$")

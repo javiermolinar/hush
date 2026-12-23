@@ -5,6 +5,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // V2Styles holds prebuilt Lip Gloss v2 styles derived from a Palette revision.
@@ -24,6 +25,7 @@ type V2Styles struct {
 
 	// Brand & header chrome
 	BrandBadge  lipgloss.Style
+	BrandWave   [5]string // precolored blocks, trough to crest
 	HeaderTitle lipgloss.Style
 
 	// Centered modal dialogs & pill buttons
@@ -106,6 +108,7 @@ func buildV2Styles(p *Palette) *V2Styles {
 		profile = p.EffectiveProfile()
 	}
 
+	s.BrandWave = [5]string{"▂", "▃", "▄", "▅", "▆"}
 	if p == nil || p.NoColor || profile == colorprofile.Ascii || profile == colorprofile.NoTTY {
 		basePill := lipgloss.NewStyle().Padding(0, 1).Bold(true)
 		mutedPill := lipgloss.NewStyle().Padding(0, 1)
@@ -175,6 +178,21 @@ func buildV2Styles(p *Palette) *V2Styles {
 	fills := p.Fills
 	chromeBg := p.Chrome
 	highlightBg := p.Highlight
+
+	// The crest matches the badge; lower blocks fade toward the header surface.
+	waveBG := chromeBg
+	if waveBG == nil {
+		waveBG = p.Background
+	}
+	for level, block := range s.BrandWave {
+		ink := p.Roles[RoleAccent].Ink
+		if accent != nil && waveBG != nil && (profile == colorprofile.TrueColor || profile == colorprofile.ANSI256) {
+			height := float64(level) / float64(len(s.BrandWave)-1)
+			c := Blend(waveBG, accent, 0.5+0.5*height)
+			ink.Start = ansi.NewStyle().ForegroundColor(profile.Convert(c)).String()
+		}
+		s.BrandWave[level] = ink.Paint(block)
+	}
 
 	// Shared pill helper: all pills share Padding(0, padX) geometry.
 	// Solid pills use pure black/white contrastEndpoint (>= 4.58:1 on sRGB),

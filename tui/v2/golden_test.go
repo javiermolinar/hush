@@ -563,6 +563,55 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 		}
 	})
 
+	t.Run("theme_picker_loads_local_v2_json", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		dir := filepath.Join(home, ".hush", "themes")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		custom := `{"version":2,"base":"auto","surface":"tinted","colors":{"accent":"#7aa2f7","running":"#ff9e64","warn":"#e0af68","ok":"#9ece6a","subagent":"#bb9af7","err":"#f7768e"}}`
+		if err := os.WriteFile(filepath.Join(dir, "tokyo.json"), []byte(custom), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		m := New(t.Context(), newFakeBackend(), Options{ThemeName: "terminal", Fills: FillOn})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+		m.Update(tea.BackgroundColorMsg{Color: theme.RGB(0x0e1116)})
+
+		_, cmd := m.Update(SlashCommandMsg{Command: "/theme", Raw: "/theme"})
+		drainCmds(t, m, cmd, 3)
+		var found bool
+		for _, c := range m.overlay.themeChoices {
+			if c.Name == "tokyo" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("local custom theme 'tokyo' not loaded into v2 picker: %+v", m.overlay.themeChoices)
+		}
+		// Navigate to tokyo and apply; save runs asynchronously via saveThemeCmd.
+		for m.overlay.cursor < len(m.overlay.themeChoices) && m.overlay.themeChoices[m.overlay.cursor].Name != "tokyo" {
+			_, mv := m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+			drainCmds(t, m, mv, 2)
+		}
+		if m.activeTheme.Name != "tokyo" {
+			t.Fatalf("expected live preview tokyo, got %q", m.activeTheme.Name)
+		}
+		if m.palette.Swatch(theme.RoleRunning) != theme.RGB(0xff9e64) || m.palette.Swatch(theme.RoleSubagent) != theme.RGB(0xbb9af7) {
+			t.Fatalf("6-color theme did not apply running/subagent: running=%v subagent=%v",
+				m.palette.Swatch(theme.RoleRunning), m.palette.Swatch(theme.RoleSubagent))
+		}
+		_, applyCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		drainCmds(t, m, applyCmd, 4)
+		saved, err := os.ReadFile(filepath.Join(home, ".hush", "theme"))
+		if err != nil || strings.TrimSpace(string(saved)) != "tokyo" {
+			t.Fatalf("saved theme = %q, err=%v", string(saved), err)
+		}
+	})
+
 	t.Run("copy_answer_copy_code_ctrl_o_and_rail_filter", func(t *testing.T) {
 		var copied string
 		m, _ := newGoldenFixtureModel(t, Options{CopyText: func(s string) error { copied = s; return nil }})

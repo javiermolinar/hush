@@ -226,32 +226,46 @@ func TestLightModeRailTintAndSelectionNoReverseInRexAndFillOff(t *testing.T) {
 		if !m.palette.Fills || !m.palette.Light {
 			t.Fatalf("expected light mode fills enabled in Rex with FillAuto, got Light=%v Fills=%v", m.palette.Light, m.palette.Fills)
 		}
-		if m.palette.Chrome != theme.RGB(0xf6f7f9) {
-			t.Fatalf("Chrome = %#v, want #f6f7f9", m.palette.Chrome)
+		if m.palette.Chrome != theme.RGB(0xedf4ef) {
+			t.Fatalf("Chrome = %#v, want #edf4ef (shared header/code Chrome untouched)", m.palette.Chrome)
 		}
-		if m.palette.Highlight != theme.RGB(0xd0def7) {
-			t.Fatalf("Highlight = %#v, want #d0def7", m.palette.Highlight)
+		if m.palette.Sidebar != theme.RGB(0xe3ece8) {
+			t.Fatalf("Sidebar = %#v, want #e3ece8 (Aurora light sidebar)", m.palette.Sidebar)
+		}
+		if m.palette.SidebarGroup != theme.RGB(0xccded6) {
+			t.Fatalf("SidebarGroup = %#v, want #ccded6 (Aurora light active group)", m.palette.SidebarGroup)
+		}
+		if m.palette.SidebarSelected != theme.RGB(0x08655c) || m.palette.SidebarSelectedFg != theme.RGB(0xf5fffa) {
+			t.Fatalf("SidebarSelected = (%#v, %#v), want (#08655c, #f5fffa)", m.palette.SidebarSelected, m.palette.SidebarSelectedFg)
 		}
 
 		frame := m.View().Content
 		assertFrameGeometry(t, frame, 140, 30)
 		lines := strings.Split(frame, "\n")
 
-		// Active open row (composer focused) uses soft periwinkle HighlightInk, never reverse video.
+		// `open` header uses SidebarGroupInk (#CCDED6); active open session uses solid SidebarSelectedInk (#08655C) + bold #F5FFFA.
+		openHdrLine := lines[m.lastTopH+m.rail.openStartY]
+		openHdrRail := strings.SplitN(openHdrLine, m.palette.V2().RailDividerGlyph, 2)[0]
+		if !strings.HasPrefix(openHdrRail, m.palette.SidebarGroupInk) {
+			t.Fatalf("expected `open` header painted with SidebarGroupInk, got %q", openHdrRail)
+		}
 		activeLine := lines[m.lastTopH+m.rail.openStartY+1]
 		railPart := strings.SplitN(activeLine, m.palette.V2().RailDividerGlyph, 2)[0]
-		if !strings.Contains(railPart, m.palette.HighlightInk) {
-			t.Fatalf("expected active open row painted with HighlightInk (#d0def7), got %q", railPart)
+		if !strings.Contains(railPart, m.palette.SidebarSelectedInk) {
+			t.Fatalf("expected active open row painted with solid SidebarSelectedInk, got %q", railPart)
+		}
+		if !strings.Contains(railPart, m.palette.SidebarSelectedRoles[theme.RoleStrong].Ink.Start) {
+			t.Fatalf("expected selected row label in bold #F5FFFA, got %q", railPart)
 		}
 		if strings.Contains(railPart, theme.ReverseSelection.Start) {
 			t.Fatalf("active open row must not emit reverse video: %q", railPart)
 		}
 
-		// Non-open rail rows carry the barely-there #f6f7f9 ChromeInk tint.
+		// Non-open rail rows carry the SidebarInk (#E3ECE8) tint.
 		wsRow := lines[m.lastTopH+m.rail.openEndY+1]
 		wsRail := strings.SplitN(wsRow, m.palette.V2().RailDividerGlyph, 2)[0]
-		if !strings.HasPrefix(wsRail, m.palette.ChromeInk) {
-			t.Fatalf("expected left rail row painted with ChromeInk (#f6f7f9), got %q", wsRail)
+		if !strings.HasPrefix(wsRail, m.palette.SidebarInk) {
+			t.Fatalf("expected left rail row painted with SidebarInk, got %q", wsRail)
 		}
 
 		// Focusing the rail switches the divider to FocusLeftGlyph and still avoids reverse video.
@@ -263,7 +277,7 @@ func TestLightModeRailTintAndSelectionNoReverseInRexAndFillOff(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit_fill_off_unfocused_active_row_avoids_reverse_video", func(t *testing.T) {
+	t.Run("explicit_fill_off_uses_accent_bar_and_bold_label_without_reverse_video", func(t *testing.T) {
 		m, _ := newGoldenFixtureModel(t, Options{Fills: FillOff, ThemeName: "terminal"})
 		defer m.Close()
 		m.Update(tea.ColorProfileMsg{Profile: colorprofile.TrueColor})
@@ -281,8 +295,20 @@ func TestLightModeRailTintAndSelectionNoReverseInRexAndFillOff(t *testing.T) {
 		if strings.Contains(railPart, theme.ReverseSelection.Start) {
 			t.Fatalf("unfocused active rail row must not emit reverse video under FillOff: %q", railPart)
 		}
-		if !strings.Contains(ansi.Strip(railPart), "›") {
-			t.Fatalf("expected › active marker under FillOff, got %q", ansi.Strip(railPart))
+		if strings.Contains(railPart, "\x1b[48;") {
+			t.Fatalf("FillOff rail row must not paint background fills: %q", railPart)
+		}
+		if !strings.Contains(railPart, m.palette.Ink(theme.RoleAccent, "▎")) {
+			t.Fatalf("expected accent left bar under FillOff, got %q", railPart)
+		}
+		if !strings.Contains(railPart, m.palette.Roles[theme.RoleStrong].Ink.Start) {
+			t.Fatalf("expected bold RoleStrong label under FillOff, got %q", railPart)
+		}
+		// Focusing the rail under FillOff also uses accent bar + bold, never reverse video.
+		m.setFocus(FocusRail)
+		focusedFrame := m.View().Content
+		if strings.Contains(focusedFrame, theme.ReverseSelection.Start) {
+			t.Fatal("rail-focused selection under FillOff must not use reverse video")
 		}
 	})
 
@@ -293,11 +319,14 @@ func TestLightModeRailTintAndSelectionNoReverseInRexAndFillOff(t *testing.T) {
 		m.Update(tea.BackgroundColorMsg{Color: theme.RGB(0x0e1116)})
 		m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
 
-		if m.palette.Chrome != theme.RGB(0x151a22) {
-			t.Fatalf("dark Chrome = %#v, want #151a22", m.palette.Chrome)
+		if m.palette.Chrome != theme.RGB(0x10232e) {
+			t.Fatalf("dark Chrome = %#v, want #10232e (Aurora ink navy)", m.palette.Chrome)
 		}
-		if m.palette.Highlight != theme.RGB(0x1e2840) {
-			t.Fatalf("dark Highlight = %#v, want #1e2840", m.palette.Highlight)
+		if m.palette.Group == nil || m.palette.Group == m.palette.Chrome {
+			t.Fatalf("expected distinct dark Group tint, got %#v", m.palette.Group)
+		}
+		if m.palette.Highlight == nil || m.palette.Highlight == m.palette.Group {
+			t.Fatalf("expected distinct dark Highlight tint, got %#v", m.palette.Highlight)
 		}
 
 		frame := m.View().Content
@@ -318,4 +347,167 @@ func TestLightModeRailTintAndSelectionNoReverseInRexAndFillOff(t *testing.T) {
 			t.Fatalf("expected 2 rail section hairlines (above PLANS and AGENTS), got %d", ruleCount)
 		}
 	})
+}
+
+func TestSidebarThemeSwitchAmberVsGreenLightAndDark(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		bg   color.NRGBA
+	}{
+		{"light", theme.RGB(0xffffff)},
+		{"dark", theme.RGB(0x0e1116)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _ := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: "gruvbox"})
+			defer m.Close()
+			m.Update(tea.ColorProfileMsg{Profile: colorprofile.TrueColor})
+			m.Update(tea.BackgroundColorMsg{Color: tc.bg})
+			m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+
+			amberChrome, amberGroup, amberHi := m.palette.SidebarInk, m.palette.SidebarGroupInk, m.palette.SidebarSelectedInk
+			amberFrame := m.View().Content
+			assertFrameGeometry(t, amberFrame, 140, 30)
+
+			// Switch to green (keanu) on the exact same terminal background.
+			keanu, _ := theme.Preset("keanu")
+			m.Update(PreviewThemeMsg{Theme: themePreview{theme: keanu, fills: FillOn}})
+			greenChrome, greenGroup, greenHi := m.palette.SidebarInk, m.palette.SidebarGroupInk, m.palette.SidebarSelectedInk
+			greenFrame := m.View().Content
+			assertFrameGeometry(t, greenFrame, 140, 30)
+
+			// Sidebar fills must visibly change between amber and green.
+			if amberChrome == greenChrome || amberGroup == greenGroup || amberHi == greenHi {
+				t.Fatalf("sidebar fills did not change between amber and green: amber=(%q,%q,%q) green=(%q,%q,%q)",
+					amberChrome, amberGroup, amberHi, greenChrome, greenGroup, greenHi)
+			}
+
+			// Verify 3-tier sidebar progression + transparent transcript in both frames.
+			for _, check := range []struct {
+				label                string
+				frame                string
+				chrome, group, hiInk string
+			}{
+				{"amber", amberFrame, amberChrome, amberGroup, amberHi},
+				{"green", greenFrame, greenChrome, greenGroup, greenHi},
+			} {
+				lines := strings.Split(check.frame, "\n")
+				div := m.palette.V2().RailDividerGlyph
+
+				openHdr := strings.SplitN(lines[m.lastTopH+m.rail.openStartY], div, 2)
+				activeRow := strings.SplitN(lines[m.lastTopH+m.rail.openStartY+1], div, 2)
+				wsRow := strings.SplitN(lines[m.lastTopH+m.rail.openEndY+1], div, 2)
+
+				if !strings.HasPrefix(wsRow[0], check.chrome) {
+					t.Errorf("%s: sidebar row missing SidebarInk", check.label)
+				}
+				if !strings.HasPrefix(openHdr[0], check.group) {
+					t.Errorf("%s: `open` group header missing SidebarGroupInk", check.label)
+				}
+				if !strings.HasPrefix(activeRow[0], check.hiInk) || !strings.Contains(ansi.Strip(activeRow[0]), "▎") {
+					t.Errorf("%s: selected session missing SidebarSelectedInk or accent bar: %q", check.label, activeRow[0])
+				}
+				// Plain transcript row on the right of the divider must remain transparent (no 48; bg fill).
+				if len(activeRow) == 2 && strings.Contains(activeRow[1], "\x1b[48;") {
+					t.Errorf("%s: transcript row painted a background fill instead of staying transparent: %q", check.label, activeRow[1])
+				}
+			}
+		})
+	}
+}
+
+func TestLightSidebarSolidAccentSelectionAuroraAndKeanu(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		wantSelBg color.NRGBA
+		wantSb    color.NRGBA // optional exact check
+		wantGroup color.NRGBA // optional exact check
+		wantFg    color.NRGBA // optional exact check
+	}{
+		{"aurora", theme.RGB(0x08655c), theme.RGB(0xe3ece8), theme.RGB(0xccded6), theme.RGB(0xf5fffa)},
+		{"keanu", theme.RGB(0x007b00), color.NRGBA{}, color.NRGBA{}, color.NRGBA{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _ := newGoldenFixtureModel(t, Options{Fills: FillOn, ThemeName: tc.name})
+			defer m.Close()
+			m.Update(tea.ColorProfileMsg{Profile: colorprofile.TrueColor})
+			m.Update(tea.BackgroundColorMsg{Color: theme.RGB(0xffffff)})
+			m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+
+			if !m.palette.SidebarSolidSelected {
+				t.Fatalf("%s: expected SidebarSolidSelected=true in light mode with fills on", tc.name)
+			}
+			if m.palette.SidebarSelected != tc.wantSelBg {
+				t.Fatalf("%s: SidebarSelected = %#v, want %#v", tc.name, m.palette.SidebarSelected, tc.wantSelBg)
+			}
+			if tc.wantSb.A != 0 && m.palette.Sidebar != tc.wantSb {
+				t.Fatalf("%s: Sidebar = %#v, want %#v", tc.name, m.palette.Sidebar, tc.wantSb)
+			}
+			if tc.wantGroup.A != 0 && m.palette.SidebarGroup != tc.wantGroup {
+				t.Fatalf("%s: SidebarGroup = %#v, want %#v", tc.name, m.palette.SidebarGroup, tc.wantGroup)
+			}
+			if tc.wantFg.A != 0 && m.palette.SidebarSelectedFg != tc.wantFg {
+				t.Fatalf("%s: SidebarSelectedFg = %#v, want %#v", tc.name, m.palette.SidebarSelectedFg, tc.wantFg)
+			}
+
+			// Verify both unfocused sidebar (composer focused) and focused sidebar
+			// (rail cursor on the active `open` session)!
+			for _, focus := range []FocusZone{FocusComposer, FocusRail} {
+				if focus == FocusRail {
+					m.rail.FocusByKey("open:3")
+				}
+				m.setFocus(focus)
+				frame := m.View().Content
+				assertFrameGeometry(t, frame, 140, 30)
+				lines := strings.Split(frame, "\n")
+
+				// Header row (row 0) must still use shared Chrome, NOT the darker Sidebar fill.
+				if !strings.HasPrefix(lines[0], m.palette.ChromeInk) {
+					t.Errorf("%s/%v: header must stay on ChromeInk, got %q", tc.name, focus, lines[0])
+				}
+
+				div := m.palette.V2().RailDividerGlyph
+				if focus == FocusRail {
+					div = m.palette.V2().FocusLeftGlyph
+				}
+				openHdr := strings.SplitN(lines[m.lastTopH+m.rail.openStartY], div, 2)
+				activeRow := strings.SplitN(lines[m.lastTopH+m.rail.openStartY+1], div, 2)
+				wsRow := strings.SplitN(lines[m.lastTopH+m.rail.openEndY+1], div, 2)
+
+				// Only the single selected row gets the solid accent fill; sidebar & group stay subtle.
+				solidCount := 0
+				for _, line := range lines[m.lastTopH:] {
+					left := strings.SplitN(line, div, 2)[0]
+					if strings.Contains(left, m.palette.SidebarSelectedInk) {
+						solidCount++
+					}
+				}
+				if solidCount != 1 {
+					t.Errorf("%s/%v: expected exactly 1 solid-accent selected row in sidebar, got %d", tc.name, focus, solidCount)
+				}
+				if !strings.HasPrefix(wsRow[0], m.palette.SidebarInk) || strings.Contains(wsRow[0], m.palette.SidebarSelectedInk) {
+					t.Errorf("%s/%v: workspace row must use subtle SidebarInk only", tc.name, focus)
+				}
+				if !strings.HasPrefix(openHdr[0], m.palette.SidebarGroupInk) || strings.Contains(openHdr[0], m.palette.SidebarSelectedInk) {
+					t.Errorf("%s/%v: `open` header must use subtle SidebarGroupInk only", tc.name, focus)
+				}
+				if !strings.HasPrefix(activeRow[0], m.palette.SidebarSelectedInk) {
+					t.Errorf("%s/%v: selected session must use solid SidebarSelectedInk (%q), got %q", tc.name, focus, m.palette.SidebarSelectedInk, activeRow[0])
+				}
+				if !strings.Contains(activeRow[0], m.palette.SidebarSelectedRoles[theme.RoleStrong].Ink.Start) {
+					t.Errorf("%s/%v: selected session label must use bold contrasting foreground", tc.name, focus)
+				}
+				// Selected row's running icon and trailing elapsed timestamp must use readable SidebarSelectedRoles.
+				if !strings.Contains(activeRow[0], m.palette.SidebarSelectedRoles[theme.RoleRunning].Ink.Start) {
+					t.Errorf("%s/%v: selected session icon must use readable SidebarSelectedRoles[RoleRunning]", tc.name, focus)
+				}
+				if !strings.Contains(activeRow[0], m.palette.SidebarSelectedRoles[theme.RoleQuiet].Ink.Start) {
+					t.Errorf("%s/%v: selected session trailing timestamp must use readable SidebarSelectedRoles[RoleQuiet]", tc.name, focus)
+				}
+				// Main transcript must remain transparent.
+				if len(activeRow) == 2 && strings.Contains(activeRow[1], "\x1b[48;") {
+					t.Errorf("%s/%v: transcript painted a background fill: %q", tc.name, focus, activeRow[1])
+				}
+			}
+		})
+	}
 }

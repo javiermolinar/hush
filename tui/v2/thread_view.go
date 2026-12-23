@@ -3419,7 +3419,7 @@ func (tv *ThreadViewModel) RenderFullHelp(pal *theme.Palette, focus FocusZone, w
 				if h.Key == "" {
 					continue
 				}
-				parts = append(parts, pal.Ink(theme.RoleControl, h.Key)+" "+pal.Ink(theme.RoleQuiet, h.Desc))
+				parts = append(parts, pal.Ink(theme.RoleSecondary, h.Key)+" "+pal.Ink(theme.RoleQuiet, h.Desc))
 			}
 			if len(parts) > 0 {
 				body = append(body, text.Wrap(strings.Join(parts, "  "), max(12, width-4))...)

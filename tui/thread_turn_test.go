@@ -82,7 +82,7 @@ func TestThreadPickerShowsLastTurnWithoutSwitching(t *testing.T) {
 			}
 			want := ansi.Strip(m.View().Content)
 			for _, mode := range []surfaceMode{surfaceTransparent, surfaceTinted, surfaceSolid} {
-				m.applyTheme(namedTheme{name: string(mode), surface: mode, base: baseDark})
+				m.applyTheme(namedTheme{Name: string(mode), Surface: mode, Base: baseDark})
 				body := assertFrame(t, m)
 				if f := m.frame; ansi.Strip(body) != want || f.dialogY+f.dialogHeight != f.ruleY ||
 					strings.HasPrefix(f.rows[f.dialogY], "\x1b[48;2;") != (mode != surfaceTransparent) {

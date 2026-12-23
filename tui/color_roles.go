@@ -5,26 +5,29 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 	x "github.com/javiermolinar/hush/tui/extension"
+	"github.com/javiermolinar/hush/tui/internal/theme"
 )
 
-type colorRole uint8
+type colorRole = theme.Role
 
 const (
-	roleNormal colorRole = iota
-	roleStrong
-	roleQuiet
-	roleLive
-	roleLink
-	roleCursor
-	roleControl
-	roleAccent
-	roleSuccess
-	roleWarning
-	roleError
-	roleSyntaxKeyword
-	roleSyntaxLiteral
-	roleSyntaxComment
-	roleCount
+	roleNormal        = theme.RoleNormal
+	roleStrong        = theme.RoleStrong
+	roleQuiet         = theme.RoleQuiet
+	roleLive          = theme.RoleLive
+	roleLink          = theme.RoleLink
+	roleCursor        = theme.RoleCursor
+	roleControl       = theme.RoleSecondary
+	roleAccent        = theme.RoleAccent
+	roleSuccess       = theme.RoleSuccess
+	roleWarning       = theme.RoleWarning
+	roleError         = theme.RoleError
+	roleSyntaxKeyword = theme.RoleSyntaxKeyword
+	roleSyntaxLiteral = theme.RoleSyntaxLiteral
+	roleSyntaxComment = theme.RoleSyntaxComment
+	roleRunning       = theme.RoleRunning
+	roleSubagent      = theme.RoleSubagent
+	roleCount         = theme.RoleCount
 )
 
 const (
@@ -59,15 +62,17 @@ var colorRoles = [roleCount]roleDefinition{
 	roleCursor:        {},                                         // accent marker, optional selected surface
 	roleControl:       {name: "control"},
 	roleAccent:        {name: "accent", terminal: roleInk{"\x1b[34m", resetForeground}, ansiSlot: 4},
+	roleRunning:       {name: "running", terminal: roleInk{"\x1b[33m", resetForeground}, ansiSlot: 3},
 	roleSuccess:       {name: "success", terminal: roleInk{"\x1b[32m", resetForeground}, ansiSlot: 2},
 	roleWarning:       {name: "warning", terminal: roleInk{"\x1b[33m", resetForeground}, ansiSlot: 3},
+	roleSubagent:      {name: "subagent", terminal: roleInk{"\x1b[35m", resetForeground}, ansiSlot: 5},
 	roleError:         {name: "error", terminal: roleInk{"\x1b[31m", resetForeground}, ansiSlot: 1},
 	roleSyntaxKeyword: {name: "syntax_keyword", terminal: roleInk{"\x1b[35m", resetSyntax}, ansiSlot: 5},
 	roleSyntaxLiteral: {name: "syntax_literal", terminal: roleInk{"\x1b[36m", resetSyntax}, ansiSlot: 6},
 	roleSyntaxComment: {name: "syntax_comment", terminal: roleInk{end: resetSyntax}},
 }
 
-type themeColors [roleCount]color.Color
+type themeColors = theme.Colors
 
 type resolvedRole struct {
 	ink    roleInk
@@ -111,6 +116,23 @@ func (p *palette) resolveRoles(allowRGB, light bool) {
 	}
 	p.roles[roleStrong] = p.strongRole(allowRGB)
 	accent := p.roles[roleAccent]
+	if !p.roles[roleLink].custom && accent.custom {
+		p.roles[roleLink] = accent
+	}
+	if !p.roles[roleSyntaxKeyword].custom && p.roles[roleSubagent].custom {
+		sub := p.roles[roleSubagent]
+		if sub.ink.start != "" {
+			sub.ink.end = resetSyntax
+		}
+		p.roles[roleSyntaxKeyword] = sub
+	}
+	if !p.roles[roleSyntaxLiteral].custom && p.roles[roleSuccess].custom {
+		ok := p.roles[roleSuccess]
+		if ok.ink.start != "" {
+			ok.ink.end = resetSyntax
+		}
+		p.roles[roleSyntaxLiteral] = ok
+	}
 	p.roles[roleCursor] = accent
 	live := colorRoles[roleLive].terminal
 	accent.ink = roleInk{accent.ink.start + live.start, live.end + accent.ink.end}
@@ -271,7 +293,10 @@ func (p *palette) ensureContrast(allowRGB bool) {
 			var base colorRole
 			switch colorRole(role) {
 			case roleSyntaxKeyword:
-				base = roleAccent
+				base = roleSubagent
+				if !p.roles[roleSubagent].custom && p.requested[roleSubagent] == nil {
+					base = roleAccent
+				}
 			case roleSyntaxLiteral:
 				base = roleSuccess
 			}

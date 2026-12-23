@@ -9,6 +9,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/javiermolinar/hush/sdk"
 	"github.com/javiermolinar/hush/tui/internal/admission"
+	"github.com/javiermolinar/hush/tui/internal/theme"
 )
 
 // Backend is the minimal existing-protocol client surface used by tui/v2.
@@ -329,6 +330,14 @@ type PreviewThemeMsg struct {
 }
 type ApplyThemeMsg struct {
 	Theme themePreview
+}
+type themesLoadedMsg struct {
+	book theme.Book
+}
+type themeSavedMsg struct {
+	name  string
+	fills theme.FillMode
+	err   error
 }
 type CreateThreadMsg struct {
 	selectionSeq uint64

@@ -99,7 +99,7 @@ func TestPlanStripThemeFrames(t *testing.T) {
 			plan.Steps[0].Status = "done"
 			plan.Runs = []sdk.PlanActiveRun{{ID: "41", ThreadID: s.info.ID, StepIDs: []string{"restore"}}}
 			for _, mode := range []surfaceMode{surfaceTransparent, surfaceTinted, surfaceSolid} {
-				preset.surface = mode
+				preset.Surface = mode
 				m.applyTheme(preset)
 				assertFrame(t, m)
 				panel := strings.Join(m.frame.rows[m.frame.dialogY:m.frame.ruleY], "\n")

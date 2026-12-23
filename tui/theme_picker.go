@@ -109,7 +109,7 @@ func (m *Model) applyTheme(theme namedTheme) {
 		return
 	}
 	m.themes.active = theme
-	m.palette.overrides, m.palette.lightOverrides = theme.colors, theme.light
+	m.palette.overrides, m.palette.lightOverrides = theme.Colors, theme.Light
 	m.refreshTheme()
 }
 
@@ -121,13 +121,13 @@ func (m *Model) openThemes(r ownerRoute, budget *int) tea.Cmd {
 		return m.notifyRoute(r, "Wait for the theme choice to save", x.Warning)
 	}
 	store := m.themes.store
-	if store.home == "" {
+	if store.Home() == "" {
 		return m.notifyRoute(r, "Themes require an absolute client home directory", x.Warning)
 	}
 	p := &themePicker{before: m.themes.active, fillsBefore: m.themes.fills, loading: true}
 	d := &dialog{route: r, token: m.token(), budget: budget, title: "Themes", themePicker: p}
 	open := m.pushDialog(d)
-	load := m.startWork(r, func(ctx context.Context) (any, error) { return store.list(ctx), nil },
+	load := m.startWork(r, func(ctx context.Context) (any, error) { return store.List(ctx), nil },
 		func(value any, err error, _ *int) tea.Cmd {
 			if !m.foreground(r) || !slices.Contains(m.overlays, d) {
 				return nil
@@ -137,24 +137,24 @@ func (m *Model) openThemes(r ownerRoute, budget *int) tea.Cmd {
 				p.problem = "Could not read themes: " + err.Error()
 			} else {
 				book := value.(themeBook)
-				p.problem = book.problem
-				p.themes = make(map[string]namedTheme, len(book.choices))
-				for _, theme := range book.choices {
-					p.themes[theme.name] = theme
+				p.problem = book.Problem
+				p.themes = make(map[string]namedTheme, len(book.Choices))
+				for _, theme := range book.Choices {
+					p.themes[theme.Name] = theme
 				}
-				slices.SortFunc(book.choices[1:], func(a, b namedTheme) int { return strings.Compare(a.name, b.name) })
-				for _, theme := range book.choices {
-					d.choices = append(d.choices, x.Choice{ID: theme.name, Label: theme.name})
+				slices.SortFunc(book.Choices[1:], func(a, b namedTheme) int { return strings.Compare(a.Name, b.Name) })
+				for _, theme := range book.Choices {
+					d.choices = append(d.choices, x.Choice{ID: theme.Name, Label: theme.Name})
 				}
-				if _, ok := p.themes[p.before.name]; !ok {
+				if _, ok := p.themes[p.before.Name]; !ok {
 					// Keep the current in-memory palette if a file was
 					// removed or invalidated. It is not a saveable choice.
-					d.choices = append(d.choices, x.Choice{ID: p.before.name, Label: p.before.name, Description: "unavailable on disk"})
+					d.choices = append(d.choices, x.Choice{ID: p.before.Name, Label: p.before.Name, Description: "unavailable on disk"})
 				}
 			}
 			d.choices = append(d.choices, x.Choice{ID: themeTemplateChoice, Label: "Copy starter JSON"})
 			d.filter()
-			if i := slices.IndexFunc(d.choices, func(c x.Choice) bool { return c.ID == p.before.name }); i >= 0 {
+			if i := slices.IndexFunc(d.choices, func(c x.Choice) bool { return c.ID == p.before.Name }); i >= 0 {
 				d.selected = i
 			}
 			return nil
@@ -170,7 +170,7 @@ func (m *Model) previewTheme(d *dialog) {
 	p := d.themePicker
 	if theme, exists := p.themes[pick.ID]; exists {
 		m.applyTheme(theme)
-	} else if pick.ID == p.before.name {
+	} else if pick.ID == p.before.Name {
 		m.applyTheme(p.before)
 	}
 }
@@ -202,11 +202,11 @@ func (m *Model) acceptTheme(d *dialog) tea.Cmd {
 	p.saving = true
 	m.themes.save = &themeSave{token: token, picker: d, before: p.before, fillsBefore: p.fillsBefore}
 	return func() tea.Msg {
-		err := store.save(ctx, theme)
+		err := store.Save(ctx, theme)
 		if err == nil && fills != "" {
-			err = store.saveFills(ctx, fills)
+			err = store.SaveFills(ctx, fills)
 		}
-		return themeSaved{token: token, name: theme.name, fills: fills, err: err}
+		return themeSaved{token: token, name: theme.Name, fills: fills, err: err}
 	}
 }
 
@@ -362,7 +362,7 @@ func (m *Model) themeRows(d *dialog, w, n int) menuFrame {
 			for i := lo; i < hi; i++ {
 				choice := d.choices[d.filtered[i]]
 				item := menuItem{title: choice.Label, focus: i == d.selected}
-				if choice.ID == p.before.name {
+				if choice.ID == p.before.Name {
 					item.state, item.tone = "Current", x.Muted
 				}
 				list.add(m.menuRow(lw, 7, item), i)
