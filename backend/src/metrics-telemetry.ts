@@ -6,6 +6,7 @@ import {
   AgentDoc,
   AssistantEntry,
   CompactionEntry,
+  createSession,
   LiveDoc,
   ToolResultEntry,
   UserEntry,
@@ -17,6 +18,7 @@ import {
   type EntryId,
   type EntryRecord,
   type Harness,
+  type Session,
   type Storage,
   type SubmissionId,
   type SubmissionRecord,
@@ -280,7 +282,8 @@ export class MetricsCollector {
   readonly #pendingConversations = new Set<ConversationId>();
   #hadProjectionError = false;
 
-  #harness?: Harness;
+  #session?: Session;
+  #historyOwner?: Pick<Storage, "close">;
   #storage?: Storage;
   #detachCommits?: () => void;
   #life = new AbortController();
@@ -358,10 +361,51 @@ export class MetricsCollector {
     });
   }
 
+  // The backend lends history to Pi. Pi still seals its Session and joins
+  // invocations normally, but the physical store must outlive the final
+  // telemetry jobs. Bind the methods once (Storage uses private fields).
+  retainHistory(store: Storage): Storage {
+    this.#historyOwner = store;
+    return {
+      commit: store.commit.bind(store),
+      publishing: store.publishing?.bind(store),
+      mintId: store.mintId.bind(store),
+      conversation: store.conversation.bind(store),
+      scanConversations: store.scanConversations.bind(store),
+      entry: store.entry.bind(store),
+      findLatestHeadMarker: store.findLatestHeadMarker.bind(store),
+      scanEntries: store.scanEntries.bind(store),
+      task: store.task.bind(store),
+      scanTasks: store.scanTasks.bind(store),
+      submission: store.submission.bind(store),
+      scanSubmissions: store.scanSubmissions.bind(store),
+      submissionByRequest: store.submissionByRequest.bind(store),
+      findDocument: store.findDocument.bind(store),
+      document: store.document.bind(store),
+      scanDocuments: store.scanDocuments.bind(store),
+      async close() {},
+    };
+  }
+
+  closeHarness(harness: Harness): Promise<void> {
+    // Serialize the handoff with reads. Phase endings during the join can
+    // still enqueue jobs, but none can query the sealed Harness. A plain
+    // Session provides typed snapshots without starting another scheduler.
+    const stopping = this.#queue.then(async () => {
+      await harness.close(BACKGROUND_CONTEXT);
+      if (this.#historyOwner && this.#storage) {
+        this.#session = createSession(this.#storage);
+        this.#historyOwner = this.#session;
+      }
+    });
+    this.#queue = stopping.catch(() => {});
+    return stopping;
+  }
+
   attach(harness: Harness, storage: Storage, options?: { runBackfill?: boolean }): void {
     this.#workspaceVersion++;
     for (const state of this.#convState.values()) state.active = undefined;
-    this.#harness = harness;
+    this.#session = harness;
     this.#storage = storage;
     this.#detachCommits?.();
     this.#detachCommits = harness.observeCommits({
@@ -400,13 +444,19 @@ export class MetricsCollector {
   async #finish(): Promise<void> {
     this.#detachCommits?.();
     this.#detachCommits = undefined;
-    await this.flush();
-    this.#closed = true;
-    this.#life.abort();
     try {
-      this.#store.close();
-    } catch (error) {
-      this.#onError("metrics_close_failed", error);
+      await this.flush({ strict: true });
+    } finally {
+      this.#closed = true;
+      this.#life.abort();
+      try {
+        this.#store.close();
+      } catch (error) {
+        this.#onError("metrics_close_failed", error);
+        throw error;
+      } finally {
+        await this.#historyOwner?.close(BACKGROUND_CONTEXT);
+      }
     }
   }
 
@@ -835,7 +885,7 @@ export class MetricsCollector {
   }
 
   async #resolveConversationWorkspace(conversationId: ConversationId): Promise<ConversationWorkspaceInfo> {
-    if (!this.#harness || !this.#storage) {
+    if (!this.#session || !this.#storage) {
       const ws = await this.#resolveWorkspace(this.#defaultCwd);
       return { workspace: ws, cwd: ws.cwd, isSubagent: false, parentConversationId: null, rootConversationId: conversationId };
     }
@@ -843,7 +893,7 @@ export class MetricsCollector {
     const conv = await this.#storage.conversation(conversationId, ctx);
     const isSubagent = !!conv?.owner;
     const parentConversationId = conv?.owner?.conversationId ?? null;
-    const ownAgent = await this.#harness.snapshot(AgentDoc, conversationId, ctx);
+    const ownAgent = await this.#session.snapshot(AgentDoc, conversationId, ctx);
     const ownCwd = ownAgent?.cwd ?? "";
 
     // Subagent conversations inherit their owning root thread's workspace so
@@ -856,7 +906,7 @@ export class MetricsCollector {
       seen.add(rootId);
       cursor = await this.#storage.conversation(rootId, ctx);
     }
-    const rootCwd = rootId === conversationId ? ownCwd : ((await this.#harness.snapshot(AgentDoc, rootId, ctx))?.cwd ?? ownCwd);
+    const rootCwd = rootId === conversationId ? ownCwd : ((await this.#session.snapshot(AgentDoc, rootId, ctx))?.cwd ?? ownCwd);
     const workspace = await this.#resolveWorkspace(rootCwd || ownCwd || this.#defaultCwd);
     return {
       workspace,
@@ -1028,7 +1078,7 @@ export class MetricsCollector {
   }
 
   async #drainDirtyConversations(): Promise<void> {
-    if (!this.#harness || !this.#storage) return;
+    if (!this.#session || !this.#storage) return;
     if (!this.#pendingConversations.size && !this.#pendingSourceUpdates.size) return;
     // Consume each update only after SQLite acknowledges it. On failure the
     // next drain must still see this submission and the rest of the batch.
@@ -1110,7 +1160,7 @@ export class MetricsCollector {
   }
 
   async #runBackfill(): Promise<void> {
-    if (!this.#harness || !this.#storage) return;
+    if (!this.#session || !this.#storage) return;
     const ctx = BACKGROUND_CONTEXT;
 
     const initialWatermark = this.#store.getMeta().backfillWatermark;
@@ -1306,7 +1356,7 @@ export class MetricsCollector {
     conversationId: ConversationId,
     options?: { forBackfill?: boolean; forceFull?: boolean },
   ): Promise<number> {
-    if (!this.#harness || !this.#storage) return 0;
+    if (!this.#session || !this.#storage) return 0;
     const ctx = BACKGROUND_CONTEXT;
     const existingState = options?.forceFull ? undefined : this.#convState.get(conversationId);
     const workspaceVersion = this.#workspaceVersion;
@@ -1330,7 +1380,7 @@ export class MetricsCollector {
       wsInfo ? Promise.resolve(wsInfo) : this.#resolveConversationWorkspace(conversationId),
       this.#scanOwnEntriesAfter(conversationId, prefix?.through ?? afterEntryId, ctx),
       this.#scanRunSubmissionsAfter(conversationId, afterSubId, ctx),
-      this.#harness.snapshot(LiveDoc, conversationId, ctx),
+      this.#session.snapshot(LiveDoc, conversationId, ctx),
     ]);
     wsInfo = resolvedWsInfo;
 

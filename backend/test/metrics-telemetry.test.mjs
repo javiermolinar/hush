@@ -565,10 +565,7 @@ test("idempotent history.sqlite backfill and fault-tolerant writes when metrics.
     telemetry: collector.telemetry,
     settings: { compaction: { enabled: false }, retry: { enabled: false } },
   }, context);
-  t.after(async () => {
-    await harness.close(context);
-    await collector.close();
-  });
+  t.after(() => harness.close(context));
   collector.attach(harness, storage, { runBackfill: true });
   await collector.flush();
 
@@ -601,6 +598,8 @@ test("idempotent history.sqlite backfill and fault-tolerant writes when metrics.
   assert.equal(liveRes.status, "done");
   await collector.flush();
   assert.ok(errors.includes("metrics_write_failed"), "expected safe error report when metrics DB is closed");
+  // The run still succeeds, but shutdown must not report a complete drain.
+  await assert.rejects(collector.close(), { code: "ERR_INVALID_STATE" });
 });
 
 test("startBackend wires MetricsCollector into Harness.open and writes metrics.sqlite in --data-dir", async t => {
@@ -630,8 +629,22 @@ test("startBackend wires MetricsCollector into Harness.open and writes metrics.s
   t.after(async () => { if (!closed) await app.close(); });
 
   const sub = await app.root.submit({ type: "input", requestId: "smoke-1", content: "hello metrics" }, context);
-  assert.equal((await sub.wait(context)).status, "done");
-  await app.metrics?.flush();
+  const result = await sub.wait(context);
+  assert.equal(result.status, "done");
+  await app.metrics.flush();
+  // Force a final linked timing after Pi seals admission but before close
+  // returns. The collector must still be able to read the agent and run.
+  const closeHarness = app.harness.close.bind(app.harness);
+  app.harness.close = async ctx => {
+    const closing = closeHarness(ctx);
+    await app.metrics.telemetry.startSpan({ name: "pi.durable.phase", attributes: {
+      "conversation.id": app.root.id, attempt: 7,
+    } }, async phase => {
+      await phase.startSpan({ name: "pi.ai.request" }, async span => span.addEvent("pi.ai.first_chunk"));
+      phase.addEvent("pi.durable.entry", { "entry.id": result.answer, "entry.kind": "pi.assistant" });
+    });
+    await closing;
+  };
   await app.close();
   closed = true;
 
@@ -651,6 +664,7 @@ test("startBackend wires MetricsCollector into Harness.open and writes metrics.s
     assert.equal(runs[0].workspaceName, "work");
     const gens = manifestStore.queryGenerations();
     assert.equal(gens.length, 1);
+    assert.equal(gens[0].attempt, 7);
     assert.ok(gens[0].ttftMs !== null && gens[0].ttftMs >= 0);
     assert.ok(gens[0].durationMs !== null && gens[0].durationMs >= gens[0].ttftMs);
     assert.ok(metricsName === "metrics.sqlite");

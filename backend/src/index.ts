@@ -167,8 +167,7 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
       () => workspaceFiles?.close(),
       () => threadDirectory?.close(),
       () => stopSubagentWatch?.(),
-      () => metrics?.flush(),
-      () => h?.close(context),
+      () => h && metrics ? metrics.closeHarness(h) : h?.close(context),
       () => mcp?.close(),
       () => metrics?.close(),
       () => codemode?.sandbox.close(),
@@ -417,7 +416,7 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
     const settings = { ...hushSettings, extensions: base,
       ...(config.faux ? { retry: { enabled: false }, compaction: { enabled: false }, progress: { outputIntervalMs: 10 } } : {}),
     };
-    const harness = h = await Harness.open(store, {
+    const harness = h = await Harness.open(metrics?.retainHistory(store) ?? store, {
       models: runtime, registry, settings, readOnly: !!modelIssue,
       telemetry: metrics?.telemetry,
       env: async ({ cwd, conversationId, read }, ctx) => {
