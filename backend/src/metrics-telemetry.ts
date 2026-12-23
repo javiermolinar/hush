@@ -84,6 +84,8 @@ type ActivePrefix = {
   start: EntryId;
   through: EntryId;
   failureVersion: number;
+  entryRetries: number;
+  entryRateLimitRetries: number;
   promptChars: number;
   hasImages: boolean;
   userStartedAt?: number;
@@ -1429,8 +1431,8 @@ export class MetricsCollector {
         costIsBilled = false,
       }: Partial<ActivePrefix> = prefix ?? {};
       let stable = true;
-      let entryRetries = 0;
-      let entryRateLimitRetries = 0;
+      let entryRetries = prefix?.entryRetries ?? 0;
+      let entryRateLimitRetries = prefix?.entryRateLimitRetries ?? 0;
       let aborted = sub.status === "unanswered" && sub.reason === "aborted";
       const taskIds = new Set<number>();
       let lastAssistantIdx = -1;
@@ -1494,9 +1496,9 @@ export class MetricsCollector {
 
         const saved = this.#entryTimings.get(entry.id);
         const timing = saved?.request;
-        // A missing or queued timing can still change the generation. Error
-        // classification depends on the position of the last assistant.
-        if (!saved?.written || isErrorAttempt || aborted) stable = false;
+        // A trailing error can become a retry. Once a later assistant has
+        // committed, its classification is stable along with its timing.
+        if (!saved?.written || (isErrorAttempt && entryIdx === lastAssistantIdx) || aborted) stable = false;
         const gStartedAt = timing?.startedAt ?? entryTimestamp(entry) ?? userStartedAt ?? Date.now();
         const gDurationMs = timing?.durationMs ?? null;
         const gTtftMs = timing?.ttftMs ?? null;
@@ -1567,7 +1569,7 @@ export class MetricsCollector {
           submission: active.id, start: active.entry, through, failureVersion: this.#failureVersion,
           promptChars, hasImages, userStartedAt, firstGenStartedAt, lastGenEndedAt,
           sumGenDurationMs, contextTokensStart, provider, modelId, thinkingLevel,
-          turnRounds, toolCalls, toolErrors, compactions,
+          turnRounds, toolCalls, toolErrors, compactions, entryRetries, entryRateLimitRetries,
           inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, cacheWrite1hTokens,
           reasoningTokens, totalTokens, costInputUsd, costOutputUsd, costCacheReadUsd,
           costCacheWriteUsd, costUsd, costIsBilled,

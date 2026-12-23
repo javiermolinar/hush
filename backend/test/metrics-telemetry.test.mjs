@@ -802,17 +802,29 @@ test("incremental per-turn projection avoids full-history rescans and backfill s
   closedAll = true;
 });
 
-test("active turn projects a bounded tail and reconciles all rows at settlement", async t => {
+test("active turn projects a bounded tail and reconciles all rows at settlement", t => checkActiveTurn(t, false));
+test("active turn projects a bounded tail after a 429 retry", t => checkActiveTurn(t, true));
+
+async function checkActiveTurn(t, retry) {
   const rounds = 24;
   const store = await openMetricsStore({ path: ":memory:", storeId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
   const errors = [];
   const collector = new MetricsCollector({ store, onError: label => errors.push(label) });
   t.after(() => collector.close());
   const models = createModels();
-  models.setProvider(scriptedProvider("tail", [{ id: "test" }], ({ index }) => index < rounds ? {
-    stopReason: "toolUse",
-    content: [{ type: "toolCall", id: `call-${index}`, name: "probe", arguments: {} }],
-  } : { text: "done" }));
+  let midway;
+  models.setProvider(scriptedProvider("tail", [{ id: "test" }], async ({ index }) => {
+    if (retry && index === 0) return { stopReason: "error", errorMessage: "429 Too Many Requests" };
+    const round = index - Number(retry);
+    if (round === rounds / 2) {
+      await collector.flush({ strict: true });
+      midway = { run: store.queryRuns()[0], rows: store.queryGenerations() };
+    }
+    return round < rounds ? {
+      stopReason: "toolUse",
+      content: [{ type: "toolCall", id: `call-${index}`, name: "probe", arguments: {} }],
+    } : { text: "done" };
+  }));
   const extension = defineExtension({
     name: "probe-ext",
     tools: [defineTool({
@@ -826,7 +838,7 @@ test("active turn projects a bounded tail and reconciles all rows at settlement"
   const storage = new MemoryStorage();
   const harness = await Harness.open(storage, {
     models, registry, telemetry: collector.telemetry,
-    settings: { compaction: { enabled: false }, retry: { enabled: false } },
+    settings: { compaction: { enabled: false }, retry: { enabled: retry, maxRetries: 2, baseDelayMs: 10, maxAgentDelayMs: 50 } },
   }, context);
   t.after(() => harness.close(context));
   let read = 0, upserts = 0;
@@ -853,20 +865,30 @@ test("active turn projects a bounded tail and reconciles all rows at settlement"
   for (let i = 0; i < 100; i++) {
     await delay(1);
     await collector.flush();
-    if (store.queryGenerations().filter(g => g.durationMs !== null).length === rounds + 1) break;
+    if (store.queryGenerations().filter(g => g.entryId !== null && g.durationMs !== null).length === rounds + 1) break;
   }
   assert.deepEqual(errors, []);
+  assert.equal(midway.run.settlement, null);
+  assert.equal(midway.run.turnRounds, rounds / 2);
+  assert.equal(midway.run.toolCalls, rounds / 2);
+  assert.equal(midway.run.inputTokens, rounds / 2 * 200);
+  assert.equal(midway.run.retries, Number(retry));
+  assert.equal(midway.run.rateLimitRetries, Number(retry));
+  assert.equal(midway.rows.length, rounds / 2 + Number(retry));
+  assert.ok(midway.rows.every(g => g.runId === midway.run.runId && g.durationMs !== null));
   const [run] = store.queryRuns();
+  assert.equal(run.retries, Number(retry));
+  assert.equal(run.rateLimitRetries, Number(retry));
   assert.equal(run.settlement, "done");
   assert.equal(run.toolCalls, rounds);
   assert.equal(run.turnRounds, rounds + 1);
   assert.equal(run.inputTokens, (rounds + 1) * 200);
   const rows = store.queryGenerations();
-  assert.equal(rows.length, rounds + 1);
+  assert.equal(rows.length, rounds + 1 + Number(retry));
   assert.ok(rows.every(g => g.runId === run.runId && g.durationMs !== null));
   assert.ok(upserts <= 8 * rounds, `generation writes: ${upserts}`);
   assert.ok(read <= 20 * rounds, `scanned entries: ${read}`);
-});
+}
 
 function barrierFixture(t) {
   const events = [];
