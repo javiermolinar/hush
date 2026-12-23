@@ -958,3 +958,46 @@ test("a failed source update leaves the rest of the batch available to flush", a
   await collector.flush();
   assert.deepEqual(attempts, [1, 1, 2]);
 });
+
+test("an AgentDoc change during the first child scan cannot orphan workspace invalidation", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "hush-workspace-race-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const other = join(dir, "other");
+  await mkdir(other);
+  let cwd = dir;
+  const store = await openMetricsStore({ path: ":memory:", storeId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+  const collector = new MetricsCollector({ store });
+  t.after(() => collector.close());
+  const reading = Promise.withResolvers(), resume = Promise.withResolvers();
+  let publish;
+  collector.attach({
+    observeCommits(observer) { publish = observer.advance; return { detach() {} }; },
+    async snapshot(token, id) {
+      if (id !== 1 || token.definition.kind !== "pi.agent") return {};
+      const agent = { cwd };
+      reading.resolve();
+      await resume.promise;
+      return agent;
+    },
+  }, {
+    async conversation(id) { return id === 2 ? { id, owner: { conversationId: 1 } } : { id }; },
+    async scanEntries({ conversationId }) {
+      return { items: conversationId === 2 ? [{ id: 4, conversationId, kind: "pi.user", model: [] }] : [] };
+    },
+    async scanSubmissions({ conversationId }) {
+      return { items: conversationId === 2 ? [{ id: 3, conversationId, type: "input", entry: 4, status: "placed" }] : [] };
+    },
+  }, { runBackfill: false });
+  const changed = conversationId => publish({ changes: [{ type: "document", kind: "change",
+    record: { kind: "pi.agent" }, conversationId, value: {} }] });
+  changed(2);
+  await reading.promise;
+  changed(9); // unrelated publication while the child is resolving its root
+  resume.resolve();
+  await collector.flush({ strict: true });
+  assert.equal(store.getRun("sub:3").workspaceKey, await workspaceIdentity(dir, new AbortController().signal));
+  cwd = other;
+  changed(1); // no subsequent child activity
+  await collector.flush({ strict: true });
+  assert.equal(store.getRun("sub:3").workspaceKey, await workspaceIdentity(other, new AbortController().signal));
+});

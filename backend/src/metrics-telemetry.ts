@@ -1735,8 +1735,15 @@ export class MetricsCollector {
       }
     }
 
-    if (hasUnsettled) this.#unsettledConversations.add(conversationId);
-    else this.#unsettledConversations.delete(conversationId);
+    if (hasUnsettled) {
+      this.#unsettledConversations.add(conversationId);
+      // A concurrent AgentDoc publication may have missed this child before
+      // its ancestry was cached. Join that publication's pending drain so we
+      // resolve the current root and remain discoverable on later changes.
+      if (workspaceVersion !== this.#workspaceVersion) this.#pendingConversations.add(conversationId);
+    } else {
+      this.#unsettledConversations.delete(conversationId);
+    }
 
     setBounded(this.#convState, conversationId, {
       settledSubmissionId: nextSettledSubId,
