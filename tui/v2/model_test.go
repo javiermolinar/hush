@@ -975,6 +975,9 @@ func TestFooterBarAndHeaderDeduplication(t *testing.T) {
 				if !strings.Contains(headerLine, "ctx") {
 					t.Errorf("header in wide mode should include ctx, got %q", headerLine)
 				}
+				if strings.Contains(composerLines[tc.h-4], "ctx") {
+					t.Errorf("wide status line must not duplicate ctx, got %q", composerLines[tc.h-4])
+				}
 				lowerHeader := strings.ToLower(headerLine)
 				if strings.Contains(lowerHeader, "tab") || strings.Contains(lowerHeader, "rail") {
 					t.Errorf("wide header must not contain tab/rail hint, got %q", headerLine)
@@ -986,11 +989,11 @@ func TestFooterBarAndHeaderDeduplication(t *testing.T) {
 				if !strings.Contains(headerLine, "HUSH") || !strings.Contains(headerLine, "ctx") {
 					t.Errorf("narrow header should show HUSH + ctx, got %q", headerLine)
 				}
-				if !strings.Contains(composerLines[tc.h-4], "ctx 31%") {
-					t.Errorf("narrow status line should include ctx, got %q", composerLines[tc.h-4])
+				if strings.Contains(composerLines[tc.h-4], "ctx") {
+					t.Errorf("narrow status line must not duplicate ctx, got %q", composerLines[tc.h-4])
 				}
 			case LayoutTiny:
-				if strings.Contains(headerLine, "tab") {
+				if strings.Contains(headerLine, "tab") || strings.Contains(headerLine, "ctx") {
 					t.Errorf("tiny header should show breadcrumb + counts only, got %q", headerLine)
 				}
 				if !strings.Contains(composerLines[tc.h-4], "ctx 31%") {

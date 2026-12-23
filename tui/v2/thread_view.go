@@ -2924,7 +2924,10 @@ func (tv *ThreadViewModel) renderStatusRule(store *Store, pal *theme.Palette, no
 		}
 		stagedSig = strings.Join(labels, "\x00")
 	}
-	ctx := store.ContextUsage()
+	var ctx ContextMeter
+	if layout == LayoutTiny {
+		ctx = store.ContextUsage()
+	}
 	diffFiles, diffAdded, diffRemoved := store.DiffLineTotals()
 	queuedCount := store.ActiveQueuedCount()
 	spinFrame := 0
@@ -3052,7 +3055,7 @@ func (tv *ThreadViewModel) renderStatusRule(store *Store, pal *theme.Palette, no
 	}
 
 	var anchorSegs []barSegment
-	if layout != LayoutWide && sk.ctxKnown {
+	if layout == LayoutTiny && sk.ctxKnown {
 		prefix := ""
 		if sk.ctxEst {
 			prefix = "~"
