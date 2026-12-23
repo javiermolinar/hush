@@ -151,14 +151,15 @@ export class MetricsQueryService implements MetricsHost {
     if (!this.#flush) return;
     const wait = new AbortController();
     try {
-      await Promise.race([
-        this.#flush().catch(() => {}),
-        delay(FLUSH_WAIT_MS, undefined, { signal: AbortSignal.any([signal, wait.signal]) }).catch(() => {}),
+      const ready = await Promise.race([
+        this.#flush().then(() => true, () => false),
+        delay(FLUSH_WAIT_MS, false, { signal: AbortSignal.any([signal, wait.signal]) }).catch(() => false),
       ]);
+      signal.throwIfAborted();
+      if (!ready) throw new WireError("internal");
     } finally {
       wait.abort();
     }
-    signal.throwIfAborted();
   }
 
   async #resolveWorkspace(workspace: string | undefined, signal: AbortSignal): Promise<{ matched: boolean; workspaceKey?: string }> {

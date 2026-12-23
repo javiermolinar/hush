@@ -652,3 +652,15 @@ test("startBackend wires metrics:1 on persistent store and omits it in ephemeral
   assert.equal(denied.ok, false);
   assert.equal(denied.error.code, "unsupported_capability");
 });
+
+test("metrics queries never read past a failed or timed-out fence", async () => {
+  let reads = 0;
+  for (const flush of [async () => { throw Error("failed"); }, () => new Promise(() => {})]) {
+    const service = new MetricsQueryService({
+      store: { queryRuns() { reads++; return []; }, queryGenerations() { reads++; return []; } },
+      flush, defaultCwd: ".",
+    });
+    await assert.rejects(service.summary({}, new AbortController().signal), { code: "internal" });
+  }
+  assert.equal(reads, 0);
+});

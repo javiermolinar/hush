@@ -386,12 +386,12 @@ export class MetricsCollector {
     return this.#enqueue(() => this.#runBackfill());
   }
 
-  flush(): Promise<void> {
+  flush(options?: { strict?: boolean }): Promise<void> {
     // Timing jobs ahead of this fence may dirty another conversation. They
     // publish the IDs before returning, so drain those IDs here rather than
     // waiting for a later drain behind unrelated work. Projection itself
     // never enqueues follow-up writes.
-    return this.#enqueue(() => this.#drainDirtyConversations());
+    return this.#enqueue(() => this.#drainDirtyConversations(), options?.strict);
   }
 
   close(): Promise<void> {
@@ -798,7 +798,7 @@ export class MetricsCollector {
     });
   }
 
-  #enqueue(work: () => Promise<void>): Promise<void> {
+  #enqueue(work: () => Promise<void>, strict = false): Promise<void> {
     const run = this.#queue.then(async () => {
       if (this.#closed) return;
       try {
@@ -806,6 +806,7 @@ export class MetricsCollector {
       } catch (error) {
         if (this.#life.signal.aborted || this.#closed) return;
         this.#onError("metrics_write_failed", error);
+        if (strict) throw error;
       }
     });
     this.#queue = run.then(() => undefined, () => undefined);

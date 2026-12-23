@@ -492,7 +492,7 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
     const settingsHost = config.dataDir && useStoredDefaults
       ? new StandaloneSettingsHost(config.agentDir, runtime, localSettings, settings => { localSettings = settings; }) : undefined;
     const metricsQuery = metricsStore && metrics
-      ? new MetricsQueryService({ store: metricsStore, defaultCwd: config.cwd, harness: () => h, flush: () => metrics!.flush() })
+      ? new MetricsQueryService({ store: metricsStore, defaultCwd: config.cwd, harness: () => h, flush: () => metrics!.flush({ strict: true }) })
       : undefined;
     server = createCoreServer(harness, { host, onConnections: check, readOnlyReason, capabilities: { intro, threadDirectory, images,
       schedules: modelIssue ? undefined : schedules, checkpoints: modelIssue ? undefined : checkpoints,
