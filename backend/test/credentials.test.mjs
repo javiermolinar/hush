@@ -1,15 +1,51 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
-import { once } from "node:events";
+import childProcess, { execFile, spawn } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { dial } from "../../server/test/client.mjs";
+import { hushCredentialStore } from "../../dist/backend/src/credentials.js";
 import { WorkspaceTrust } from "../../dist/backend/src/workspace-trust.js";
 
 const bundle = fileURLToPath(new URL("../../dist/hush-backend.mjs", import.meta.url));
+
+test("a keyring timeout after the header discards the incomplete response pipe", async t => {
+  const previous = process.env.HUSH_KEYRING_HELPER;
+  process.env.HUSH_KEYRING_HELPER = "/fixture/hush";
+  t.after(() => {
+    if (previous === undefined) delete process.env.HUSH_KEYRING_HELPER;
+    else process.env.HUSH_KEYRING_HELPER = previous;
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const { credentials } = await hushCredentialStore(process.cwd());
+  const children = [];
+  const channel = () => Object.assign(new EventEmitter(), { unref() {} });
+  t.mock.method(childProcess, "spawn", () => {
+    const child = Object.assign(channel(), {
+      stdin: Object.assign(channel(), { write() {} }), stdout: channel(), kill: t.mock.fn(),
+    });
+    children.push(child);
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const first = credentials.read("openai-codex");
+  children[0].stdout.emit("data", Buffer.from([0, 0, 0, 0, 7]));
+  t.mock.timers.tick(4000);
+  await assert.rejects(first, /locked or unavailable/);
+  assert.equal(children[0].kill.mock.callCount(), 1);
+
+  const next = credentials.read("openai-codex");
+  assert.equal(children.length, 2);
+  children[0].stdout.emit("data", Buffer.from('{"a":1}'));
+  children[1].stdout.emit("data", Buffer.alloc(5));
+  assert.equal(await next, undefined);
+});
 
 test("keyring unavailable fails closed for OAuth and never reads or creates plaintext auth.json", { timeout: 60_000 }, async t => {
   const root = await mkdtemp("/tmp/hkr-missing-");

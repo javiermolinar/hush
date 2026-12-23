@@ -121,7 +121,8 @@ function readPipe(path: string, env: NodeJS.ProcessEnv) {
           pending = undefined;
           clearTimeout(timer);
           signal?.removeEventListener("abort", abort);
-          if (retry || signal?.aborted || ++count >= 128 || !data) stop();
+          // A late body must never be parsed as the next request's header.
+          if (retry || signal?.aborted || !data || used !== header.length + data.length || ++count >= 128) stop();
           else idle = setTimeout(stop, 30000).unref();
           if (signal?.aborted || error) reject(signal?.aborted ? signal.reason : error);
           else resolve(retry ? undefined : data!.toString("utf8"));
