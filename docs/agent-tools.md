@@ -283,7 +283,7 @@ and restart to disable it. The installable Hush binary includes QuickJS.
 A raw async JavaScript body can batch calls to `tools.inspect_file({path})`
 and filter the results before they reach the model. Use a physical cwd
 (`pwd -P`). Paths are relative to it with no traversal or links; files must be
-regular, single-link UTF-8 text up to 32 KiB. Linux uses `/proc/self/fd` to
+regular, single-link UTF-8 text up to 256 KiB. Linux uses `/proc/self/fd` to
 verify the open file. The script has no shell, network, write or model bridge;
 ordinary direct tools remain separate.
 
@@ -293,7 +293,7 @@ return files.map(file => file.split("\n").find(line => line.startsWith("REVIEW_K
 ```
 
 Limits are 32 KiB of source, 16 calls, 10 seconds including tool time, and
-about 1,500 output tokens (also capped at 16 KiB and 500 lines). A first line
+about 10,000 output tokens (also capped at 48 KiB and 2,000 lines). A first line
 such as `// @options: {"timeout_ms": 2000, "max_output_tokens": 500}` lowers
 those limits. No spill files or image output. Durable can replay an interrupted
 script within its original deadline if Codemode is still enabled. Committed

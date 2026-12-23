@@ -119,7 +119,8 @@ test("Codemode only inspects bounded, regular workspace text files", { timeout: 
   const outside = join(root, "outside"), sentinel = "outside-not-for-codemode";
   await mkdir(outside);
   await Promise.all([save(join(outside, "secret"), sentinel), save(join(cwd, "valid"), "safe"),
-    save(join(cwd, "too-big"), "a".repeat(32 * 1024 + 1)), save(join(cwd, "binary"), Buffer.from([0xff, 0, 0xcf]))]);
+    save(join(cwd, "large"), "b".repeat(64 * 1024)),
+    save(join(cwd, "too-big"), "a".repeat(256 * 1024 + 1)), save(join(cwd, "binary"), Buffer.from([0xff, 0, 0xcf]))]);
   await Promise.all([symlink(outside, join(cwd, "link-dir")), symlink(join(outside, "secret"), join(cwd, "link-file")),
     symlink(join(cwd, "valid"), join(cwd, "link-inside")), link(join(outside, "secret"), join(cwd, "hard-link"))]);
   execFileSync("mkfifo", [join(cwd, "fifo")]);
@@ -141,13 +142,17 @@ test("Codemode only inspects bounded, regular workspace text files", { timeout: 
   assert.equal(attempted.isError, true);
   const paths = ["../outside/secret", join(outside, "secret"), "link-dir/secret", "link-file", "link-inside", "hard-link",
     "too-big", "binary", "fifo", ".", "missing"];
-  // Keep the batch under the host's call ceiling, including the permitted file.
+  // Keep the batch under the host's call ceiling, including the permitted files.
   const inspected = await script(wire, id, `
-    const outcomes = await Promise.allSettled(${JSON.stringify([...paths, "valid"])}.map(path => tools.inspect_file({path})));
-    return outcomes.map(outcome => outcome.status === 'fulfilled' ? outcome.value : 'denied').join(',');`, "bounded");
+    const outcomes = await Promise.allSettled(${JSON.stringify([...paths, "valid", "large"])}.map(path => tools.inspect_file({path})));
+    return outcomes.map((outcome, i) => outcome.status === 'fulfilled'
+      ? (i === outcomes.length - 1 ? String(outcome.value.length) : outcome.value) : 'denied').join(',');`, "bounded");
   assert.equal(inspected.isError, false, inspected.text);
-  assert.match(inspected.text, new RegExp("denied,".repeat(paths.length) + "safe"));
+  assert.match(inspected.text, new RegExp("denied,".repeat(paths.length) + "safe,65536"));
   assert.doesNotMatch(inspected.text, new RegExp(sentinel));
+  const tooBig = await script(wire, id, `return await tools.inspect_file({path: 'too-big'});`, "too-big-error");
+  assert.equal(tooBig.isError, true);
+  assert.match(tooBig.text, /at most 256 KiB/);
   // The inspection root is the thread cwd, not the backend's startup cwd.
   await mkdir(join(cwd, "sub"));
   await trust.change(join(cwd, "sub"), "grant", AbortSignal.timeout(5000));
@@ -168,10 +173,14 @@ test("Codemode caps output and wall time, cancels spinning code, and admits the 
   await save(join(cwd, "before-spin.txt"), "the worker started");
   const { wire } = await boot();
   const id = await thread(wire);
+  const medium = await script(wire, id, `return 'x'.repeat(16000);`, "medium-output");
+  assert.equal(medium.isError, false, medium.text);
+  assert.doesNotMatch(medium.text, /truncated output/);
+  assert.ok(medium.text.includes("x".repeat(16000)));
   const excess = await script(wire, id, `// @options: {"max_output_tokens": 99999999}\nreturn 'ä'.repeat(100000);`, "output");
   assert.equal(excess.isError, false, excess.text);
   assert.match(excess.text, /truncated output/);
-  assert.ok(Buffer.byteLength(excess.text) < 16 * 1024);
+  assert.ok(Buffer.byteLength(excess.text) <= 48 * 1024 + 512);
   assert.doesNotMatch(excess.text, /\[Full output:|pi-codemode-/);
   const image = await script(wire, id, `image('data:image/png;base64,iVBORw0KGgo='); return 'text only';`, "no-images");
   assert.equal(image.isError, false, image.text);
@@ -293,4 +302,23 @@ test("workspaceCodemode retries lazy worker and WASM loading after a transient r
   await sandbox.execute("return 1;", { timeoutMs: 1000 });
   assert.equal(attempts, 2);
   await sandbox.close();
+});
+
+test("codemode prompt section exposes inspect_file declaration only when codemode is offered", async () => {
+  const { workspaceCodemode } = await import("../../dist/backend/src/codemode.js");
+  const { extension, sandbox } = workspaceCodemode(undefined);
+  try {
+    const [section] = extension.sections ?? [];
+    assert.ok(section, "codemode extension registers a prompt section");
+    const [codemodeTool, inspectFileTool] = extension.tools ?? [];
+    const active = section.render({ agent: { tools: [codemodeTool], callable: [inspectFileTool], extensions: [extension] } });
+    assert.equal(typeof active, "string");
+    assert.match(active, /### `inspect_file`/);
+    assert.match(active, /up to 256 KiB/);
+    assert.match(active, /inspect_file\(args:\s*\{[\s\S]*path:\s*string;[\s\S]*\}\):\s*Promise<string>/);
+    const inactive = section.render({ agent: { tools: [], callable: [inspectFileTool], extensions: [extension] } });
+    assert.equal(inactive, undefined);
+  } finally {
+    await sandbox.close();
+  }
 });

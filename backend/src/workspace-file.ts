@@ -10,7 +10,11 @@ const linuxOPath = 0o10000000; // Linux open(2): inspect an inode without openin
 const darwinNoFollowAny = 0x20000000; // Darwin sys/fcntl.h: reject symlinks in *all* components.
 const nativePath = promisify(realpath.native);
 
-export const workspaceFileError = "Expected a readable, single-link regular UTF-8 file of at most 32 KiB inside the thread's working directory (no symlinks).";
+export function workspaceFileErrorFor(limitBytes: number) {
+  return `Expected a readable, single-link regular UTF-8 file of at most ${Math.floor(limitBytes / 1024)} KiB inside the thread's working directory (no symlinks).`;
+}
+
+export const workspaceFileError = workspaceFileErrorFor(maxFileBytes);
 
 async function openInspection(path: string, limit: number, signal?: AbortSignal): Promise<FileHandle> {
   if (process.platform === "linux") {

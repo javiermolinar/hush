@@ -144,6 +144,7 @@ test("a real Codemode script can inspect only its worker's admitted files", { ti
     return child.id;
   }, ctx), ctx);
   assert.equal((await (await child.submit({ type: "input", content: "Inspect the assigned text" }, ctx)).wait(ctx)).status, "done");
+  assert.match(provider.requests[0].prompt, /### `inspect_file`[\s\S]*Promise<string>/);
   const results = provider.requests.flatMap(r => r.results);
   assert.equal(results.length, 1);
   assert.match(results[0].content, /allowed fixture text.*rejected/s);

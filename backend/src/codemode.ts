@@ -1,4 +1,4 @@
-import { inspectWorkspaceText, workspaceFileError } from "./workspace-file.js";
+import { readScopedText, workspaceFileErrorFor } from "./workspace-file.js";
 import { LocalEnvironment } from "./resources.js";
 import { CodemodeSandbox, type CodemodeRunOptions } from "@earendil-works/pi-codemode";
 import { parseCodemodeSource } from "@earendil-works/pi-codemode/source";
@@ -8,14 +8,19 @@ import { CODEMODE_TOOL_NAME, createCodemodeExtension, type CodemodeToolInput } f
 import type { WasmAssets } from "./wasm-assets.js";
 
 const maxScriptBytes = 32 * 1024;
-const maxOutputTokens = 1500; // Pi's estimate, backed by the byte limit below.
+const maxInspectBytes = 256 * 1024;
+const maxOutputTokens = 10_000; // Pi's estimate, backed by the byte limit below.
+const maxOutputBytes = 48 * 1024;
+const maxOutputLines = 2000;
 const maxTimeMs = 10_000;
 const maxCalls = 16;
 const maxWorkers = 4;
+const inspectDeclarationBudget = 256;
+const inspectFileError = workspaceFileErrorFor(maxInspectBytes);
 
 const inspectFile = defineTool({
   name: "inspect_file",
-  description: "Read a workspace-relative UTF-8 file (up to 32 KiB, no links).",
+  description: `Read a workspace-relative UTF-8 file (up to ${maxInspectBytes / 1024} KiB, no links).`,
   callers: ["tools"],
   replay: "safe",
   parameters: {
@@ -28,13 +33,13 @@ const inspectFile = defineTool({
       // General tool trust resolves aliases, but Codemode still requires a
       // physical cwd as well as a no-link path within it.
       const env = api.env;
-      if (!(env instanceof LocalEnvironment) || env.requestedCwd !== env.cwd) throw new Error(workspaceFileError);
-      const text = await inspectWorkspaceText(env.cwd, path, ctx.abortSignal);
+      if (!(env instanceof LocalEnvironment) || env.requestedCwd !== env.cwd) throw new Error(inspectFileError);
+      const { text } = await readScopedText(env.cwd, path, maxInspectBytes, ctx.abortSignal);
       return { output: [], structuredOutput: text };
     } catch {
       ctx.abortSignal?.throwIfAborted();
       // Do not expose host paths or platform filesystem error messages.
-      return { output: [{ type: "text", text: workspaceFileError }], isError: true };
+      return { output: [{ type: "text", text: inspectFileError }], isError: true };
     }
   },
 });
@@ -91,16 +96,16 @@ export function workspaceCodemode(assets: WasmAssets | undefined) {
       return () => { workers--; };
     },
   });
-  const upstream = createCodemodeExtension({ sandbox, models: false });
+  const upstream = createCodemodeExtension({ sandbox, models: false, inlineBudget: inspectDeclarationBudget });
   const tool = upstream.tools?.find(tool => tool.name === CODEMODE_TOOL_NAME);
   if (!tool) throw new Error("Durable did not register Codemode");
   const boundedCodemode: ToolRegistration = {
     ...tool,
     description: "Read several workspace files in one script and return only the excerpts you need; for one file, use read. " +
-      "Raw async JavaScript body, no fences; batch reads with Promise.all. " +
-      `Only tools.inspect_file({ path }) is callable (max ${maxCalls} calls). Lower limits with a first line ` +
+      "Raw async JavaScript body, no fences; batch reads with Promise.all or Promise.allSettled. " +
+      `Only tools.inspect_file({ path }) is callable (returns string, up to ${maxInspectBytes / 1024} KiB per file, max ${maxCalls} calls). Lower limits with a first line ` +
       `// @options: {\"max_output_tokens\": ${maxOutputTokens}, \"timeout_ms\": ${maxTimeMs}}.`,
-    outputLimits: { maxBytes: 16 * 1024, maxLines: 500 },
+    outputLimits: { maxBytes: maxOutputBytes, maxLines: maxOutputLines },
     async execute(args, api, ctx) {
       const { code: source } = args as CodemodeToolInput;
       if (Buffer.byteLength(source) > maxScriptBytes)
@@ -123,7 +128,9 @@ export function workspaceCodemode(assets: WasmAssets | undefined) {
     ...upstream,
     tools: [boundedCodemode, inspectFile],
     sections: upstream.sections?.map(section => ({ ...section, render: (input, ctx) =>
-      section.render({ ...input, agent: scriptAgent(input.agent) }, ctx),
+      input.agent.tools.some(t => t.name === CODEMODE_TOOL_NAME)
+        ? section.render({ ...input, agent: scriptAgent(input.agent) }, ctx)
+        : undefined,
     })),
   };
   return { sandbox, extension, toolName: CODEMODE_TOOL_NAME };
