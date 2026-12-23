@@ -1026,17 +1026,16 @@ export class MetricsCollector {
   async #drainDirtyConversations(): Promise<void> {
     if (!this.#harness || !this.#storage) return;
     if (!this.#pendingConversations.size && !this.#pendingSourceUpdates.size) return;
-    if (this.#pendingSourceUpdates.size > 0) {
-      const updates = [...this.#pendingSourceUpdates];
-      this.#pendingSourceUpdates.clear();
-      for (const [subId, { source, threadId }] of updates) {
-        const updated = this.#store.updateRunSourceBySubmission(subId, source);
-        if (!updated && threadId !== undefined && !this.#store.hasRunWithSource(subId, source)) {
-          // Steered submission collapsed into an earlier bucket; force re-projection.
-          this.#forceFullReproject.add(threadId);
-          this.#pendingConversations.add(threadId);
-        }
+    // Consume each update only after SQLite acknowledges it. On failure the
+    // next drain must still see this submission and the rest of the batch.
+    for (const [subId, { source, threadId }] of this.#pendingSourceUpdates) {
+      const updated = this.#store.updateRunSourceBySubmission(subId, source);
+      if (!updated && threadId !== undefined && !this.#store.hasRunWithSource(subId, source)) {
+        // Steered submission collapsed into an earlier bucket; force re-projection.
+        this.#forceFullReproject.add(threadId);
+        this.#pendingConversations.add(threadId);
       }
+      this.#pendingSourceUpdates.delete(subId);
     }
     const batch = [...this.#pendingConversations];
     this.#pendingConversations.clear();

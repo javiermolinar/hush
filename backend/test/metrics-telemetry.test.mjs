@@ -938,3 +938,23 @@ test("flush does not follow a later blocked telemetry job", async t => {
   await collector.flush();
   assert.deepEqual(events, ["run", "standalone"]);
 });
+
+test("a failed source update leaves the rest of the batch available to flush", async t => {
+  const attempts = [];
+  const collector = new MetricsCollector({ store: {
+    getMeta() { return { backfillWatermark: 0 }; },
+    updateRunSourceBySubmission(id) {
+      attempts.push(id);
+      if (attempts.length === 1) throw Error("injected");
+      return true;
+    },
+    close() {},
+  } });
+  t.after(() => collector.close());
+  let publish;
+  collector.attach({ observeCommits(observer) { publish = observer.advance; return { detach() {} }; } }, {}, { runBackfill: false });
+  publish({ changes: [{ type: "document", kind: "change", record: { kind: "hush.plan-run-log" },
+    value: { runs: [{ submissionId: "1" }, { submissionId: "2" }] } }] });
+  await collector.flush();
+  assert.deepEqual(attempts, [1, 1, 2]);
+});
