@@ -1023,3 +1023,46 @@ test("an AgentDoc change during the first child scan cannot orphan workspace inv
   await collector.flush({ strict: true });
   assert.equal(store.getRun("sub:3").workspaceKey, await workspaceIdentity(other, new AbortController().signal));
 });
+
+test("timing changes invalidate the projected conversation, not all older active turns", async t => {
+  const store = await openMetricsStore({ path: ":memory:", storeId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+  const collector = new MetricsCollector({ store });
+  t.after(() => collector.close());
+  const scans = new Map();
+  collector.attach({
+    observeCommits() { return { detach() {} }; },
+    async snapshot() { return {}; },
+  }, {
+    async conversation(id) { return { id }; },
+    async scanSubmissions({ conversationId }) {
+      return { items: [{ id: conversationId + 2, conversationId, entry: conversationId + 4, type: "input", status: "placed" }] };
+    },
+    async scanEntries({ conversationId, minEntryId = 0 }) {
+      scans.set(conversationId, minEntryId);
+      const user = { id: conversationId + 4, conversationId, kind: "pi.user", model: [] };
+      const assistant = id => ({ id, conversationId, kind: "pi.assistant", model: [
+        { role: "assistant", provider: "test", model: "test", stopReason: "toolUse" },
+      ] });
+      const items = [user, assistant(conversationId + 6)];
+      if (conversationId === 1 && secondRound) items.push(assistant(9));
+      return { items: items.filter(e => e.id >= minEntryId) };
+    },
+  }, { runBackfill: false });
+  let secondRound = false;
+  async function timing(conversationId, entry, attempt = 1) {
+    await collector.telemetry.startSpan({ name: "pi.durable.phase", attributes: { "conversation.id": conversationId, attempt } }, async phase => {
+      await phase.startSpan({ name: "pi.ai.request" }, async () => {});
+      phase.addEvent("pi.durable.entry", { "entry.id": entry, "entry.kind": "pi.assistant" });
+    });
+    await collector.flush({ strict: true });
+  }
+  await timing(1, 7);
+  await timing(2, 8);
+  await timing(2, 8, 2);
+  assert.equal(scans.get(2), 0);
+  secondRound = true;
+  await timing(1, 9);
+  assert.equal(scans.get(1), 8);
+  assert.equal(store.getRun("sub:3").turnRounds, 2);
+  assert.equal(store.getGeneration("entry:8").attempt, 2);
+});

@@ -265,11 +265,8 @@ export class MetricsCollector {
   readonly telemetry: TelemetryContext;
 
   #failureVersion = 0;
-  // IDs are store-wide. A correction or eviction conservatively excludes all
-  // turns starting at or before that entry from incremental reconstruction.
-  #timingFloor = 0;
   #workspaceVersion = 0;
-  readonly #entryTimings = new Map<number, { request: AiRequestRecord; written: boolean }>();
+  readonly #entryTimings = new Map<number, { request: AiRequestRecord; written: boolean; projectedIn?: ConversationId }>();
   readonly #failedAttemptsByTask = new Map<number, FailedAttemptRecord[]>();
   readonly #failedAttemptsByConv = new Map<number, FailedAttemptRecord[]>();
   readonly #workspaceCache = new Map<string, WorkspaceSnapshot>();
@@ -615,10 +612,14 @@ export class MetricsCollector {
   }
 
   #rememberEntryTiming(entryId: number, aiReq: AiRequestRecord): void {
-    if (this.#entryTimings.has(entryId)) {
-      this.#timingFloor = Math.max(this.#timingFloor, entryId);
-    } else if (this.#entryTimings.size >= MAX_TIMING_CACHE) {
-      this.#timingFloor = Math.max(this.#timingFloor, this.#entryTimings.keys().next().value!);
+    // Invalidate only the prefix that consumed the replaced/evicted timing.
+    // Use the projected owner, since a phase can lack a conversation hint.
+    const replaced = this.#entryTimings.size >= MAX_TIMING_CACHE && !this.#entryTimings.has(entryId)
+      ? this.#entryTimings.keys().next().value! : entryId;
+    const owner = this.#entryTimings.get(replaced)?.projectedIn;
+    const state = owner === undefined ? undefined : this.#convState.get(owner);
+    if (state?.active && replaced >= state.active.start && replaced <= state.active.through) {
+      state.active = undefined;
     }
     setBounded(this.#entryTimings, entryId, { request: aiReq, written: false }, MAX_TIMING_CACHE);
   }
@@ -1323,7 +1324,7 @@ export class MetricsCollector {
     // discard that evidence by matching them against only the tail.
     const eligible = !options?.forBackfill && !options?.forceFull;
     const prefix = eligible && wsInfo && existingState?.active &&
-      existingState.active.failureVersion === this.#failureVersion && existingState.active.start > this.#timingFloor
+      existingState.active.failureVersion === this.#failureVersion
       ? existingState.active : undefined;
     const [resolvedWsInfo, entries, rawSubmissions, live] = await Promise.all([
       wsInfo ? Promise.resolve(wsInfo) : this.#resolveConversationWorkspace(conversationId),
@@ -1340,8 +1341,8 @@ export class MetricsCollector {
 
     const only = submissions.length === 1 ? submissions[0] : undefined;
     const active = eligible && only?.type === "input" && only.status === "placed" &&
-      only.entry > this.#timingFloor && workspaceVersion === this.#workspaceVersion ? only : undefined;
-    if (prefix && (active?.id !== prefix.submission || active.entry !== prefix.start)) {
+      workspaceVersion === this.#workspaceVersion ? only : undefined;
+    if (prefix && (existingState?.active !== prefix || active?.id !== prefix.submission || active.entry !== prefix.start)) {
       // Steering, settlement or invalidation during the asynchronous reads:
       // discard the partial scan and obtain a consistent full set of inputs.
       existingState!.active = undefined;
@@ -1495,6 +1496,7 @@ export class MetricsCollector {
         if (contextTokensStart === null && gContext !== null) contextTokensStart = gContext;
 
         const saved = this.#entryTimings.get(entry.id);
+        if (saved) saved.projectedIn = conversationId;
         const timing = saved?.request;
         // A trailing error can become a retry. Once a later assistant has
         // committed, its classification is stable along with its timing.
