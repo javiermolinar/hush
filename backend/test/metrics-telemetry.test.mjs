@@ -721,7 +721,7 @@ test("incremental per-turn projection avoids full-history rescans and backfill s
   let metricsStore = await openMetricsStore({ dataDir: runtime, storeId: identity.storeId });
   assert.ok(metricsStore);
   let collector = new MetricsCollector({ store: metricsStore, defaultCwd: wsDir });
-  let harness = await Harness.open(storage, {
+  let harness = await Harness.open(collector.retainHistory(storage), {
     models,
     registry: createRegistry(),
     telemetry: collector.telemetry,
@@ -731,7 +731,7 @@ test("incremental per-turn projection avoids full-history rescans and backfill s
   let closedAll = false;
   t.after(async () => {
     if (closedAll) return;
-    await harness.close(context);
+    await collector.closeHarness(harness);
     await collector.close();
   });
 
@@ -771,7 +771,7 @@ test("incremental per-turn projection avoids full-history rescans and backfill s
   assert.equal(runsAfterLive[4].prevModelId, "m1");
   assert.ok(metricsStore.getMeta().backfillWatermark >= answers[7]);
 
-  await harness.close(context);
+  await collector.closeHarness(harness);
   await collector.close();
 
   // Reopen on the same store: startup backfill should skip the up-to-date conversation completely.
@@ -780,7 +780,7 @@ test("incremental per-turn projection avoids full-history rescans and backfill s
   metricsStore = await openMetricsStore({ dataDir: runtime, storeId: identity.storeId });
   assert.ok(metricsStore);
   collector = new MetricsCollector({ store: metricsStore, defaultCwd: wsDir });
-  harness = await Harness.open(storage, {
+  harness = await Harness.open(collector.retainHistory(storage), {
     models,
     registry: createRegistry(),
     telemetry: collector.telemetry,
@@ -792,6 +792,9 @@ test("incremental per-turn projection avoids full-history rescans and backfill s
   collector.attach(harness, storage, { runBackfill: true });
   await collector.flush();
 
+  const reopened = metricsStore.queryGenerations();
+  assert.equal(reopened.length, 8);
+  assert.ok(reopened.every(g => g.durationMs !== null && g.ttftMs !== null));
   const fullEntryScansOnReboot = entryQueries.filter(q => q.order === "ascending");
   assert.equal(fullEntryScansOnReboot.length, 0, `expected 0 ascending entry scans on clean reboot, saw ${JSON.stringify(fullEntryScansOnReboot)}`);
   const metricsDocScans = docScans.filter(q => q.kind === "hush.plan-run-log" || q.kind === "hush.schedule" || q.kind === "hush.rewind");
@@ -816,7 +819,7 @@ test("incremental per-turn projection avoids full-history rescans and backfill s
   assert.equal(runsAfter9[8].turnIndex, 9);
   assert.equal(runsAfter9[8].prevModelId, "m2");
 
-  await harness.close(context);
+  await collector.closeHarness(harness);
   await collector.close();
   closedAll = true;
 });
