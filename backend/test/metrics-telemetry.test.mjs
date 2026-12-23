@@ -1044,7 +1044,7 @@ test("timing changes invalidate the projected conversation, not all older active
   const collector = new MetricsCollector({ store });
   t.after(() => collector.close());
   const scans = new Map();
-  let publish;
+  let publish, pause;
   collector.attach({
     observeCommits(observer) { publish = observer.advance; return { detach() {} }; },
     async snapshot() { return {}; },
@@ -1055,6 +1055,7 @@ test("timing changes invalidate the projected conversation, not all older active
     },
     async scanEntries({ conversationId, minEntryId = 0 }) {
       scans.set(conversationId, minEntryId);
+      if (pause) await pause(minEntryId);
       const user = { id: conversationId + 4, conversationId, kind: "pi.user", model: [] };
       const assistant = id => ({ id, conversationId, kind: "pi.assistant", model: [
         { role: "assistant", provider: "test", model: "test", stopReason: "toolUse" },
@@ -1065,11 +1066,14 @@ test("timing changes invalidate the projected conversation, not all older active
     },
   }, { runBackfill: false });
   let secondRound = false;
-  async function timing(conversationId, entry, attempt = 1) {
+  async function emitTiming(conversationId, entry, attempt = 1) {
     await collector.telemetry.startSpan({ name: "pi.durable.phase", attributes: { "conversation.id": conversationId, attempt } }, async phase => {
       await phase.startSpan({ name: "pi.ai.request" }, async () => {});
       phase.addEvent("pi.durable.entry", { "entry.id": entry, "entry.kind": "pi.assistant" });
     });
+  }
+  async function timing(...args) {
+    await emitTiming(...args);
     await collector.flush({ strict: true });
   }
   await timing(1, 7);
@@ -1091,4 +1095,25 @@ test("timing changes invalidate the projected conversation, not all older active
   assert.equal(scans.get(1), 10);
   assert.equal(scans.get(2), 0);
   assert.equal(store.getGeneration("entry:8").attempt, 2);
+
+  // Replace a consumed timing while the partial read is suspended. The
+  // original drain must restart before the correction's queued write runs.
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  const reads = [];
+  pause = async min => {
+    reads.push(min);
+    started.resolve();
+    await resume.promise;
+  };
+  publish({ changes: [{ type: "conversation", value: { id: 1 } }] });
+  await started.promise;
+  try {
+    await emitTiming(1, 7, 3);
+  } finally {
+    resume.resolve();
+  }
+  await collector.flush({ strict: true });
+  assert.deepEqual(reads.slice(0, 2), [10, 0]);
+  assert.equal(store.getGeneration("entry:7").attempt, 3);
+  assert.equal(store.getRun("sub:3").turnRounds, 2);
 });
