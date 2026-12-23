@@ -251,11 +251,20 @@ func NewRailModel(keys RailKeys) RailModel {
 }
 
 func railContentHeight(height int) int {
-	bottomPad := 0
-	if height >= 7 {
-		bottomPad = 1
+	return railContentHeightFor(height, false, false, false)
+}
+
+func railContentHeightFor(height int, focused, drawer, filtering bool) int {
+	bottomReserve := 0
+	switch {
+	case drawer && filtering && height >= 7:
+		bottomReserve = 1 // filter bar
+	case focused && height >= 8:
+		bottomReserve = 2 // footer hairline + hint row
+	case height >= 7:
+		bottomReserve = 1 // bottom padding row
 	}
-	return max(0, height-bottomPad)
+	return max(0, height-bottomReserve)
 }
 
 func (r *RailModel) SetHeight(height int) {
@@ -1451,9 +1460,15 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 	if pal != nil {
 		sectionDivider = pal.PaintSidebar(pal.RailDividerInk.Paint(sectionDivider))
 	}
-	// Reserve the bottom padding row for rail hints or a drawer filter.
-	bodyHeight := railContentHeight(height)
-	r.lastBodyH = bodyHeight
+	filtering := strings.TrimSpace(r.filterQuery) != "" || r.filterActive
+	// Reserve the bottom footer row (plus hairline above hints when focused).
+	bodyHeight := railContentHeightFor(height, focused, drawer, filtering)
+	if r.lastBodyH != bodyHeight {
+		r.lastBodyH = bodyHeight
+		if bodyHeight > 0 {
+			r.ensureVisible(bodyHeight)
+		}
+	}
 	if bodyHeight <= 0 {
 		for len(out) < height {
 			appendRow(blank, -1)
@@ -1558,8 +1573,20 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 	for len(out) < height {
 		appendRow(blank, -1)
 	}
-	if drawer && (r.filterActive || r.filterQuery != "") {
+	if drawer && filtering {
 		out[height-1] = r.RenderBrand(store, pal, width, true, now)
+		rowMap[height-1] = -1
+	} else if focused && height >= 8 {
+		if pal != nil && r.lastThemeRev != pal.Revision {
+			r.lastThemeRev = pal.Revision
+			r.help.Styles = pal.HelpStyles()
+		}
+		r.help.ShowAll = false
+		r.help.SetWidth(max(1, width-2))
+		hintRow := pal.PaintSidebar(text.Fit(" "+r.help.View(r.keys), width))
+		out[height-2] = sectionDivider
+		rowMap[height-2] = -1
+		out[height-1] = hintRow
 		rowMap[height-1] = -1
 	} else if focused && height >= 7 {
 		if pal != nil && r.lastThemeRev != pal.Revision {
