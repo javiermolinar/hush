@@ -801,3 +801,69 @@ test("incremental per-turn projection avoids full-history rescans and backfill s
   await collector.close();
   closedAll = true;
 });
+
+test("active turn projects a bounded tail and reconciles all rows at settlement", async t => {
+  const rounds = 24;
+  const store = await openMetricsStore({ path: ":memory:", storeId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" });
+  const errors = [];
+  const collector = new MetricsCollector({ store, onError: label => errors.push(label) });
+  t.after(() => collector.close());
+  const models = createModels();
+  models.setProvider(scriptedProvider("tail", [{ id: "test" }], ({ index }) => index < rounds ? {
+    stopReason: "toolUse",
+    content: [{ type: "toolCall", id: `call-${index}`, name: "probe", arguments: {} }],
+  } : { text: "done" }));
+  const extension = defineExtension({
+    name: "probe-ext",
+    tools: [defineTool({
+      name: "probe", description: "Test tool",
+      parameters: { type: "object", properties: {}, additionalProperties: false },
+      async execute() { return { output: [{ type: "text", text: "ok" }] }; },
+    })],
+  });
+  const registry = createRegistry();
+  registry.install(extension);
+  const storage = new MemoryStorage();
+  const harness = await Harness.open(storage, {
+    models, registry, telemetry: collector.telemetry,
+    settings: { compaction: { enabled: false }, retry: { enabled: false } },
+  }, context);
+  t.after(() => harness.close(context));
+  let read = 0, upserts = 0;
+  const write = store.upsertGeneration.bind(store);
+  store.upsertGeneration = gen => { upserts++; write(gen); };
+  collector.attach(harness, new Proxy(storage, {
+    get(target, key) {
+      if (key === "scanEntries") return async (...args) => {
+        const page = await target.scanEntries(...args);
+        read += page.items.length;
+        return page;
+      };
+      const value = target[key];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }), { runBackfill: false });
+  const conv = await harness.root(context, {
+    agent: { model: { provider: "tail", modelId: "test" }, extensions: [extension] },
+  });
+  harness.resume();
+  const sub = await conv.submit({ type: "input", requestId: "tail-1", content: "test" }, context);
+  assert.equal((await sub.wait(context)).status, "done");
+  // The submission can resolve before the final phase publishes its timing.
+  for (let i = 0; i < 100; i++) {
+    await delay(1);
+    await collector.flush();
+    if (store.queryGenerations().filter(g => g.durationMs !== null).length === rounds + 1) break;
+  }
+  assert.deepEqual(errors, []);
+  const [run] = store.queryRuns();
+  assert.equal(run.settlement, "done");
+  assert.equal(run.toolCalls, rounds);
+  assert.equal(run.turnRounds, rounds + 1);
+  assert.equal(run.inputTokens, (rounds + 1) * 200);
+  const rows = store.queryGenerations();
+  assert.equal(rows.length, rounds + 1);
+  assert.ok(rows.every(g => g.runId === run.runId && g.durationMs !== null));
+  assert.ok(upserts <= 8 * rounds, `generation writes: ${upserts}`);
+  assert.ok(read <= 20 * rounds, `scanned entries: ${read}`);
+});

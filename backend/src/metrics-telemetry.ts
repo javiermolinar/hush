@@ -77,7 +77,44 @@ type ConversationWorkspaceInfo = {
   rootConversationId: number;
 };
 
+// A disposable subtotal, never a sealed run or a durable cursor. No transcript,
+// tool output, task set or span is retained here. Reconcile in full on settlement.
+type ActivePrefix = {
+  submission: SubmissionId;
+  start: EntryId;
+  through: EntryId;
+  failureVersion: number;
+  promptChars: number;
+  hasImages: boolean;
+  userStartedAt?: number;
+  firstGenStartedAt?: number;
+  lastGenEndedAt?: number;
+  sumGenDurationMs: number;
+  contextTokensStart: number | null;
+  provider: string;
+  modelId: string;
+  thinkingLevel: string;
+  turnRounds: number;
+  toolCalls: number;
+  toolErrors: number;
+  compactions: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  cacheWrite1hTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  costInputUsd: number;
+  costOutputUsd: number;
+  costCacheReadUsd: number;
+  costCacheWriteUsd: number;
+  costUsd: number;
+  costIsBilled: boolean;
+};
+
 type ConvProjectionState = {
+  active?: ActivePrefix;
   settledSubmissionId: number;
   settledEntryId: number;
   settledTurnIndex: number;
@@ -225,7 +262,12 @@ export class MetricsCollector {
   readonly #propagation: TelemetryPropagation;
   readonly telemetry: TelemetryContext;
 
-  readonly #entryTimings = new Map<number, AiRequestRecord>();
+  #failureVersion = 0;
+  // IDs are store-wide. A correction or eviction conservatively excludes all
+  // turns starting at or before that entry from incremental reconstruction.
+  #timingFloor = 0;
+  #workspaceVersion = 0;
+  readonly #entryTimings = new Map<number, { request: AiRequestRecord; written: boolean }>();
   readonly #failedAttemptsByTask = new Map<number, FailedAttemptRecord[]>();
   readonly #failedAttemptsByConv = new Map<number, FailedAttemptRecord[]>();
   readonly #workspaceCache = new Map<string, WorkspaceSnapshot>();
@@ -317,6 +359,8 @@ export class MetricsCollector {
   }
 
   attach(harness: Harness, storage: Storage, options?: { runBackfill?: boolean }): void {
+    this.#workspaceVersion++;
+    for (const state of this.#convState.values()) state.active = undefined;
     this.#harness = harness;
     this.#storage = storage;
     this.#detachCommits?.();
@@ -565,11 +609,17 @@ export class MetricsCollector {
   }
 
   #rememberEntryTiming(entryId: number, aiReq: AiRequestRecord): void {
-    setBounded(this.#entryTimings, entryId, aiReq, MAX_TIMING_CACHE);
+    if (this.#entryTimings.has(entryId)) {
+      this.#timingFloor = Math.max(this.#timingFloor, entryId);
+    } else if (this.#entryTimings.size >= MAX_TIMING_CACHE) {
+      this.#timingFloor = Math.max(this.#timingFloor, this.#entryTimings.keys().next().value!);
+    }
+    setBounded(this.#entryTimings, entryId, { request: aiReq, written: false }, MAX_TIMING_CACHE);
   }
 
   #recordFailedAttemptInMemory(record: FailedAttemptRecord): void {
     if (record.taskId !== undefined) {
+      this.#failureVersion++;
       let list = this.#failedAttemptsByTask.get(record.taskId);
       if (!list) {
         list = [];
@@ -637,6 +687,7 @@ export class MetricsCollector {
           this.#invalidateBackfillWatermarkForDocs();
           this.#ingestRewindDoc(c.conversationId, c.value, true);
         } else if (kind === AgentDoc.definition.kind && c.conversationId !== undefined) {
+          this.#workspaceVersion++;
           // Invalidate cached workspace info for this conversation and any nested subagents inheriting from it.
           for (const [id, st] of this.#convState) {
             if (id === c.conversationId ||
@@ -904,6 +955,8 @@ export class MetricsCollector {
       totalTokens: aiReq.totalTokens,
       costUsd: aiReq.costUsd,
     });
+    const saved = this.#entryTimings.get(entryId);
+    if (saved?.request === aiReq) saved.written = true;
     if (convId > 0) {
       const st = this.#convState.get(convId);
       if (st && entryId <= st.settledEntryId) {
@@ -1246,6 +1299,7 @@ export class MetricsCollector {
     if (!this.#harness || !this.#storage) return 0;
     const ctx = BACKGROUND_CONTEXT;
     const existingState = options?.forceFull ? undefined : this.#convState.get(conversationId);
+    const workspaceVersion = this.#workspaceVersion;
     let wsInfo = existingState?.wsInfo;
     if (!wsInfo) {
       const conv = await this.#storage.conversation(conversationId, ctx);
@@ -1256,9 +1310,15 @@ export class MetricsCollector {
     const afterEntryId = existingState?.settledEntryId ?? 0;
     const baseTurnIndex = existingState?.settledTurnIndex ?? 0;
 
+    // Failed spans are attributed by task across the whole bucket. Never
+    // discard that evidence by matching them against only the tail.
+    const eligible = !options?.forBackfill && !options?.forceFull;
+    const prefix = eligible && wsInfo && existingState?.active &&
+      existingState.active.failureVersion === this.#failureVersion && existingState.active.start > this.#timingFloor
+      ? existingState.active : undefined;
     const [resolvedWsInfo, entries, rawSubmissions, live] = await Promise.all([
       wsInfo ? Promise.resolve(wsInfo) : this.#resolveConversationWorkspace(conversationId),
-      this.#scanOwnEntriesAfter(conversationId, afterEntryId, ctx),
+      this.#scanOwnEntriesAfter(conversationId, prefix?.through ?? afterEntryId, ctx),
       this.#scanRunSubmissionsAfter(conversationId, afterSubId, ctx),
       this.#harness.snapshot(LiveDoc, conversationId, ctx),
     ]);
@@ -1269,7 +1329,17 @@ export class MetricsCollector {
       ? rawSubmissions.filter(sub => !(sub.status === "done" && sub.answer !== undefined && sub.answer <= afterEntryId))
       : rawSubmissions;
 
-    let maxWatermark = Math.max(afterSubId, afterEntryId);
+    const only = submissions.length === 1 ? submissions[0] : undefined;
+    const active = eligible && only?.type === "input" && only.status === "placed" &&
+      only.entry > this.#timingFloor && workspaceVersion === this.#workspaceVersion ? only : undefined;
+    if (prefix && (active?.id !== prefix.submission || active.entry !== prefix.start)) {
+      // Steering, settlement or invalidation during the asynchronous reads:
+      // discard the partial scan and obtain a consistent full set of inputs.
+      existingState!.active = undefined;
+      return this.#projectConversation(conversationId, options);
+    }
+    let nextPrefix = prefix;
+    let maxWatermark = Math.max(afterSubId, prefix?.through ?? afterEntryId);
     for (const e of entries) if (e.id > maxWatermark) maxWatermark = e.id;
     for (const s of rawSubmissions) if (s.id > maxWatermark) maxWatermark = s.id;
 
@@ -1324,6 +1394,7 @@ export class MetricsCollector {
       }
     }
 
+    if (prefix && buckets[0]!.endEntryId === null) buckets[0]!.endEntryId = prefix.through;
     const rewindCutoff = this.#rewindsByConv.get(conversationId);
     const callKind: CallKind = wsInfo.isSubagent ? "subagent" : "generation";
     const convFailures = this.#failedAttemptsByConv.get(conversationId) ?? [];
@@ -1341,26 +1412,18 @@ export class MetricsCollector {
     for (let i = 0; i < buckets.length; i++) {
       const bucket = buckets[i]!;
       const sub = bucket.primarySubmission;
-      let promptChars = 0;
-      let hasImages = false;
-      let userStartedAt: number | undefined;
-      let firstGenStartedAt: number | undefined;
-      let lastGenEndedAt: number | undefined;
-      let sumGenDurationMs = 0;
-      let contextTokensStart: number | null = null;
-      let provider = "";
-      let modelId = "";
-      let thinkingLevel = "off";
-      let turnRounds = 0;
-      let toolCalls = 0;
-      let toolErrors = 0;
-      let compactions = 0;
+      let {
+        promptChars = 0, hasImages = false, userStartedAt, firstGenStartedAt, lastGenEndedAt,
+        sumGenDurationMs = 0, contextTokensStart = null, provider = "", modelId = "", thinkingLevel = "off",
+        turnRounds = 0, toolCalls = 0, toolErrors = 0, compactions = 0,
+        inputTokens = 0, outputTokens = 0, cacheReadTokens = 0, cacheWriteTokens = 0,
+        cacheWrite1hTokens = 0, reasoningTokens = 0, totalTokens = 0,
+        costInputUsd = 0, costOutputUsd = 0, costCacheReadUsd = 0, costCacheWriteUsd = 0, costUsd = 0,
+        costIsBilled = false,
+      }: Partial<ActivePrefix> = prefix ?? {};
+      let stable = true;
       let entryRetries = 0;
       let entryRateLimitRetries = 0;
-      let inputTokens = 0, outputTokens = 0, cacheReadTokens = 0, cacheWriteTokens = 0;
-      let cacheWrite1hTokens = 0, reasoningTokens = 0, totalTokens = 0;
-      let costInputUsd = 0, costOutputUsd = 0, costCacheReadUsd = 0, costCacheWriteUsd = 0, costUsd = 0;
-      let costIsBilled = false;
       let aborted = sub.status === "unanswered" && sub.reason === "aborted";
       const taskIds = new Set<number>();
       let lastAssistantIdx = -1;
@@ -1422,7 +1485,11 @@ export class MetricsCollector {
         const gContext = usage && gTotal > 0 ? calculateContextTokens(usage) : null;
         if (contextTokensStart === null && gContext !== null) contextTokensStart = gContext;
 
-        const timing = this.#entryTimings.get(entry.id);
+        const saved = this.#entryTimings.get(entry.id);
+        const timing = saved?.request;
+        // A missing or queued timing can still change the generation. Error
+        // classification depends on the position of the last assistant.
+        if (!saved?.written || isErrorAttempt || aborted) stable = false;
         const gStartedAt = timing?.startedAt ?? entryTimestamp(entry) ?? userStartedAt ?? Date.now();
         const gDurationMs = timing?.durationMs ?? null;
         const gTtftMs = timing?.ttftMs ?? null;
@@ -1485,6 +1552,21 @@ export class MetricsCollector {
         if (gCostBilled) costIsBilled = true;
       }
 
+      // Snapshot before mutable model fallbacks, source overrides and live
+      // failure matching. Publish only after all writes below have succeeded.
+      const through = bucket.entries.at(-1)?.id;
+      if (active && stable && through !== undefined && (prefix || bucket.entries[0]?.id === active.entry)) {
+        nextPrefix = {
+          submission: active.id, start: active.entry, through, failureVersion: this.#failureVersion,
+          promptChars, hasImages, userStartedAt, firstGenStartedAt, lastGenEndedAt,
+          sumGenDurationMs, contextTokensStart, provider, modelId, thinkingLevel,
+          turnRounds, toolCalls, toolErrors, compactions,
+          inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, cacheWrite1hTokens,
+          reasoningTokens, totalTokens, costInputUsd, costOutputUsd, costCacheReadUsd,
+          costCacheWriteUsd, costUsd, costIsBilled,
+        };
+      }
+
       // Include live.runFailure.taskId when this submission matches the latest failed run.
       if (live?.runFailure && bucket.submissionIds.some(id => live.runFailure!.inputs.includes(id as typeof live.runFailure.inputs[number]))) {
         taskIds.add(live.runFailure.taskId);
@@ -1515,6 +1597,7 @@ export class MetricsCollector {
           }
         }
       }
+      if (matchedFailures.length) nextPrefix = undefined;
       for (const f of matchedFailures) {
         retries++;
         if (f.isRateLimitRetry) rateLimitRetries++;
@@ -1653,7 +1736,8 @@ export class MetricsCollector {
       settledEntryId: nextSettledEntryId,
       settledTurnIndex: nextSettledTurnIndex,
       lastModelRun: nextSettledModelRun,
-      wsInfo,
+      active: nextPrefix,
+      wsInfo: workspaceVersion === this.#workspaceVersion ? wsInfo : undefined,
     }, MAX_CONV_STATE);
 
     // Avoid unused warning while documenting sealedCount advancement.
