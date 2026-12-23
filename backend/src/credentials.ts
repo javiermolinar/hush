@@ -86,7 +86,74 @@ function canonicalRecord(id: string, value: unknown): OAuthCredential {
   return { ...fields, type, access, refresh, expires };
 }
 
+// One outstanding get per pipe. Simultaneous calls, mutations and older
+// helpers keep the original one-shot path. No result survives a request.
+function readPipe(path: string, env: NodeJS.ProcessEnv) {
+  const child = spawn(path, ["--hush-internal-keyring-reads"], { env, stdio: ["pipe", "pipe", "ignore"] });
+  child.unref();
+  (child.stdin as import("node:net").Socket).unref();
+  (child.stdout as import("node:net").Socket).unref();
+  let count = 0, dead = false, idle: NodeJS.Timeout | undefined;
+  let pending: ((part?: Buffer) => void) | undefined;
+  function stop() {
+    if (dead) return;
+    dead = true;
+    clearTimeout(idle);
+    child.kill("SIGKILL");
+    pending?.();
+  }
+  child.on("error", stop).on("close", stop);
+  child.stdin.on("error", stop);
+  child.stdout.on("error", stop).on("data", (part: Buffer) => {
+    try { if (pending) pending(part); else stop(); } finally { part.fill(0); }
+  });
+  return {
+    get dead() { return dead; },
+    get busy() { return !!pending; },
+    request(input: string, signal?: AbortSignal) {
+      clearTimeout(idle);
+      return new Promise<string | undefined>((resolve, reject) => {
+        const header = Buffer.alloc(5);
+        let used = 0, data: Buffer | undefined;
+        const timer = setTimeout(() => finish(new CredentialError("locked")), 4000);
+        const abort = () => finish(signal!.reason);
+        function finish(error?: unknown, retry = false) {
+          pending = undefined;
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", abort);
+          if (retry || signal?.aborted || ++count >= 128 || !data) stop();
+          else idle = setTimeout(stop, 30000).unref();
+          if (signal?.aborted || error) reject(signal?.aborted ? signal.reason : error);
+          else resolve(retry ? undefined : data!.toString("utf8"));
+          data?.fill(0);
+        }
+        pending = part => {
+          if (!part) return finish(undefined, true);
+          let offset = 0;
+          if (used < 5) {
+            offset = part.copy(header, used);
+            used += offset;
+            if (used < 5) return;
+            const n = header.readUInt32BE(1);
+            if (n > maxCredentialBytes || ![0, 2, 3].includes(header[0]) || (header[0] && n))
+              return finish(new CredentialError("record"));
+            data = Buffer.alloc(n);
+          }
+          if (used - 5 + part.length - offset > data!.length) {
+            stop(); return;
+          }
+          used += part.copy(data!, used - 5, offset);
+          if (used === data!.length + 5) finish(header[0] ? new CredentialError(header[0] === 2 ? "record" : "locked") : undefined);
+        };
+        signal?.addEventListener("abort", abort, { once: true });
+        child.stdin.write(input + "\n");
+      });
+    },
+  };
+}
+
 class ProfileKeyring implements CredentialStore {
+  #pipe?: ReturnType<typeof readPipe>;
   readonly #helper = process.env.HUSH_KEYRING_HELPER;
   // The keychain belongs to the OS account, not a possibly overridden
   // application HOME. Linux additionally needs the logged-in session bus.
@@ -101,6 +168,14 @@ class ProfileKeyring implements CredentialStore {
     if (record && Buffer.byteLength(JSON.stringify(record)) > maxCredentialBytes) throw new CredentialError("record");
     const input = JSON.stringify({ operation, scope: this.scope,
       provider: id === defaultAuthProvider ? undefined : id, record });
+    if (operation === "get" && basename(this.#helper) === "hush") {
+      if (!this.#pipe || this.#pipe.dead) this.#pipe = readPipe(this.#helper, this.#env);
+      if (!this.#pipe.busy) {
+        const response = await this.#pipe.request(input, signal);
+        if (response !== undefined) return response;
+        signal?.throwIfAborted();
+      }
+    }
     return new Promise<string>((resolve, reject) => {
       const child = spawn(this.#helper!, ["--hush-internal-keyring"], {
         env: this.#env, stdio: ["pipe", "pipe", "ignore"], signal, timeout: 4_000, killSignal: "SIGKILL",

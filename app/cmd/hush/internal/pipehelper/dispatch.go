@@ -19,6 +19,8 @@ func init() {
 	}
 	var run func(io.Reader, io.Writer) int
 	switch os.Args[1] {
+	case "--hush-internal-keyring-reads":
+		run = keyring.RunReads
 	case keyring.HelperArg:
 		run = keyring.Run
 	case filelist.HelperArg:
