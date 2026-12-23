@@ -367,8 +367,8 @@ export class MetricsCollector {
     this.#detachCommits?.();
     this.#detachCommits = harness.observeCommits({
       advance: ({ changes }) => {
-        // Synchronous commit observer: enqueue IDs only, never perform SQLite or
-        // filesystem I/O on Durable's commit line.
+        // Durable dispatches this callback in a microtask after publication.
+        // Defer projection; metadata changes also invalidate the recovery cursor.
         try {
           this.#observeChanges(changes);
         } catch (error) {
@@ -386,17 +386,12 @@ export class MetricsCollector {
     return this.#enqueue(() => this.#runBackfill());
   }
 
-  async flush(): Promise<void> {
-    if ((this.#pendingConversations.size > 0 || this.#pendingSourceUpdates.size > 0) && !this.#dirtyScheduled && !this.#closed) {
-      this.#scheduleDirtyDrain();
-    }
-    // Dirty-drain microtasks and queued timings can both append work.
-    // Wait for their descendants, not just the promise visible on entry.
-    for (;;) {
-      const current = this.#queue;
-      await current;
-      if (current === this.#queue && !this.#dirtyScheduled) return;
-    }
+  flush(): Promise<void> {
+    // Timing jobs ahead of this fence may dirty another conversation. They
+    // publish the IDs before returning, so drain those IDs here rather than
+    // waiting for a later drain behind unrelated work. Projection itself
+    // never enqueues follow-up writes.
+    return this.#enqueue(() => this.#drainDirtyConversations());
   }
 
   close(): Promise<void> {
@@ -795,9 +790,11 @@ export class MetricsCollector {
   #scheduleDirtyDrain(): void {
     if (this.#dirtyScheduled || this.#closed) return;
     this.#dirtyScheduled = true;
-    queueMicrotask(() => {
+    // The queue already defers execution. Coalesce until this job starts,
+    // not merely until the next microtask.
+    this.#enqueue(() => {
       this.#dirtyScheduled = false;
-      this.#enqueue(() => this.#drainDirtyConversations());
+      return this.#drainDirtyConversations();
     });
   }
 
@@ -1028,6 +1025,7 @@ export class MetricsCollector {
 
   async #drainDirtyConversations(): Promise<void> {
     if (!this.#harness || !this.#storage) return;
+    if (!this.#pendingConversations.size && !this.#pendingSourceUpdates.size) return;
     if (this.#pendingSourceUpdates.size > 0) {
       const updates = [...this.#pendingSourceUpdates];
       this.#pendingSourceUpdates.clear();

@@ -867,3 +867,74 @@ test("active turn projects a bounded tail and reconciles all rows at settlement"
   assert.ok(upserts <= 8 * rounds, `generation writes: ${upserts}`);
   assert.ok(read <= 20 * rounds, `scanned entries: ${read}`);
 });
+
+function barrierFixture(t) {
+  const events = [];
+  const collector = new MetricsCollector({
+    store: {
+      getRun() {},
+      upsertRun() { events.push("run"); },
+      upsertGenerationTiming() { events.push("timing"); },
+      upsertGeneration() { events.push("standalone"); },
+      close() { events.push("close"); },
+    },
+    onError: label => events.push(label),
+  });
+  let publish;
+  const storage = {
+    async conversation(id) { return { id }; },
+    async scanEntries() { return { items: [{ id: 3, conversationId: 1, kind: "pi.user", model: [] }] }; },
+    async scanSubmissions() { return { items: [{ id: 2, conversationId: 1, type: "input", entry: 3, status: "placed" }] }; },
+  };
+  collector.attach({
+    observeCommits(observer) {
+      publish = () => observer.advance({ changes: [{ type: "conversation", value: { id: 1 } }] });
+      return { detach() { events.push("detach"); } };
+    },
+    async snapshot() { return {}; },
+  }, storage, { runBackfill: false });
+  t.after(() => collector.close());
+  return { collector, storage, events, publish };
+}
+
+test("flush includes a same-stack commit and close drains before closing SQLite exactly once", async t => {
+  const { collector, events, publish } = barrierFixture(t);
+  publish();
+  await collector.flush();
+  assert.deepEqual(events, ["run"]);
+  publish();
+  const closing = collector.close();
+  assert.equal(collector.close(), closing);
+  await closing;
+  assert.deepEqual(events, ["run", "detach", "run", "close"]);
+});
+
+test("close includes the projection scheduled by an accepted phase timing", async t => {
+  const { collector, events } = barrierFixture(t);
+  await collector.telemetry.startSpan({ name: "pi.durable.phase", attributes: { "conversation.id": 1 } }, async phase => {
+    await phase.startSpan({ name: "pi.ai.request" }, async () => {});
+    phase.addEvent("pi.durable.entry", { "entry.id": 4, "entry.kind": "pi.assistant" });
+  });
+  await collector.close();
+  assert.deepEqual(events, ["detach", "timing", "run", "close"]);
+});
+
+test("flush does not follow a later blocked telemetry job", async t => {
+  const { collector, events, storage, publish } = barrierFixture(t);
+  const gate = Promise.withResolvers();
+  storage.conversation = async id => {
+    if (id === 9) await gate.promise;
+    return { id };
+  };
+  publish();
+  const flushed = collector.flush();
+  try {
+    await collector.telemetry.startSpan({ name: "pi.ai.request", attributes: { "conversation.id": 9 } }, async () => {});
+    assert.equal(await Promise.race([flushed.then(() => true), new Promise(resolve => setImmediate(() => resolve(false)))]), true);
+    assert.deepEqual(events, ["run"]);
+  } finally {
+    gate.resolve();
+  }
+  await collector.flush();
+  assert.deepEqual(events, ["run", "standalone"]);
+});
