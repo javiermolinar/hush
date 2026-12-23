@@ -290,6 +290,7 @@ export class MetricsCollector {
   #backfillComplete = false;
   #maxObservedWatermark = 0;
   #closed = false;
+  #closing?: Promise<void>;
 
   constructor(options: MetricsCollectorOptions) {
     this.#store = options.store;
@@ -385,20 +386,28 @@ export class MetricsCollector {
     return this.#enqueue(() => this.#runBackfill());
   }
 
-  flush(): Promise<void> {
+  async flush(): Promise<void> {
     if ((this.#pendingConversations.size > 0 || this.#pendingSourceUpdates.size > 0) && !this.#dirtyScheduled && !this.#closed) {
       this.#scheduleDirtyDrain();
     }
-    return this.#queue;
+    // Dirty-drain microtasks and queued timings can both append work.
+    // Wait for their descendants, not just the promise visible on entry.
+    for (;;) {
+      const current = this.#queue;
+      await current;
+      if (current === this.#queue && !this.#dirtyScheduled) return;
+    }
   }
 
-  async close(): Promise<void> {
-    if (this.#closed) return;
-    this.#closed = true;
+  close(): Promise<void> {
+    return this.#closing ??= this.#finish();
+  }
+
+  async #finish(): Promise<void> {
     this.#detachCommits?.();
     this.#detachCommits = undefined;
-    // Drain any already-queued writes before aborting and closing SQLite.
-    await this.#queue.catch(() => {});
+    await this.flush();
+    this.#closed = true;
     this.#life.abort();
     try {
       this.#store.close();
@@ -531,7 +540,7 @@ export class MetricsCollector {
   }
 
   #onSpanEnd(state: ActiveSpanState, parentSpan: ActiveSpanState | undefined): void {
-    if (this.#closed) return;
+    if (this.#closed || this.#closing) return;
     if (state.name === "pi.ai.request" || state.name === "pi.ai.poll") {
       const attrs = state.attributes;
       const durationMs = Math.max(0, performance.now() - state.startClock);

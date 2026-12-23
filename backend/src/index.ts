@@ -167,6 +167,7 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
       () => workspaceFiles?.close(),
       () => threadDirectory?.close(),
       () => stopSubagentWatch?.(),
+      () => metrics?.flush(),
       () => h?.close(context),
       () => mcp?.close(),
       () => metrics?.close(),
