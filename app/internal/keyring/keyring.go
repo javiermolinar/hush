@@ -3,8 +3,10 @@
 package keyring
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -32,6 +34,9 @@ type request struct {
 // record only on successful read; empty output means no item. All failure
 // detail stays off stdout and stderr. The caller maps the exit status.
 func Run(in io.Reader, out io.Writer) int {
+	return run(in, out, false)
+}
+func run(in io.Reader, out io.Writer, readsOnly bool) int {
 	const limit = maxCredential + 1024
 	data, err := io.ReadAll(io.LimitReader(in, limit+1))
 	if err != nil || len(data) == 0 || len(data) > limit {
@@ -49,6 +54,9 @@ func Run(in io.Reader, out io.Writer) int {
 		req.Provider = authproviders.Default // Preserve the original Codex item and request format.
 	}
 	if _, ok := authproviders.Lookup(req.Provider); !ok {
+		return 2
+	}
+	if readsOnly && req.Operation != "get" {
 		return 2
 	}
 	switch req.Operation {
@@ -96,4 +104,33 @@ func validScope(s string) bool {
 
 func validRecord(data []byte) bool {
 	return len(data) > 2 && len(data) <= maxCredential && data[0] == '{' && json.Valid(data)
+}
+
+// RunReads is a bounded, read-only private pipe. Use the same validation,
+// timeout and fresh platform lookup as the single-operation helper.
+func RunReads(in io.Reader, out io.Writer) int {
+	reader := bufio.NewReaderSize(in, 1024)
+	for i := 0; i < 128; i++ {
+		line, err := reader.ReadSlice('\n')
+		if err == io.EOF && len(line) == 0 {
+			return 0
+		}
+		if err != nil {
+			return 2
+		}
+		var response bytes.Buffer
+		code := run(bytes.NewReader(line), &response, true)
+		var header [5]byte
+		header[0] = byte(code)
+		binary.BigEndian.PutUint32(header[1:], uint32(response.Len()))
+		_, err = out.Write(header[:])
+		if err == nil && response.Len() > 0 {
+			_, err = out.Write(response.Bytes())
+		}
+		clear(response.Bytes())
+		if err != nil {
+			return 2
+		}
+	}
+	return 0
 }
