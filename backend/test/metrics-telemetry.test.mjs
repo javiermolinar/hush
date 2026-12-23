@@ -879,7 +879,8 @@ async function checkActiveTurn(t, retry) {
   for (let i = 0; i < 100; i++) {
     await delay(1);
     await collector.flush();
-    if (store.queryGenerations().filter(g => g.entryId !== null && g.durationMs !== null).length === rounds + 1) break;
+    const timed = store.queryGenerations().filter(g => g.entryId !== null && g.durationMs !== null);
+    if (timed.length === rounds + 1 + Number(retry)) break;
   }
   assert.deepEqual(errors, []);
   assert.equal(midway.run.settlement, null);
@@ -1043,8 +1044,9 @@ test("timing changes invalidate the projected conversation, not all older active
   const collector = new MetricsCollector({ store });
   t.after(() => collector.close());
   const scans = new Map();
+  let publish;
   collector.attach({
-    observeCommits() { return { detach() {} }; },
+    observeCommits(observer) { publish = observer.advance; return { detach() {} }; },
     async snapshot() { return {}; },
   }, {
     async conversation(id) { return { id }; },
@@ -1078,5 +1080,15 @@ test("timing changes invalidate the projected conversation, not all older active
   await timing(1, 9);
   assert.equal(scans.get(1), 8);
   assert.equal(store.getRun("sub:3").turnRounds, 2);
+  assert.equal(store.getGeneration("entry:8").attempt, 2);
+
+  // Move 7 behind 8 and 9, then evict 8 alone from the 2,048-slot cache.
+  await timing(1, 7, 2);
+  for (let i = 0; i < 2046; i++) await timing(0, 10 + i);
+  scans.clear();
+  publish({ changes: [1, 2].map(id => ({ type: "conversation", value: { id } })) });
+  await collector.flush({ strict: true });
+  assert.equal(scans.get(1), 10);
+  assert.equal(scans.get(2), 0);
   assert.equal(store.getGeneration("entry:8").attempt, 2);
 });
