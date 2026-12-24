@@ -46,7 +46,7 @@ The server starts on demand. To start it at login instead, see
 
 ### First run
 
-In Hush, use `/login` to sign in and `/model` to choose a model. Only trust
+Hush reads your model providers from the env vars. Use `/login` to sign in and `/model` to choose a model. Only trust
 workspaces you know: tools run with the server user’s permissions. You can
 change your decision with `/trust`.
 
@@ -63,6 +63,17 @@ Hush used less memory than Pi and OMP with one to eight conversations open.
 From three to eight, it even beat Rust-based harnesses like Codex and Goose.
 
 ![Total physical memory across all open clients. From one to eight conversations, Hush grew from 72 to 186 MiB, Goose from 41 to 271 MiB, Codex from 38 to 334 MiB and OMP from 206 to 1,871 MiB.](docs/assets/total-memory.png)
+
+## Hush on Terminal-Bench
+
+**Hush passed all 61 matched runs and averaged 52.92 seconds per task.**
+
+![Pass rate and mean agent time per task: Hush 100% in 52.92 s, Goose 98.36% in 65.29 s, OMP 98.36% in 67.94 s, Pi 95.08% in 86.25 s and Crush 86.89% in 57.07 s.](docs/assets/pass-rate-vs-time.png)
+
+**Hush had the lowest estimated cost per task: $0.02363.** We averaged token
+costs over the 60 matched runs with usage data for all five harnesses.
+
+![Mean estimated cost per task: Hush $0.02363, Pi $0.02439, Goose $0.02703, OMP $0.03553 and Crush $0.03784.](docs/assets/pass-rate-vs-cost.png)
 
 ## Learn more
 
