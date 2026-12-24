@@ -9,7 +9,8 @@ import { fauxAssistantMessage, fauxText, fauxThinking } from "@earendil-works/pi
 import { createRegistry, defineExtension, defineTask, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { ThreadDirectory } from "../../dist/backend/src/thread-directory.js";
-import { ThreadPresentationDoc } from "../../dist/backend/src/thread-presentation.js";
+import { subagentWorkerKind } from "../../dist/backend/src/subagent-writers.js";
+import { threadActivity, ThreadPresentationDoc } from "../../dist/backend/src/thread-presentation.js";
 
 test("directory searches workspace names, titles and committed chat before paging", { timeout: 10_000 }, async t => {
   const dir = await mkdtemp("/tmp/hush-thread-search-");
@@ -156,4 +157,33 @@ test("concurrent FTS searches wait for in-flight multi-page chat indexing", asyn
     await h?.close(context);
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("threadActivity keeps waiting, completing, and subagent workers running while surfacing parked tools", () => {
+  const node = (id, conversationId, kind, state, extra = {}) => ({
+    id, kind, conversationId, background: false, abortRequested: false, conversations: [], state, ...extra,
+  });
+  const act = (...nodes) => threadActivity({ tasks: Object.fromEntries(nodes.map(n => [String(n.id), n])) });
+
+  // Waiting parent with no parked child (e.g. just after a tool completed) stays running.
+  assert.equal(act(node(1, 10, "pi.generation", { status: "waiting", phase: "tools", on: [2], policy: "allSettled" })).get(10), "running");
+  // Completing parent draining work stays running.
+  assert.equal(act(node(1, 10, "pi.generation", { status: "completing", outcome: "completed" })).get(10), "running");
+  // Waiting parent with a sleeping subagent worker stays running (subagent awaits child submission).
+  assert.equal(act(
+    node(1, 10, "pi.generation", { status: "waiting", phase: "tools", on: [2], policy: "allSettled" }),
+    node(2, 10, subagentWorkerKind, { status: "sleeping", phase: "settle" }, { owner: 1 }),
+  ).get(10), "running");
+  // Waiting parent with a genuinely sleeping tool is parked.
+  assert.equal(act(
+    node(1, 10, "pi.generation", { status: "waiting", phase: "tools", on: [2], policy: "allSettled" }),
+    node(2, 10, "pi.tool", { status: "sleeping", phase: "execute", until: 999 }, { owner: 1 }),
+  ).get(10), "parked");
+  // Runnable foreground child overrides a blocked parent.
+  assert.equal(act(
+    node(1, 10, "pi.generation", { status: "waiting", phase: "tools", on: [2], policy: "allSettled" }, { blocked: "missing_task" }),
+    node(2, 10, "pi.tool", { status: "running", phase: "execute" }, { owner: 1 }),
+  ).get(10), "running");
+  // Background sleeping task with until is scheduled.
+  assert.equal(act(node(1, 10, "hush.schedule", { status: "sleeping", phase: "wait", until: 999 }, { background: true })).get(10), "scheduled");
 });

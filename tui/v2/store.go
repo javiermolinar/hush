@@ -179,6 +179,7 @@ type Store struct {
 	ImagesRev uint64
 
 	ActiveState         *sdk.State
+	activeSnapshotLive  bool // true after ApplySnapshot for the current ActiveThreadID
 	DraftModel          *sdk.Model // staged model before the first thread exists
 	DraftThinking       string     // staged thinking level before the first thread exists
 	DraftThinkingLevels []string
@@ -368,7 +369,7 @@ func (s *Store) applyDirectory(rows []sdk.ThreadDirectoryRow, workspaces []*sdk.
 		info.WorkspaceID = wsID
 		info.WorkspaceName = wsName
 		info.Title = row.Title
-		info.Status = row.Status
+		info.Status = s.reconcileDirectoryStatus(row.ID, info.Status, row.Status)
 		info.LastMessageMS = row.LastMessageMS
 		info.Checkout = row.Checkout
 		info.Archived = row.Archived
@@ -549,7 +550,7 @@ func (s *Store) ApplyDirectoryWatch(report sdk.ThreadDirectoryReport, now time.T
 			info.Title = row.Title
 		}
 		if row.Status != "" {
-			info.Status = row.Status
+			info.Status = s.reconcileDirectoryStatus(row.ID, info.Status, row.Status)
 		}
 		if row.LastMessageMS > info.LastMessageMS {
 			info.LastMessageMS = row.LastMessageMS
@@ -816,6 +817,7 @@ func (s *Store) SetActiveThread(id sdk.ID) {
 	}
 	s.saveWarmActiveThread()
 	s.ActiveThreadID = id
+	s.activeSnapshotLive = false
 	if id.Valid() {
 		s.DraftModel = nil
 		s.DraftThinking = ""
@@ -829,15 +831,34 @@ func (s *Store) SetActiveThread(id sdk.ID) {
 	if id.Valid() {
 		if warm := s.warmThreads[id]; warm != nil && warm.transcript != nil {
 			s.Transcript = warm.transcript
-			s.ActiveState = warm.activeState
+			staleWarmRun := false
+			if info := s.Threads[id]; info != nil && info.Status != "" && info.Status != "running" {
+				staleWarmRun = true
+			}
+			if warm.activeState != nil && staleWarmRun &&
+				(warm.activeState.Run != nil || len(warm.activeState.Compactions) > 0 || warm.activeState.Streaming != nil || len(warm.activeState.Tools) > 0) {
+				cp := *warm.activeState
+				cp.Run = nil
+				cp.Compactions = nil
+				cp.Streaming = nil
+				cp.Tools = nil
+				s.ActiveState = &cp
+			} else {
+				s.ActiveState = warm.activeState
+			}
 			s.HistoryComplete = warm.historyComplete
 			s.OldestEntryID = warm.oldestEntryID
 			s.GitDiff = warm.gitDiff
 			s.Subagents = warm.subagents
 			s.SubagentUsage = warm.subagentUsage
 			s.ActivePlanActivity = warm.planActivity
-			s.RunTaskID = warm.runTaskID
-			s.RunStartedAt = warm.runStartedAt
+			if staleWarmRun {
+				s.RunTaskID = ""
+				s.RunStartedAt = time.Time{}
+			} else {
+				s.RunTaskID = warm.runTaskID
+				s.RunStartedAt = warm.runStartedAt
+			}
 			s.StoppedTaskID = warm.stoppedTaskID
 			s.StoppedAt = warm.stoppedAt
 		} else {
@@ -900,6 +921,7 @@ func (s *Store) ApplySnapshot(snap sdk.Snapshot, now time.Time) bool {
 	s.ConnectErr = ""
 	st := snap.State
 	s.ActiveState = &st
+	s.activeSnapshotLive = true
 	s.reconcileAdmittedQueue(&st, now)
 	if st.Thread.Owner != nil {
 		if info := s.Threads[st.Thread.ID]; info != nil {
@@ -978,8 +1000,12 @@ func (s *Store) ApplySnapshot(snap sdk.Snapshot, now time.Time) bool {
 				info.InputStartedAt = now
 				info.attentionSeq = s.allocAttentionSeq()
 			}
-		case len(st.Window.Entries) > 0 && info.Status == "running":
-			info.Status = "done"
+		case info.Status == "running":
+			if len(st.Window.Entries) > 0 {
+				info.Status = "done"
+			} else {
+				info.Status = "idle"
+			}
 			info.RunStartedAt = time.Time{}
 			info.InputStartedAt = time.Time{}
 		}
@@ -1084,7 +1110,9 @@ func (s *Store) ApplyIntroErr(err error) {
 func (s *Store) ApplyGitDiff(update sdk.GitDiffUpdate) {
 	if update.Err != nil {
 		s.GitDiffErr = update.Err
-		if update.Revision != "" {
+		// Keep the last observed summary across transient subprocess/timeout
+		// failures so ±N +A -R does not blink off and back on.
+		if update.Revision != "" && !sdk.IsCode(update.Err, "internal") && !sdk.IsCode(update.Err, "limit") {
 			s.GitDiff = nil
 		}
 		return
@@ -1162,6 +1190,9 @@ func (s *Store) ThreadIsRunning(id sdk.ID) bool {
 		return false
 	}
 	if id == s.ActiveThreadID && s.ActiveState != nil {
+		if s.activeSnapshotLive {
+			return s.ActiveState.Run != nil || len(s.ActiveState.Compactions) > 0
+		}
 		if s.ActiveState.Run != nil || len(s.ActiveState.Compactions) > 0 {
 			return true
 		}
@@ -1170,6 +1201,39 @@ func (s *Store) ThreadIsRunning(id sdk.ID) bool {
 		return true
 	}
 	return false
+}
+
+// reconcileDirectoryStatus prevents lagging directory snapshots or task-graph
+// projections from overriding the active thread's live Watch state.
+func (s *Store) reconcileDirectoryStatus(id sdk.ID, current, incoming string) string {
+	if id != s.ActiveThreadID || !s.activeSnapshotLive || s.ActiveState == nil {
+		return incoming
+	}
+	st := s.ActiveState
+	if st.Run != nil || len(st.Compactions) > 0 {
+		// Ignore stale idle/done listings while a live run is active, but allow
+		// attention/abort transitions if dirWatch arrives slightly ahead of Watch.
+		if incoming == "" || incoming == "idle" || incoming == "done" {
+			return "running"
+		}
+		return incoming
+	}
+	if incoming != "running" {
+		return incoming
+	}
+	if current != "" && current != "running" {
+		return current
+	}
+	switch {
+	case st.Failure != nil && st.Failure.Reason == "aborted":
+		return "stopped"
+	case st.Failure != nil && st.Failure.Reason != "reset" && st.Failure.Reason != "nothing_to_answer":
+		return "failed"
+	case len(st.Window.Entries) > 0:
+		return "done"
+	default:
+		return "idle"
+	}
 }
 
 // RunningThreadCount returns the number of currently running threads in this

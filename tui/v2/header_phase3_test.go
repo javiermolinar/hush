@@ -261,3 +261,156 @@ func TestAttentionTransitionDuringIndexing(t *testing.T) {
 		})
 	}
 }
+
+func TestActiveStatusDoesNotFlickerOnLaggingDirectory(t *testing.T) {
+	t.Run("lagging_running_after_run_finishes", func(t *testing.T) {
+		m, fb := newGoldenFixtureModel(t, Options{ReducedMotion: true})
+		defer m.Close()
+		m.Update(tea.WindowSizeMsg{Width: 140, Height: 36})
+
+		// Active thread "3" finishes running via its live Watch snapshot.
+		st := *m.store.ActiveState
+		st.Run = nil
+		st.Streaming = nil
+		st.Tools = nil
+		m.Update(threadStateMsg{
+			token:    m.threadFeed.token,
+			threadID: "3",
+			update:   sdk.StateUpdate{Snapshot: sdk.Snapshot{Epoch: "e1", Rev: 2, State: st}},
+		})
+		if m.store.IsRunning() || m.store.Threads["3"].Status != "done" {
+			t.Fatalf("expected active thread idle/done after snapshot, running=%v status=%q", m.store.IsRunning(), m.store.Threads["3"].Status)
+		}
+
+		// A lagging directory watch update still reporting "running" must not
+		// flicker the status bar back to THINKING or prompt to "steer ›".
+		staleRow := fb.threads[0]
+		staleRow.Status = "running"
+		m.Update(dirWatchMsg{
+			token: m.dirWatch.token,
+			update: sdk.ThreadDirectoryUpdate{
+				Report: sdk.ThreadDirectoryReport{Threads: []sdk.ThreadDirectoryRow{staleRow}},
+			},
+		})
+		if m.store.IsRunning() || m.store.Threads["3"].Status != "done" {
+			t.Fatalf("lagging dirWatchMsg resurrected running state: running=%v status=%q", m.store.IsRunning(), m.store.Threads["3"].Status)
+		}
+		plain := ansi.Strip(m.View().Content)
+		if strings.Contains(plain, "THINKING") || strings.Contains(plain, "steer ›") {
+			t.Fatalf("status bar or prompt flickered to running after lagging dirWatchMsg:\n%s", plain)
+		}
+
+		// A 60s full directory refresh with stale "running" must also not flicker.
+		staleList := append([]sdk.ThreadDirectoryRow(nil), fb.threads...)
+		staleList[0].Status = "running"
+		m.Update(dirLoadedMsg{seq: m.dirSeq, threads: staleList, workspaces: fb.workspaces})
+		if m.store.IsRunning() || m.store.Threads["3"].Status != "done" {
+			t.Fatalf("lagging dirLoadedMsg resurrected running state: running=%v status=%q", m.store.IsRunning(), m.store.Threads["3"].Status)
+		}
+	})
+
+	t.Run("empty_thread_clears_running_and_ignores_lagging_running", func(t *testing.T) {
+		m, fb := newGoldenFixtureModel(t, Options{ReducedMotion: true})
+		defer m.Close()
+		st := sdk.State{Thread: sdk.Thread{ID: "3"}, Agent: m.store.ActiveState.Agent}
+		m.Update(threadStateMsg{
+			token:    m.threadFeed.token,
+			threadID: "3",
+			update:   sdk.StateUpdate{Snapshot: sdk.Snapshot{Epoch: "e1", Rev: 2, State: st}},
+		})
+		if m.store.IsRunning() || m.store.Threads["3"].Status != "idle" {
+			t.Fatalf("empty idle snapshot left thread running: running=%v status=%q", m.store.IsRunning(), m.store.Threads["3"].Status)
+		}
+		staleRow := fb.threads[0]
+		staleRow.Status = "running"
+		m.Update(dirWatchMsg{
+			token: m.dirWatch.token,
+			update: sdk.ThreadDirectoryUpdate{
+				Report: sdk.ThreadDirectoryReport{Threads: []sdk.ThreadDirectoryRow{staleRow}},
+			},
+		})
+		if m.store.IsRunning() || m.store.Threads["3"].Status != "idle" {
+			t.Fatalf("lagging dirWatchMsg resurrected empty running state: running=%v status=%q", m.store.IsRunning(), m.store.Threads["3"].Status)
+		}
+	})
+
+	t.Run("lagging_done_while_run_is_active_preserves_running_and_timer", func(t *testing.T) {
+		m, fb := newGoldenFixtureModel(t, Options{ReducedMotion: true})
+		defer m.Close()
+		started := m.store.Threads["3"].RunStartedAt
+		if started.IsZero() {
+			t.Fatal("expected non-zero RunStartedAt for running thread")
+		}
+		staleRow := fb.threads[0]
+		staleRow.Status = "done"
+		m.Update(dirWatchMsg{
+			token: m.dirWatch.token,
+			update: sdk.ThreadDirectoryUpdate{
+				Report: sdk.ThreadDirectoryReport{Threads: []sdk.ThreadDirectoryRow{staleRow}},
+			},
+		})
+		if !m.store.IsRunning() || m.store.Threads["3"].Status != "running" {
+			t.Fatalf("lagging dirWatchMsg downgraded running state: running=%v status=%q", m.store.IsRunning(), m.store.Threads["3"].Status)
+		}
+		if !m.store.Threads["3"].RunStartedAt.Equal(started) {
+			t.Fatalf("lagging dirWatchMsg cleared RunStartedAt: got %v, want %v", m.store.Threads["3"].RunStartedAt, started)
+		}
+		staleList := append([]sdk.ThreadDirectoryRow(nil), fb.threads...)
+		staleList[0].Status = "idle"
+		m.Update(dirLoadedMsg{seq: m.dirSeq, threads: staleList, workspaces: fb.workspaces})
+		if !m.store.IsRunning() || m.store.Threads["3"].Status != "running" {
+			t.Fatalf("lagging dirLoadedMsg downgraded running state: running=%v status=%q", m.store.IsRunning(), m.store.Threads["3"].Status)
+		}
+	})
+
+	t.Run("warm_thread_finished_in_background_does_not_flash_running_on_switch", func(t *testing.T) {
+		m, fb := newGoldenFixtureModel(t, Options{ReducedMotion: true})
+		defer m.Close()
+		// Leave running thread "3" so its warm snapshot caches Run != nil.
+		m.store.SetActiveThread("5")
+		doneRow := fb.threads[0]
+		doneRow.Status = "done"
+		m.Update(dirWatchMsg{
+			token: m.dirWatch.token,
+			update: sdk.ThreadDirectoryUpdate{
+				Report: sdk.ThreadDirectoryReport{Threads: []sdk.ThreadDirectoryRow{doneRow}},
+			},
+		})
+		// Switch back to "3" before a fresh Watch snapshot arrives.
+		m.store.SetActiveThread("3")
+		if m.store.IsRunning() {
+			t.Fatal("warm thread that finished in background flashed IsRunning=true on switch")
+		}
+	})
+}
+
+func TestApplyGitDiffRetainsSummaryOnTransientErrors(t *testing.T) {
+	s := NewStore("/work/hush")
+	add, rem := int64(12), int64(4)
+	s.ApplyGitDiff(sdk.GitDiffUpdate{
+		Revision: "rev-1",
+		Summary: sdk.GitDiffSummary{
+			Revision: "rev-1",
+			Range:    sdk.GitDiffHead,
+			Branch:   "main",
+			Files:    []sdk.GitDiffFile{{Path: "tui/v2/store.go", Status: "M", Added: &add, Removed: &rem, Text: true}},
+		},
+	})
+	for _, code := range []string{"internal", "limit"} {
+		s.ApplyGitDiff(sdk.GitDiffUpdate{
+			Revision: "err-" + code,
+			Err:      &sdk.ServerError{Code: code, Message: "transient failure"},
+		})
+		files, gotAdd, gotRem := s.DiffLineTotals()
+		if files != 1 || gotAdd != 12 || gotRem != 4 {
+			t.Fatalf("transient %s error wiped git diff summary: got (%d, +%d, -%d)", code, files, gotAdd, gotRem)
+		}
+	}
+	s.ApplyGitDiff(sdk.GitDiffUpdate{
+		Revision: "err-invalid",
+		Err:      &sdk.ServerError{Code: "invalid_request", Message: "Git review is unavailable for this worktree."},
+	})
+	if files, _, _ := s.DiffLineTotals(); files != 0 {
+		t.Fatalf("permanent invalid_request error should clear git diff summary, got %d files", files)
+	}
+}

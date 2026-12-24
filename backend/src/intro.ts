@@ -10,6 +10,7 @@ import type { IntroAction, IntroAttention, IntroHost, IntroQuery, IntroReport, I
 import { checkPreparedModel } from "../../server/src/durable.js";
 import { WireError } from "../../server/src/wire.js";
 import type { StandaloneResources } from "./resources.js";
+import { subagentWorkerKind } from "./subagent-writers.js";
 import { actionableFailure, displayTitle, failureDetail, ThreadPresentationDoc, threadLabel } from "./thread-presentation.js";
 import { loadSkillHint, loadSkillName } from "./workspace-skills.js";
 
@@ -62,7 +63,7 @@ function activity(graph: TaskGraph) {
     const item = byThread.get(owner.conversationId) ?? { runnable: false };
     if (node.blocked) item.parked ??= { reason: node.blocked.replaceAll("_", " ") };
     else if (node.state.status === "running" || node.state.status === "pending") item.runnable = true;
-    else if (node.state.status === "sleeping" && node.kind !== "pi.generation") {
+    else if (node.state.status === "sleeping" && node.kind !== "pi.generation" && node.kind !== subagentWorkerKind) {
       const until = node.state.until;
       if (until !== undefined && uint(until) && (!item.parked || item.parked.untilMs === undefined || until < item.parked.untilMs)) {
         item.parked = { untilMs: until };

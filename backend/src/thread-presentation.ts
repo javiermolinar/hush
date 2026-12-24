@@ -1,5 +1,6 @@
 import { defineDoc, type ConversationId, type RunFailure, type RunFailureReason, type TaskGraph, type Tx } from "@earendil-works/pi-durable";
 import type { ThreadStatus } from "../../server/src/thread-directory.js";
+import { subagentWorkerKind } from "./subagent-writers.js";
 import type { ManagedCheckout } from "./worktrees.js";
 
 // Display metadata does not change the Durable run, its inputs or their terminal outcomes.
@@ -107,11 +108,13 @@ export function actionableFailure(reason: RunFailureReason) {
 
 // Use the live task graph only for current activity. A foreground retry is
 // still a run, a sleeping tool is parked, and a future background wake is
-// scheduled. A blocked parent can't mask a runnable foreground child.
+// scheduled. A blocked parent can't mask a runnable foreground child, while
+// waiting/completing tasks and sleeping subagent workers stay running unless
+// another task on the thread is actually parked.
 export function threadActivity(graph: TaskGraph) {
-  const states = new Map<ConversationId, "running" | "parked" | "scheduled">();
-  const ranks: Record<string, number> = { running: 3, parked: 2, scheduled: 1 };
+  const ranked = new Map<ConversationId, number>();
   const roots = new Map<number, { thread: ConversationId; background: boolean }>();
+  const rankRunnable = 4, rankParked = 3, rankActive = 2, rankScheduled = 1;
   for (const node of Object.values(graph.tasks)) {
     let root = { thread: node.conversationId, background: node.background };
     let cursor = node;
@@ -125,13 +128,18 @@ export function threadActivity(graph: TaskGraph) {
     }
     roots.set(node.id, root);
     const state = node.state;
-    const status = node.blocked ? (root.background ? undefined : "parked")
-      : state.status === "pending" || state.status === "running" ? "running"
-      : state.status === "sleeping" ? (root.background ? (state.until === undefined ? undefined : "scheduled")
-        : node.kind === "pi.generation" && state.until !== undefined ? "running" : "parked")
-      : root.background ? undefined : "parked";
-    const previous = states.get(root.thread);
-    if (status && (!previous || ranks[status]! > ranks[previous]!)) states.set(root.thread, status);
+    const rank = node.blocked ? (root.background ? 0 : rankParked)
+      : state.status === "pending" || state.status === "running" ? rankRunnable
+      : state.status === "sleeping" ? (root.background ? (state.until === undefined ? 0 : rankScheduled)
+        : node.kind === "pi.generation" && state.until !== undefined ? rankRunnable
+        : node.kind === subagentWorkerKind ? rankActive : rankParked)
+      : root.background ? 0 : rankActive;
+    const previous = ranked.get(root.thread) ?? 0;
+    if (rank > previous) ranked.set(root.thread, rank);
+  }
+  const states = new Map<ConversationId, "running" | "parked" | "scheduled">();
+  for (const [id, rank] of ranked) {
+    states.set(id, rank === rankParked ? "parked" : rank === rankScheduled ? "scheduled" : "running");
   }
   return states as ReadonlyMap<ConversationId, ThreadStatus>;
 }
