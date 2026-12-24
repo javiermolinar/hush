@@ -10,14 +10,17 @@ mise run test
 mise run test:race
 ```
 
-[CI](.github/workflows/ci.yml) runs these checks on Linux amd64 and macOS arm64, including the TUI
-geometry, golden frames and frame budgets. The Go race run uses `-short` to skip timing checks.
-Linux also checks Go formatting, verifies the SDK schema
-copies (`go generate ./sdk`), and verifies the embedded release binary at the minimum supported Node
-version. For a source-only gate, dispatch CI on the review branch with `source_only=true`. Both
-platforms still run the source and race checks; only the installable-binary check is skipped. This
-option does not change push or pull-request checks. The normal tests use local fixtures and don't
-need API keys. Live provider and real OS keyring checks remain opt-in.
+[CI](.github/workflows/ci.yml) runs these checks on Linux amd64 on every push and pull request,
+including the TUI geometry, golden frames and frame budgets, Go formatting, SDK schema copies
+(`go generate ./sdk`), the short Go race run, and the embedded release binary at the minimum
+supported Node version. [CI (macOS)](.github/workflows/ci-macos.yml) runs the macOS arm64 suite on
+a daily schedule and via manual dispatch, decoupled from `CI` so hosted macOS runner capacity
+outages don't block merges; [Release candidate](.github/workflows/release-candidate.yml) and
+[Publish release](.github/workflows/release.yml) also verify macOS arm64 and amd64 natively. For a
+source-only gate, dispatch CI on the review branch with `source_only=true`; only the
+installable-binary check is skipped. This option does not change push or pull-request checks. The
+normal tests use local fixtures and don't need API keys. Live provider and real OS keyring checks
+remain opt-in.
 
 [Security](.github/workflows/security.yml) scans reachable Git history with Gitleaks, checks workflow
 syntax and security with actionlint and zizmor, and checks the npm lockfile for high and critical
@@ -176,7 +179,7 @@ go test -count=1 -v ./sdk -run '^TestMetadataPoolRoundTrips$'
    or approve pull requests. Use GitHub-hosted runners for untrusted PRs. The workflows pin external
    actions to full commit SHAs.
 3. **Protect `main`** after the checks have run on GitHub, if supported by your plan. Require PRs and
-   the `Test (Linux)`, `Test (macOS)`, `Repository security`, and `Dependency audit` checks. Review
+   the `Test (Linux)`, `Repository security`, and `Dependency audit` checks. Review
    workflow and scanner config changes, and block force pushes and deletion.
 4. **Install the [Renovate GitHub App](https://github.com/apps/renovate)** for this repository only.
    [Its config](.github/renovate.json) schedules routine updates and lockfile maintenance weekly,

@@ -31,16 +31,8 @@ env:
 
 jobs:
   test:
-    name: Test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: Linux
-            runner: ubuntu-24.04
-          - os: macOS
-            runner: macos-15
-    runs-on: ${{ matrix.runner }}
+    name: Test (Linux)
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,7 +42,6 @@ jobs:
         with:
           version: 2026.11.12 # renovate: jdx/mise
       - name: Check Go formatting and SDK schema copies
-        if: runner.os == 'Linux'
         run: |
           unformatted=$(git ls-files -z -- '*.go' | xargs -0 gofmt -l)
           if [[ -n "$unformatted" ]]; then
@@ -76,7 +67,7 @@ jobs:
       - name: Run short Go tests with the race detector
         run: mise run --skip-deps test:race
       - name: Verify the installable binary at minimum Node
-        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || !inputs.source_only)
+        if: github.event_name != 'workflow_dispatch' || !inputs.source_only
         env:
           HUSH_PERF_MODE: report
         run: mise run release
