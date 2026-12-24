@@ -2,6 +2,12 @@
   <img src="docs/assets/hush-banner.gif" alt="Hush" width="720">
 </p>
 <p align="center"><strong>Fast, durable coding agents in your terminal</strong></p>
+<p align="center">
+  <a href="https://github.com/javiermolinar/hush/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/javiermolinar/hush/ci.yml?branch=main&amp;label=CI" alt="CI"></a>
+  <a href="https://github.com/javiermolinar/hush/actions/workflows/security.yml"><img src="https://img.shields.io/github/actions/workflow/status/javiermolinar/hush/security.yml?branch=main&amp;label=Security" alt="Security"></a>
+  <a href="https://github.com/javiermolinar/hush/releases/latest"><img src="https://img.shields.io/github/v/release/javiermolinar/hush" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/javiermolinar/hush" alt="License"></a>
+</p>
 
 Just another harness?
 
