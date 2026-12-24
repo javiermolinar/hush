@@ -179,7 +179,7 @@ type Store struct {
 	ImagesRev uint64
 
 	ActiveState         *sdk.State
-	activeSnapshotLive  bool // true after ApplySnapshot for the current ActiveThreadID
+	activeSnapshotLive  bool       // true after ApplySnapshot for the current ActiveThreadID
 	DraftModel          *sdk.Model // staged model before the first thread exists
 	DraftThinking       string     // staged thinking level before the first thread exists
 	DraftThinkingLevels []string
