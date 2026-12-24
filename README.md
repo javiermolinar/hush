@@ -48,7 +48,7 @@ change your decision with `/trust`.
 
 **37 ms to start typing in the first terminal. 29 ms in the eighth.**
 
-![Median time to type in the newest terminal. At eight conversations, Hush took 29 ms, Crush 88 ms, Claude Code 119 ms, Goose 124 ms, Pi 220 ms, Codex 291 ms and OMP 917 ms.](docs/assets/time-to-prompt.svg)
+![Median time to type in the newest terminal. At eight conversations, Hush took 29 ms, Crush 88 ms, Claude Code 119 ms, Goose 124 ms, Pi 220 ms, Codex 291 ms and OMP 917 ms.](docs/assets/time-to-prompt.png)
 
 
 ## Hush scales
@@ -56,7 +56,7 @@ change your decision with `/trust`.
 Hush used less memory than Pi and OMP with one to eight conversations open.
 From three to eight, it even beat Rust-based harnesses like Codex and Goose.
 
-![Total physical memory across all open clients. From one to eight conversations, Hush grew from 72 to 186 MiB, Goose from 41 to 271 MiB, Codex from 38 to 334 MiB and OMP from 206 to 1,871 MiB.](docs/assets/total-memory.svg)
+![Total physical memory across all open clients. From one to eight conversations, Hush grew from 72 to 186 MiB, Goose from 41 to 271 MiB, Codex from 38 to 334 MiB and OMP from 206 to 1,871 MiB.](docs/assets/total-memory.png)
 
 ## Learn more
 
