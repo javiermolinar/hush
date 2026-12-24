@@ -26,7 +26,8 @@ async function profile(t, native = false) {
   const env = { HOME: home, PATH: dirname(process.execPath) + ':/usr/bin:/bin', LANG: 'C' };
   const cli = (...args) => invoke(binary, args, env, 50_000);
   t.after(async () => {
-    if (native && await stat(join(agent, 'supervisor-v1.json')).catch(() => null)) {
+    if (native && (await stat(join(agent, 'state', 'supervisor-v1.json')).catch(() => null) ||
+        await stat(join(agent, 'supervisor-v1.json')).catch(() => null))) {
       ok(await cli('service', 'uninstall'));
     }
     if (!realHome) await rm(home, { recursive: true, force: true });
@@ -91,16 +92,16 @@ test('supervisor owns managed start, ignores idle, and wakes a parked Durable to
   assert.match(ok(await f.cli('service', 'status')), /active, .* need attention/);
   proc.kill('SIGTERM');
   assert.deepEqual(await close, { code: 0, signal: null });
-  await writeFile(join(f.agent, 'supervisor-hold-v1'), 'paused\n', { mode: 0o600 });
+  await writeFile(join(f.agent, 'state', 'supervisor-hold-v1'), 'paused\n', { mode: 0o600 });
   ok(await invoke(binary, argv, f.env));
   assert.match((await f.cli('status')).stderr, /service is paused/);
   assert.match((await f.cli('restart')).stderr, /service owns this backend/);
   assert.match((await f.cli('status')).stderr, /service is paused/);
-  await rm(join(f.agent, 'supervisor-hold-v1'));
+  await rm(join(f.agent, 'state', 'supervisor-hold-v1'));
   // An unknown persistent cutover record must not be opened by restart.
   await writeFile(join(f.agent, 'store-cutover', 'state.json'), '{}', { mode: 0o600 });
   ok(await invoke(binary, argv, f.env));
-  assert.match(await readFile(join(f.agent, 'supervisor.log'), 'utf8'), /store is fenced/);
+  assert.match(await readFile(join(f.agent, 'logs', 'supervisor.log'), 'utf8'), /store is fenced/);
   assert.equal((await f.cli('status', '--socket', f.socket)).code, 1);
 });
 
@@ -207,7 +208,7 @@ test('unavailable service keyring never prompts, falls back, or restarts', { tim
   const close = new Promise(resolve => proc.once('close', (code, signal) => resolve({ code, signal })));
   t.after(async () => { if (proc.exitCode === null) proc.kill('SIGTERM'); await close; });
   const first = json(await f.cli('status', '--json'));
-  await eventually(async () => assert.match(await readFile(join(f.agent, 'supervisor.log'), 'utf8'), /keyring is locked or unavailable/i));
+  await eventually(async () => assert.match(await readFile(join(f.agent, 'logs', 'supervisor.log'), 'utf8'), /keyring is locked or unavailable/i));
   assert.equal(json(await f.cli('status', '--json')).epoch, first.epoch);
   await assert.rejects(stat(join(f.agent, 'auth.json')), { code: 'ENOENT' });
   proc.kill('SIGTERM');

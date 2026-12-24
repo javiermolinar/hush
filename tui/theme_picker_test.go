@@ -75,7 +75,7 @@ func chooseThemeForTest(t *testing.T, m *Model, d *dialog, name string) {
 
 func TestThemePickerPreviewCancelAndSave(t *testing.T) {
 	store, dir := themeFixture(t)
-	pref := filepath.Join(store.Home(), ".hush", "theme")
+	pref := filepath.Join(store.Home(), ".hush", "state", "ui.json")
 	writeThemeFixture(t, dir, "broken.json", `{"version":1,"base":"terminal","colors":{"accent":"not a color"}}`)
 	m, _ := demo(t, Options{Fills: FillOff, ReducedMotion: true})
 	darkThemeTerminal(m)
@@ -146,7 +146,7 @@ func TestThemePickerPreviewCancelAndSave(t *testing.T) {
 		t.Fatal("launch theme didn't override saved name")
 	}
 	raw, err := os.ReadFile(pref)
-	if err != nil || string(raw) != "violet\n" {
+	if err != nil || !strings.Contains(string(raw), `"theme":"violet"`) {
 		t.Fatalf("launch override wrote the selection: %q %v", raw, err)
 	}
 }
@@ -180,7 +180,7 @@ func TestThemeSlashPreviewsAndAppliesPreset(t *testing.T) {
 	}
 	assertNotSaved := func() {
 		t.Helper()
-		if _, err := os.Stat(filepath.Join(home, ".hush", "theme")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(home, ".hush", "state", "ui.json")); !os.IsNotExist(err) {
 			t.Fatalf("preview wrote the preference: %v", err)
 		}
 	}
@@ -348,7 +348,7 @@ func TestPresetFollowsTerminalBackground(t *testing.T) {
 
 func TestFillsPreferenceSavesFromThemePicker(t *testing.T) {
 	home := freshThemeHome(t, "")
-	pref := filepath.Join(home, ".hush", "fills")
+	pref := filepath.Join(home, ".hush", "state", "ui.json")
 	m := modelFor(t, Options{ReducedMotion: true})
 	darkThemeTerminal(m)
 	m.Update(tea.WindowSizeMsg{Width: 96, Height: 24})
@@ -387,7 +387,7 @@ func TestFillsPreferenceSavesFromThemePicker(t *testing.T) {
 		t.Fatalf("Enter didn't save fills: %+v", saved)
 	}
 	m.Update(saved)
-	if raw, err := os.ReadFile(pref); err != nil || string(raw) != "off\n" || !strings.Contains(m.notice.text, "fills off") {
+	if raw, err := os.ReadFile(pref); err != nil || !strings.Contains(string(raw), `"fills":"off"`) || !strings.Contains(m.notice.text, "fills off") {
 		t.Fatalf("saved %q (%v), notice %q", raw, err, m.notice.text)
 	}
 	if next := modelFor(t, Options{}); next.themes.fills != FillOff || next.options.Fills != FillOff {
@@ -396,7 +396,7 @@ func TestFillsPreferenceSavesFromThemePicker(t *testing.T) {
 	if next := modelFor(t, Options{Fills: FillOn}); next.themes.fills != FillOn || next.options.Fills != FillOn {
 		t.Fatal("--fills didn't override the saved choice")
 	}
-	if raw, _ := os.ReadFile(pref); string(raw) != "off\n" {
+	if raw, _ := os.ReadFile(pref); !strings.Contains(string(raw), `"fills":"off"`) {
 		t.Fatal("a launch override changed the saved choice")
 	}
 }
@@ -447,7 +447,7 @@ func TestInvalidThemePreservesLastUsablePalette(t *testing.T) {
 	if m.focusedDialog() != d || m.themes.active != start || !strings.Contains(d.themePicker.problem, "version 1") {
 		t.Fatalf("late invalid edit replaced the last usable palette: %+v", d.themePicker)
 	}
-	if _, err := os.Stat(filepath.Join(store.Home(), ".hush/theme")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(store.Home(), ".hush", "state", "ui.json")); !os.IsNotExist(err) {
 		t.Fatalf("saved an invalid choice: %v", err)
 	}
 	press(m, tea.KeyEscape, 0)
@@ -488,7 +488,7 @@ func TestThemeTemplateCopiesWithoutSaving(t *testing.T) {
 	if clipboard != ThemeTemplate() || m.themes.active.Name != "ink" || m.focusedDialog() != nil {
 		t.Fatal("template did not copy or changed the selected theme")
 	}
-	if _, err := os.Stat(filepath.Join(store.Home(), ".hush/theme")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(store.Home(), ".hush", "state", "ui.json")); !os.IsNotExist(err) {
 		t.Fatalf("copying template wrote the selection: %v", err)
 	}
 }

@@ -806,3 +806,19 @@ test("standalone settings persist model defaults and reasoning display without r
   wire.close();
   await app.close();
 });
+
+test("hush.log rotates at 1 MiB and hush.log.1 stays compatible with store checks", async t => {
+  const { config } = await layout(t);
+  const logPath = join(config.dataDir, "hush.log");
+  const rotatedPath = `${logPath}.1`;
+  await writeFile(logPath, Buffer.alloc(1024 * 1024, "x"), { mode: 0o600 });
+  const app = await startBackend(config);
+  await app.close();
+  assert.equal((await stat(rotatedPath)).size, 1024 * 1024);
+  const fresh = await readFile(logPath, "utf8");
+  assert.match(fresh, /listening/);
+  assert.ok(Buffer.byteLength(fresh) < 1024 * 1024);
+  // Restarting with hush.log.1 present succeeds.
+  const again = await startBackend(config);
+  await again.close();
+});

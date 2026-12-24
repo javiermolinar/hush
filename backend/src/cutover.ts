@@ -162,7 +162,7 @@ async function prepare(paths: Paths, from: string, targetBundle: string): Promis
   const original = await checkStoreProfile(paths.runtime, 1);
   if (prior && !markerMatches(original, prior)) throw fail(recovery);
   if (!original || !await privateFile(join(paths.runtime, "owner.sqlite"))) throw fail("No bound format-1 source store.");
-  const allowed = new Set([markerName, historyName, bindingName, "owner.sqlite", "owner.sqlite-journal", "hush.sock", "hush.log",
+  const allowed = new Set([markerName, historyName, bindingName, "owner.sqlite", "owner.sqlite-journal", "hush.sock", "hush.log", "hush.log.1",
     ...sidecars.map(s => historyName + s)]);
   if ((await readdir(paths.runtime)).some(name => !allowed.has(name))) throw fail("Unknown runtime artifacts or managed worktrees; this source cannot be migrated.");
   const transaction = randomUUID(), directory = join(paths.control, transaction);
@@ -305,8 +305,13 @@ export async function runStoreCommand(argv: string[], entry: string) {
   }
   const unlock = await managedWriter(paths);
   try {
-    if (await privateFile(join(paths.agent, "supervisor-v1.json")) &&
-        !await privateFile(join(paths.agent, "supervisor-hold-v1"))) {
+    const stateDir = join(paths.agent, "state");
+    if (await statStorePath(stateDir)) await privateDirectory(stateDir, false);
+    const claimed = await privateFile(join(stateDir, "supervisor-v1.json")) ||
+      await privateFile(join(paths.agent, "supervisor-v1.json"));
+    const held = await privateFile(join(stateDir, "supervisor-hold-v1")) ||
+      await privateFile(join(paths.agent, "supervisor-hold-v1"));
+    if (claimed && !held) {
       throw fail("The login supervisor owns this profile. Run 'hush service pause' before changing the store.");
     }
     const runtime = await statStorePath(paths.runtime), control = await statStorePath(paths.control);

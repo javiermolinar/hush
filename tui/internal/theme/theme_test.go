@@ -51,13 +51,55 @@ func TestSaveSelectionInRoundTrip(t *testing.T) {
 	if err := SaveSelectionIn(dir, "gruvbox", FillOff); err != nil {
 		t.Fatal(err)
 	}
-	th, err := os.ReadFile(filepath.Join(dir, "theme"))
-	if err != nil || strings.TrimSpace(string(th)) != "gruvbox" {
-		t.Fatalf("saved theme = %q, err=%v", string(th), err)
+	raw, err := os.ReadFile(filepath.Join(dir, "state", "ui.json"))
+	if err != nil {
+		t.Fatalf("read state/ui.json: %v", err)
 	}
-	fl, err := os.ReadFile(filepath.Join(dir, "fills"))
-	if err != nil || strings.TrimSpace(string(fl)) != "off" {
-		t.Fatalf("saved fills = %q, err=%v", string(fl), err)
+	if !strings.Contains(string(raw), `"theme":"gruvbox"`) || !strings.Contains(string(raw), `"fills":"off"`) {
+		t.Fatalf("saved ui.json = %q", string(raw))
+	}
+	if _, err := os.Stat(filepath.Join(dir, "theme")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected legacy theme file: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "fills")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected legacy fills file: %v", err)
+	}
+}
+
+func TestLegacyThemeAndFillsFallbackAndMigration(t *testing.T) {
+	home := t.TempDir()
+	agent := filepath.Join(home, ".hush")
+	if err := os.MkdirAll(agent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agent, "theme"), []byte("gruvbox\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agent, "fills"), []byte("off\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(home)
+	if got, err := store.Load(""); err != nil || got.Name != "gruvbox" {
+		t.Fatalf("legacy theme load = %+v, err=%v", got, err)
+	}
+	if got, err := store.LoadFills(); err != nil || got != FillOff {
+		t.Fatalf("legacy fills load = %q, err=%v", got, err)
+	}
+	// Saving fills migrates both preferences into state/ui.json and cleans up legacy files.
+	if err := store.SaveFills(t.Context(), FillOn); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Load(""); err != nil || got.Name != "gruvbox" {
+		t.Fatalf("post-migration theme = %+v, err=%v", got, err)
+	}
+	if got, err := store.LoadFills(); err != nil || got != FillOn {
+		t.Fatalf("post-migration fills = %q, err=%v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(agent, "theme")); !os.IsNotExist(err) {
+		t.Fatalf("legacy theme file was not removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(agent, "fills")); !os.IsNotExist(err) {
+		t.Fatalf("legacy fills file was not removed: %v", err)
 	}
 }
 

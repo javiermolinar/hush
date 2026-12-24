@@ -289,7 +289,7 @@ func TestThemeStoreScopeAndPersistence(t *testing.T) {
 	if _, err := store.Load("huge"); err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("oversize theme: %v", err)
 	}
-	preference := filepath.Join(store.Home(), ".hush", "theme")
+	preference := filepath.Join(store.Home(), ".hush", "state", "ui.json")
 	if err := os.Remove(preference); err != nil {
 		t.Fatal(err)
 	}

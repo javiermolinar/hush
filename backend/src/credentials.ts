@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AuthOperationOptions, Credential, CredentialStore, OAuthCredential } from "@earendil-works/pi-ai";
 import { authProvider, authProviders, defaultAuthProvider } from "./auth-providers.js";
-import { privateFile, type ProfileWrites } from "./profile.js";
+import { privateDirectory, privateFile, type ProfileWrites } from "./profile.js";
 
 const maxCredentialBytes = 64 * 1024; // private pipe and platform helper bound
 const advice = {
@@ -34,10 +34,12 @@ export function keyringUnavailable(error: unknown) {
 }
 
 export async function acquireCredentialLock(dir: string, signal?: AbortSignal) {
-  const path = join(dir, "keyring-lock.sqlite");
+  const stateDir = join(dir, "state");
+  const path = join(stateDir, "keyring-lock.sqlite");
   let db: DatabaseSync;
   try {
     signal?.throwIfAborted();
+    await privateDirectory(stateDir, true);
     const file = await open(path, "wx", 0o600).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "EEXIST") throw error;
     });

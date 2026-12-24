@@ -317,7 +317,7 @@ test("standalone workspace trust uses one exact-directory grant across operation
   const alias = join(cfg.dir, "alias");
   await symlink(cwd, alias);
   assert.deepEqual(await trust("grant", alias), { kind: "directory", path: cwd, trusted: true, dismissed: false });
-  const grantDir = join(cfg.dir, ".hush", "workspace-work-v1");
+  const grantDir = join(cfg.dir, ".hush", "state", "workspace-work-v1");
   assert.equal((await lstat(grantDir)).mode & 0o777, 0o700);
   for (const name of await readdir(grantDir))
     assert.equal((await lstat(join(grantDir, name))).mode & 0o777, 0o600);

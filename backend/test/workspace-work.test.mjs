@@ -214,3 +214,39 @@ test("replacing a trusted directory on disk invalidates its grant", async t => {
   assert.equal((await trust.review(cwd, AbortSignal.timeout(5000))).trusted, false);
   await assert.rejects(trust.require(cwd, AbortSignal.timeout(5000)), /not trusted for tool execution/);
 });
+
+test("legacy root workspace-work-v1 migrates atomically into state/", async t => {
+  const home = await realpath(await mkdtemp("/tmp/hush-migrate-trust-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const cwd = join(home, "workspace"), agentDir = join(home, ".hush");
+  await mkdir(cwd);
+  const trust = new WorkspaceTrust(agentDir);
+  await trust.change(cwd, "grant", AbortSignal.timeout(5000));
+  const stateGrantDir = join(agentDir, "state", "workspace-work-v1");
+  const legacyGrantDir = join(agentDir, "workspace-work-v1");
+  const { rename, lstat } = await import("node:fs/promises");
+  await rename(stateGrantDir, legacyGrantDir);
+  await rm(join(agentDir, "state"), { recursive: true, force: true });
+  // Reading from legacy layout migrates it into state/ without losing trust.
+  assert.equal((await trust.review(cwd, AbortSignal.timeout(5000))).trusted, true);
+  assert.equal((await lstat(stateGrantDir)).isDirectory(), true);
+  await assert.rejects(lstat(legacyGrantDir), { code: "ENOENT" });
+});
+
+test("unsafe non-directory state path fails closed with storage error across work and home", async t => {
+  const home = await realpath(await mkdtemp("/tmp/hush-bad-state-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const cwd = join(home, "workspace"), agentDir = join(home, ".hush");
+  await mkdir(cwd);
+  await mkdir(agentDir, { mode: 0o700 });
+  await mkdir(join(agentDir, "workspace-work-v1"), { mode: 0o700 });
+  await mkdir(join(agentDir, "workspace-browse-v1"), { mode: 0o700 });
+  await writeFile(join(agentDir, "state"), "not a directory\n", { mode: 0o600 });
+  const trust = new WorkspaceTrust(agentDir);
+  await assert.rejects(trust.review(cwd, AbortSignal.timeout(5000)), {
+    code: "invalid_request", message: /trust storage is unavailable or unsafe/,
+  });
+  await assert.rejects(trust.homeBinding(AbortSignal.timeout(5000)), {
+    code: "invalid_request", message: /trust storage is unavailable or unsafe/,
+  });
+});

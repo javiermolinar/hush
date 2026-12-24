@@ -94,7 +94,7 @@ type Options struct {
 	StatusInComposerBorder    bool   // optional (off by default): draw status line inside the composer box's top border
 	ImageMode                 string // "auto" (default), "kitty", "blocks", or "none"
 	ReducedMotion             bool   // disable the brand wave animation and running spinners
-	NoSaveTheme               bool   // skip writing ~/.hush/theme and ~/.hush/fills (used in tests)
+	NoSaveTheme               bool   // skip writing ~/.hush/state/ui.json (used in tests)
 	WorkspaceTrust            *WorkspaceTrustOptions
 	ProviderLogin             *ProviderLoginOptions
 	ClientEnvironment         sdk.ClientEnvironment

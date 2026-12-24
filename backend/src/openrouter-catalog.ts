@@ -1,4 +1,5 @@
 import { rm } from "node:fs/promises";
+import { dirname } from "node:path";
 import { formatUserAgent, getModelType, type Api, type Model, type Models, type ModelsStore,
   type Provider, type RefreshModelsContext } from "@earendil-works/pi-ai";
 import { CompatSchemasByApi, ProviderCompatSchema } from "@earendil-works/pi-ai/providers/compat-schema";
@@ -8,7 +9,7 @@ import { arr, bool, compile, int, obj, oneOf, opt, str } from "@earendil-works/p
 import { publicCatalogText } from "../../server/src/model-catalog.js";
 import { object, parseRecord } from "../../server/src/wire.js";
 import { readProfileText } from "./profile-json.js";
-import type { ProfileWrites } from "./profile.js";
+import { privateDirectory, type ProfileWrites } from "./profile.js";
 import { replaceStoreJSON } from "./store-files.js";
 import { lockFile } from "./store-lock.js";
 
@@ -63,19 +64,28 @@ function catalogModels(value: unknown): Model<Api>[] {
   return [...models.values()];
 }
 
-export function openRouterModelsStore(path: string, writes?: ProfileWrites): ModelsStore {
-  const read = async (id: string) => {
-    if (id !== providerId) return;
+export function openRouterModelsStore(path: string, writes?: ProfileWrites,
+    options?: { legacyPath?: string }): ModelsStore {
+  const legacyPath = options?.legacyPath && options.legacyPath !== path ? options.legacyPath : undefined;
+  const readFile = async (candidate: string, checkDir: boolean) => {
     try {
-      const content = await readProfileText(path, sizeLimit);
+      if (checkDir) await privateDirectory(dirname(candidate), false, true);
+      const content = await readProfileText(candidate, sizeLimit);
       const value = content === undefined ? undefined : parseRecord(Buffer.from(content));
       if (object(value) && value.format === 1) return { models: catalogModels(value.models) };
     } catch { /* A missing or invalid cache is not invalid user configuration. */ }
+  };
+  const read = async (id: string) => {
+    if (id !== providerId) return;
+    const current = await readFile(path, true);
+    if (current || !legacyPath) return current;
+    return readFile(legacyPath, false);
   };
   const mutate = (id: string, signal: AbortSignal | undefined, fn: () => Promise<void>) => {
     if (id !== providerId) return Promise.resolve();
     const work = (async () => {
       signal?.throwIfAborted();
+      await privateDirectory(dirname(path), true);
       const unlock = await lockFile(`${path}.lock.sqlite`, { attempts: 24, signal });
       try { signal?.throwIfAborted(); await fn(); }
       finally { unlock(); }
@@ -92,8 +102,12 @@ export function openRouterModelsStore(path: string, writes?: ProfileWrites): Mod
       const value = { format: 1, models: [...current.values()] };
       if (current.size > modelLimit || Buffer.byteLength(JSON.stringify(value)) + 1 > sizeLimit) throw new Error("OpenRouter catalog size");
       await replaceStoreJSON(path, value, async () => options?.signal?.throwIfAborted());
+      if (legacyPath) await rm(legacyPath, { force: true }).catch(() => {});
     }),
-    delete: (id, options) => mutate(id, options?.signal, () => rm(path, { force: true })),
+    delete: (id, options) => mutate(id, options?.signal, async () => {
+      await rm(path, { force: true });
+      if (legacyPath) await rm(legacyPath, { force: true }).catch(() => {});
+    }),
   };
 }
 

@@ -141,7 +141,8 @@ hush trust grant --cwd PATH
 hush trust revoke --cwd PATH
 ```
 
-Existing tool grants and dismissals in `~/.hush/workspace-work-v1/` still apply.
+Existing tool grants and dismissals in `~/.hush/state/workspace-work-v1/` (migrated
+automatically from `~/.hush/workspace-work-v1/`) still apply.
 `--scope work` is an alias. Old Git-only and browse-only workspace records do
 not grant work; the `--scope git` and `--scope browse` flags are not accepted.
 Project files, prompts and socket negotiation cannot grant work.

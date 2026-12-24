@@ -86,7 +86,7 @@ on macOS or `/usr/bin:/bin` on Linux if the probe fails. Run
 `hush service restart` to pick up shell configuration changes. It does not
 enable Linux linger. Unlock the login Keychain or Secret Service before using
 OAuth `/login` credentials. Check `hush service status` and
-`~/.hush/supervisor.log` for attention; reattach with `hush` or `hush --thread ID`.
+`~/.hush/logs/supervisor.log` for attention; reattach with `hush` or `hush --thread ID`.
 
 Use `hush service restart` for a normal restart, `hush service pause` before a
 supported store cutover, and `hush service resume` only after inspecting the

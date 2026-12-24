@@ -25,10 +25,53 @@ import (
 )
 
 const (
-	ServiceRunnerArg = "--hush-internal-service"
-	serviceClaim     = "supervisor-v1.json"
-	serviceHold      = "supervisor-hold-v1"
+	ServiceRunnerArg   = "--hush-internal-service"
+	serviceStateDir    = "state"
+	serviceLogsDir     = "logs"
+	serviceClaim       = "supervisor-v1.json"
+	serviceHold        = "supervisor-hold-v1"
+	serviceLock        = "supervisor-v1.lock"
+	serviceLogFile     = "supervisor.log"
+	maxServiceLogBytes = 1 << 20
 )
+
+func ensurePrivateDir(path string) error {
+	if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	st, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	owner, ok := st.Sys().(*syscall.Stat_t)
+	if !st.IsDir() || st.Mode().Perm() != 0o700 || !ok || int(owner.Uid) != os.Getuid() {
+		return fmt.Errorf("unsafe Hush service directory: %s", path)
+	}
+	return nil
+}
+
+func checkPrivateDirIfPresent(path string) (bool, error) {
+	st, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	owner, ok := st.Sys().(*syscall.Stat_t)
+	if !st.IsDir() || st.Mode().Perm() != 0o700 || !ok || int(owner.Uid) != os.Getuid() {
+		return false, fmt.Errorf("unsafe Hush service directory: %s", path)
+	}
+	return true, nil
+}
+
+func serviceStatePath(agent, name string) string {
+	return filepath.Join(agent, serviceStateDir, name)
+}
+
+func serviceLogPath(agent string) string {
+	return filepath.Join(agent, serviceLogsDir, serviceLogFile)
+}
 
 func privateServiceFile(path string) (bool, error) {
 	info, err := os.Lstat(path)
@@ -45,12 +88,64 @@ func privateServiceFile(path string) (bool, error) {
 	return true, nil
 }
 
+func findServiceClaim(agent string) (string, bool, error) {
+	stateDir := filepath.Join(agent, serviceStateDir)
+	if exists, err := checkPrivateDirIfPresent(stateDir); err != nil {
+		return "", false, err
+	} else if exists {
+		p := filepath.Join(stateDir, serviceClaim)
+		if ok, err := privateServiceFile(p); err != nil {
+			return "", false, err
+		} else if ok {
+			return p, true, nil
+		}
+	}
+	legacy := filepath.Join(agent, serviceClaim)
+	if ok, err := privateServiceFile(legacy); err != nil {
+		return "", false, err
+	} else if ok {
+		return legacy, true, nil
+	}
+	return "", false, nil
+}
+
 func serviceInstalled(agent string) (bool, error) {
-	return privateServiceFile(filepath.Join(agent, serviceClaim))
+	_, ok, err := findServiceClaim(agent)
+	return ok, err
+}
+
+func serviceHeld(agent string) (bool, error) {
+	stateDir := filepath.Join(agent, serviceStateDir)
+	if exists, err := checkPrivateDirIfPresent(stateDir); err != nil {
+		return false, err
+	} else if exists {
+		if ok, err := privateServiceFile(filepath.Join(stateDir, serviceHold)); err != nil {
+			return false, err
+		} else if ok {
+			return true, nil
+		}
+	}
+	return privateServiceFile(filepath.Join(agent, serviceHold))
+}
+
+func rotateServiceLog(path string, maxBytes int64) {
+	ok, err := privateServiceFile(path)
+	if err != nil || !ok {
+		return
+	}
+	info, err := os.Lstat(path)
+	if err != nil || info.Size() < maxBytes {
+		return
+	}
+	rotated := path + ".1"
+	if _, err := privateServiceFile(rotated); err != nil {
+		return
+	}
+	_ = os.Rename(path, rotated)
 }
 
 func (t target) waitSupervisor(ctx context.Context) error {
-	if held, err := privateServiceFile(filepath.Join(t.agent, serviceHold)); err != nil {
+	if held, err := serviceHeld(t.agent); err != nil {
 		return err
 	} else if held {
 		return errors.New("the Hush service is paused; run 'hush service status' on the backend host")
@@ -223,14 +318,14 @@ func removeServiceFile(path string) error {
 }
 
 func (s loginService) lock() (*os.File, error) {
-	if err := os.Mkdir(s.agent, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		return nil, err
-	}
-	st, err := os.Lstat(s.agent)
-	if err != nil || !st.IsDir() || st.Mode().Perm() != 0o700 || int(st.Sys().(*syscall.Stat_t).Uid) != os.Getuid() {
+	if err := ensurePrivateDir(s.agent); err != nil {
 		return nil, errors.New("Hush service requires a private, user-owned ~/.hush directory")
 	}
-	name := filepath.Join(s.agent, "supervisor-v1.lock")
+	stateDir := filepath.Join(s.agent, serviceStateDir)
+	if err := ensurePrivateDir(stateDir); err != nil {
+		return nil, err
+	}
+	name := filepath.Join(stateDir, serviceLock)
 	fd, err := unix.Open(name, unix.O_CREAT|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return nil, err
@@ -328,16 +423,16 @@ func Service(ctx context.Context, action, bundle string, out, stderr io.Writer) 
 			_, err = fmt.Fprintln(out, "Hush user service is not installed")
 			return err
 		}
-		if held, err := privateServiceFile(filepath.Join(s.agent, serviceHold)); err != nil {
+		if held, err := serviceHeld(s.agent); err != nil {
 			return err
 		} else if held {
 			_, err = fmt.Fprintln(out, "Hush user service is paused. When the store is ready, run 'hush service resume'.")
 			return err
 		}
 		if !s.report(ctx, out) {
-			return fmt.Errorf("user service is installed but not ready; see %s, check 'hush store inspect', then try 'hush service resume'", filepath.Join(s.agent, "supervisor.log"))
+			return fmt.Errorf("user service is installed but not ready; see %s, check 'hush store inspect', then try 'hush service resume'", serviceLogPath(s.agent))
 		}
-		fmt.Fprintln(out, "Service diagnostics:", filepath.Join(s.agent, "supervisor.log"))
+		fmt.Fprintln(out, "Service diagnostics:", serviceLogPath(s.agent))
 		return nil
 	}
 	if os.Getuid() == 0 || os.Getuid() != os.Geteuid() {
@@ -354,7 +449,8 @@ func Service(ctx context.Context, action, bundle string, out, stderr io.Writer) 
 	if err != nil {
 		return err
 	}
-	hold := filepath.Join(s.agent, serviceHold)
+	hold := serviceStatePath(s.agent, serviceHold)
+	legacyHold := filepath.Join(s.agent, serviceHold)
 	if action == "install" {
 		if installed {
 			return errors.New("a Hush service already owns this profile; run 'hush service status'")
@@ -382,6 +478,12 @@ func Service(ctx context.Context, action, bundle string, out, stderr io.Writer) 
 				if err := removeServiceFile(hold); err != nil {
 					return err
 				}
+				if err := removeServiceFile(legacyHold); err != nil {
+					return err
+				}
+				if err := removeServiceFile(serviceStatePath(s.agent, serviceClaim)); err != nil {
+					return err
+				}
 				err = removeServiceFile(filepath.Join(s.agent, serviceClaim))
 			}
 		case "resume", "restart":
@@ -389,7 +491,7 @@ func Service(ctx context.Context, action, bundle string, out, stderr io.Writer) 
 				return errors.New("service definition unavailable; uninstall the incomplete service before reinstalling")
 			}
 			if action == "restart" {
-				if held, err := privateServiceFile(hold); err != nil {
+				if held, err := serviceHeld(s.agent); err != nil {
 					return err
 				} else if held {
 					return errors.New("service is paused; only 'hush service resume' releases the hold")
@@ -399,6 +501,9 @@ func Service(ctx context.Context, action, bundle string, out, stderr io.Writer) 
 				}
 			}
 			if err := removeServiceFile(hold); err != nil {
+				return err
+			}
+			if err := removeServiceFile(legacyHold); err != nil {
 				return err
 			}
 			err = s.load(ctx, false)
@@ -450,8 +555,8 @@ func ServiceStatusJSON(ctx context.Context, out io.Writer) error {
 	if installed, err := serviceInstalled(s.agent); err != nil {
 		return err
 	} else if installed {
-		status.Log = filepath.Join(s.agent, "supervisor.log")
-		if held, err := privateServiceFile(filepath.Join(s.agent, serviceHold)); err != nil {
+		status.Log = serviceLogPath(s.agent)
+		if held, err := serviceHeld(s.agent); err != nil {
 			return err
 		} else if held {
 			status.State = "paused"
@@ -509,23 +614,27 @@ func RunSupervised(ctx context.Context, args []string, stderr io.Writer) int {
 	if err != nil {
 		return 0
 	}
-	marker := filepath.Join(s.agent, serviceClaim)
-	if exists, err := privateServiceFile(marker); err != nil || !exists {
+	marker, exists, err := findServiceClaim(s.agent)
+	if err != nil || !exists {
 		return 0
 	}
 	var claim struct{ Token string }
 	if b, err := os.ReadFile(marker); err != nil || len(b) > 4096 || json.Unmarshal(b, &claim) != nil || claim.Token != token {
 		return 0
 	}
-	if held, err := privateServiceFile(filepath.Join(s.agent, serviceHold)); err != nil || held {
+	if held, err := serviceHeld(s.agent); err != nil || held {
 		return 0
 	}
-	name := filepath.Join(s.agent, "supervisor.log")
-	if fd, err := unix.Open(name, unix.O_CREAT|unix.O_APPEND|unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0o600); err == nil {
-		f := os.NewFile(uintptr(fd), name)
-		defer f.Close()
-		if exists, err := privateServiceFile(name); err == nil && exists {
-			stderr = f
+	logsDir := filepath.Join(s.agent, serviceLogsDir)
+	name := serviceLogPath(s.agent)
+	if ensurePrivateDir(s.agent) == nil && ensurePrivateDir(logsDir) == nil {
+		rotateServiceLog(name, maxServiceLogBytes)
+		if fd, err := unix.Open(name, unix.O_CREAT|unix.O_APPEND|unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0o600); err == nil {
+			f := os.NewFile(uintptr(fd), name)
+			defer f.Close()
+			if exists, err := privateServiceFile(name); err == nil && exists {
+				stderr = f
+			}
 		}
 	}
 	entry, cleanup, err := materialize(bundle)

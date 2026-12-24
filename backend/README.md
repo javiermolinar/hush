@@ -164,7 +164,7 @@ OpenRouter to check which models the account can use. New chat models appear whe
 you reopen or search `/model`.
 
 Discovery adds entries rather than removing installed models. Local `models.json`
-overrides apply once their model is known. The private `~/.hush/openrouter-models.json` cache stores
+overrides apply once their model is known. The private `~/.hush/cache/openrouter-models.json` cache stores
 public model metadata, not account-specific prices or limits. If the cache is lost,
 Hush retains saved OpenRouter selections and lets you browse history or select
 another model. It rejects work with an unavailable selection instead of switching models.
@@ -190,7 +190,7 @@ it is inaccessible, unlock or authorize access in the OS and retry
 set to the trusted absolute path of the installed `hush` binary. Managed starts,
 the login service, and `hush auth` set this themselves.
 
-A private SQLite lock (`~/.hush/keyring-lock.sqlite`, which holds no credential
+A private SQLite lock (`~/.hush/state/keyring-lock.sqlite`, which holds no credential
 data) coordinates credential changes across processes in the same profile. The
 keyring avoids plaintext Hush token files and their backups; it is not a sandbox
 for tools running as the backend user.

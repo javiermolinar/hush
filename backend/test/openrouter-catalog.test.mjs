@@ -56,7 +56,7 @@ test("OpenRouter discoveries can run, survive offline, and remain saved if the c
   const config = await layout(t);
   offline(t, "0");
   await new WorkspaceTrust(config.agentDir).change(config.cwd, "grant", AbortSignal.timeout(5_000));
-  const cache = join(config.agentDir, "openrouter-models.json");
+  const cache = join(config.agentDir, "cache", "openrouter-models.json");
   const localId = "fixture/configured", deniedId = "fixture/not-authorized", invalidId = "fixture/invalid";
   await save(join(config.agentDir, "models.json"), { providers: { [provider]: {
     apiKey: fixtureKey, models: [{ id: localId, name: "Configured", api: "openai-completions", maxTokens: 500 }],
@@ -259,7 +259,7 @@ test("runtime stop cancels a stalled account body without publishing a catalog",
   assert.equal(ok(await peer.send("ext.modelCatalog.list", { query: model.modelId })).models.length, 0);
   ok(await peer.send("ext.runtime.stop", {}));
   await Promise.all([app.closed, canceled.promise]);
-  await assert.rejects(stat(join(config.agentDir, "openrouter-models.json")), { code: "ENOENT" });
+  await assert.rejects(stat(join(config.agentDir, "cache", "openrouter-models.json")), { code: "ENOENT" });
   process.env.HUSH_MODEL_CATALOG_OFFLINE = "1";
   app = await startBackend(config);
   assert.equal(app.runtime.getModel(provider, model.modelId), undefined);
@@ -268,7 +268,7 @@ test("runtime stop cancels a stalled account body without publishing a catalog",
 
 test("two cache writers sharing a profile keep both discoveries", async t => {
   const { agentDir } = await layout(t);
-  const cache = join(agentDir, "openrouter-models.json");
+  const cache = join(agentDir, "cache", "openrouter-models.json");
   const first = openRouterModelsStore(cache), second = openRouterModelsStore(cache);
   await Promise.all([
     first.write(provider, { models: [row("fixture/one")] }),
@@ -276,4 +276,33 @@ test("two cache writers sharing a profile keep both discoveries", async t => {
   ]);
   const saved = await first.read(provider);
   assert.deepEqual(saved.models.map(model => model.id).sort(), ["fixture/one", "fixture/two"]);
+});
+
+test("legacy root openrouter-models.json is read and migrated into cache/", async t => {
+  const { agentDir } = await layout(t);
+  const legacy = join(agentDir, "openrouter-models.json");
+  const cache = join(agentDir, "cache", "openrouter-models.json");
+  await save(legacy, { format: 1, models: [row("fixture/legacy")] });
+  const store = openRouterModelsStore(cache, undefined, { legacyPath: legacy });
+  assert.deepEqual((await store.read(provider)).models.map(m => m.id), ["fixture/legacy"]);
+  await store.write(provider, { models: [row("fixture/new")] });
+  assert.deepEqual((await store.read(provider)).models.map(m => m.id).sort(), ["fixture/legacy", "fixture/new"]);
+  assert.equal((await stat(cache)).mode & 0o777, 0o600);
+  await assert.rejects(stat(legacy), { code: "ENOENT" });
+});
+
+test("openRouterModelsStore ignores unsafe or symlinked cache directories on read", async t => {
+  const { agentDir } = await layout(t);
+  const targetDir = join(agentDir, "external-cache");
+  await mkdir(targetDir, { mode: 0o700 });
+  await save(join(targetDir, "openrouter-models.json"), { format: 1, models: [row("fixture/linked")] });
+  const cacheDir = join(agentDir, "cache");
+  await symlink(targetDir, cacheDir);
+  const store = openRouterModelsStore(join(cacheDir, "openrouter-models.json"));
+  assert.equal(await store.read(provider), undefined);
+  await rm(cacheDir);
+  await mkdir(cacheDir, { mode: 0o700 });
+  await chmod(cacheDir, 0o755);
+  await save(join(cacheDir, "openrouter-models.json"), { format: 1, models: [row("fixture/world-dir")] });
+  assert.equal(await store.read(provider), undefined);
 });

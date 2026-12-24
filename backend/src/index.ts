@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, fstatSync, realpathSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, lstatSync, realpathSync, renameSync, writeSync } from "node:fs";
 import { chmod, realpath } from "node:fs/promises";
 import { flushCompileCache } from "node:module";
 import { dirname, join } from "node:path";
@@ -90,7 +90,10 @@ export async function loadModels(config: BackendConfig) {
   const credentials = config.faux ? new InMemoryCredentialStore() : (await hushCredentialStore(config.agentDir, {
     readOnly: config.ephemeral, writes,
   })).credentials;
-  const openRouterStore = config.faux ? undefined : openRouterModelsStore(join(config.agentDir, "openrouter-models.json"), writes);
+  const openRouterStore = config.faux ? undefined : openRouterModelsStore(
+    join(config.agentDir, "cache", "openrouter-models.json"), writes,
+    { legacyPath: join(config.agentDir, "openrouter-models.json") },
+  );
   const secretVars = new Set<string>();
   const runtime = await createHushModels(credentials, join(config.agentDir, "models.json"), openRouterStore, secretVars);
   if (config.faux) runtime.setProvider(makeFaux(config.ephemeral));
@@ -121,10 +124,30 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
   const directory = dirname(config.socket);
   let unlockRuntime: (() => void) | undefined, unlockManaged: (() => void) | undefined;
   let compatibleStore = false;
+  const maxLogBytes = 1024 * 1024;
   const log = (message: string) => {
     if (config.dataDir && compatibleStore) {
-      try { appendFileSync(join(config.dataDir, "hush.log"), new Date().toISOString() + " " + message + "\n", { mode: 0o600 }); }
-      catch { /* logging is not a condition of scheduler progress */ }
+      try {
+        const logPath = join(config.dataDir, "hush.log");
+        const uid = process.getuid?.();
+        try {
+          const info = lstatSync(logPath);
+          if (!info.isFile() || info.nlink !== 1 || info.uid !== uid || (info.mode & 0o077) !== 0) return;
+          if (info.size >= maxLogBytes) {
+            const rotated = `${logPath}.1`;
+            try {
+              const old = lstatSync(rotated);
+              if (!old.isFile() || old.nlink !== 1 || old.uid !== uid || (old.mode & 0o077) !== 0) return;
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== "ENOENT") return;
+            }
+            renameSync(logPath, rotated);
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") return;
+        }
+        appendFileSync(logPath, new Date().toISOString() + " " + message + "\n", { mode: 0o600 });
+      } catch { /* logging is not a condition of scheduler progress */ }
     }
   };
   const warn: Warn = log;

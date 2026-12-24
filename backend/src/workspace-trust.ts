@@ -321,18 +321,47 @@ const key = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 const record = (purpose: string, { path, device, inode, birth }: DirectoryIdentity) =>
   Buffer.from(JSON.stringify([purpose, path, String(device), String(inode), String(birth)]) + "\n");
 
+function areaPath(agentDir: string, area: string) {
+  return join(agentDir, stateArea, area);
+}
+
+// One-time atomic migration of a valid private legacy grant directory
+// (~/.hush/workspace-*-v1) into ~/.hush/state/workspace-*-v1.
+function migrateLegacyArea(agentDir: string, area: string) {
+  if (!privateDir(agentDir, false)) return;
+  const legacy = join(agentDir, area);
+  if (!present(legacy)) return;
+  const stateDir = join(agentDir, stateArea);
+  if (present(stateDir) && !privateDir(stateDir, false)) return;
+  const next = areaPath(agentDir, area);
+  if (present(next)) return;
+  if (!privateDir(legacy, false)) return;
+  if (!privateDir(stateDir, true)) return;
+  try { renameSync(legacy, next); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "EEXIST" && code !== "ENOTEMPTY") throw error;
+  }
+}
+
 function storedGrant(agentDir: string, area: string, data: Buffer, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  const dir = join(agentDir, area);
-  if (privateDir(agentDir, false) && privateDir(dir, false)) return grantStamp(join(dir, key(data)), data);
+  migrateLegacyArea(agentDir, area);
+  const stateDir = join(agentDir, stateArea);
+  const dir = areaPath(agentDir, area);
+  if (privateDir(agentDir, false) && privateDir(stateDir, false) && privateDir(dir, false)) {
+    return grantStamp(join(dir, key(data)), data);
+  }
 }
 
 function access(agentDir: string, area: string, data: Buffer, signal?: AbortSignal, change?: boolean) {
   signal?.throwIfAborted();
   try {
     const create = change === true;
-    const dir = join(agentDir, area);
-    if (!privateDir(agentDir, create) || !privateDir(dir, create)) {
+    migrateLegacyArea(agentDir, area);
+    const stateDir = join(agentDir, stateArea);
+    const dir = areaPath(agentDir, area);
+    if (!privateDir(agentDir, create) || !privateDir(stateDir, create) || !privateDir(dir, create)) {
       if (create) throw failure("storage");
       return false;
     }
@@ -352,6 +381,7 @@ function access(agentDir: string, area: string, data: Buffer, signal?: AbortSign
 // One exact-directory grant authorizes tools, workspace browsing, and Git in
 // that workspace. Keep the existing work records; never promote old Git-only
 // or browse-only grants, and never inherit trust to another checkout or cwd.
+const stateArea = "state";
 const workArea = "workspace-work-v1", homeArea = "workspace-browse-v1";
 
 // Backend-host authority only: never take the agent directory from a peer.
@@ -390,9 +420,13 @@ export class WorkspaceTrust {
       add(dirname(this.agentDir), name => name === basename(this.agentDir));
       try {
         if (!privateDir(this.agentDir, false)) return;
-        add(this.agentDir, name => name === workArea || name === homeArea);
+        for (const area of [workArea, homeArea]) migrateLegacyArea(this.agentDir, area);
+        add(this.agentDir, name => name === stateArea || name === workArea || name === homeArea);
+        const stateDir = join(this.agentDir, stateArea);
+        if (!privateDir(stateDir, false)) return;
+        add(stateDir, name => name === workArea || name === homeArea);
         for (const area of [workArea, homeArea]) {
-          const path = join(this.agentDir, area);
+          const path = areaPath(this.agentDir, area);
           if (privateDir(path, false)) add(path, name => /^[0-9a-f]{64}$/.test(name));
         }
       } catch { /* Unsafe grant storage never grants access. */ }
@@ -486,7 +520,9 @@ export class WorkspaceTrust {
   async homeBinding(signal: AbortSignal) {
     signal.throwIfAborted();
     const identity = await directory(dirname(this.agentDir));
-    const stamp = storedGrant(this.agentDir, homeArea, record("home", identity), signal);
+    let stamp: string | undefined;
+    try { stamp = storedGrant(this.agentDir, homeArea, record("home", identity), signal); }
+    catch { signal.throwIfAborted(); throw failure("storage"); }
     return stamp === undefined ? undefined : { ...identity, stamp };
   }
 

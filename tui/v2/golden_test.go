@@ -606,8 +606,8 @@ func TestPhase6ParityOverlaysCopyFilterAndThemes(t *testing.T) {
 		}
 		_, applyCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 		drainCmds(t, m, applyCmd, 4)
-		saved, err := os.ReadFile(filepath.Join(home, ".hush", "theme"))
-		if err != nil || strings.TrimSpace(string(saved)) != "tokyo" {
+		saved, err := os.ReadFile(filepath.Join(home, ".hush", "state", "ui.json"))
+		if err != nil || !strings.Contains(string(saved), `"theme":"tokyo"`) {
 			t.Fatalf("saved theme = %q, err=%v", string(saved), err)
 		}
 	})

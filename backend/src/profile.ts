@@ -73,7 +73,7 @@ export async function checkStoreProfile(dir: string, expected: 1 | 2 | "either" 
   const marker = join(dir, markerName), history = join(dir, historyName);
   const manifest = await stat(marker);
   if (!manifest) {
-    const freshAllowed = new Set(["owner.sqlite", "owner.sqlite-journal", "hush.sock", "hush.log",
+    const freshAllowed = new Set(["owner.sqlite", "owner.sqlite-journal", "hush.sock", "hush.log", "hush.log.1",
       metricsName, ...sidecars.map(s => metricsName + s)]);
     if ((await readdir(dir)).some(name => !freshAllowed.has(name))) throw incompatible();
     return;

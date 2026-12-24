@@ -258,7 +258,7 @@ the picker title and the save notice say why. `NO_COLOR` suppresses custom color
 
 Fills can tint the tab band, focused rows, tool cards, inline code, and menu surfaces. In `/theme`, use ←/→ (or
 click the **fills** row) to choose `auto` (on, except in Rex), `on`, or `off`. Enter saves the choice
-with the theme in `~/.hush/fills`; `hush --fills MODE` overrides it for one launch. With fills off,
+with the theme in `~/.hush/state/ui.json`; `hush --fills MODE` overrides it for one launch. With fills off,
 backgrounds stay unpainted.
 
 ## Model and effects

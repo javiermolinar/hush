@@ -17,7 +17,9 @@ case "$dest" in /*/Hush.app) ;; *) fail "expected an absolute destination ending
 # The service pins both paths. Refuse to disrupt a different checkout or an
 # embedded installation: this target builds a development CLI, not a release.
 set -- "$HOME/Library/LaunchAgents"/io.github.javiermolinar.hush.*.plist
-hold=$HOME/.hush/supervisor-hold-v1
+hold=$HOME/.hush/state/supervisor-hold-v1
+legacy_hold=$HOME/.hush/supervisor-hold-v1
+service_held() { [ -e "$hold" ] || [ -e "$legacy_hold" ]; }
 manage_service=no
 if [ -e "$1" ]; then
     [ "$#" = 1 ] || fail "more than one Hush LaunchAgent; inspect the service definitions before installing"
@@ -25,7 +27,7 @@ if [ -e "$1" ]; then
     definition=$1
     [ "$(program_arg 0)" = "$old_cli" ] && [ "$(program_arg 4)" = "$bundle" ] ||
         fail "the installed service does not use $dest and this checkout's backend; refusing to replace it"
-    if [ ! -e "$hold" ]; then
+    if ! service_held; then
         manage_service=yes
     fi
 fi
@@ -38,7 +40,7 @@ committed=no
 cleanup() {
     result=$?
     trap - EXIT HUP INT TERM
-    if [ "$manage_service" = yes ] && [ -e "$hold" ]; then
+    if [ "$manage_service" = yes ] && service_held; then
         printf 'hush: the service is paused; resume with %s service resume\n' "$old_cli" >&2
     fi
     if [ "$committed" = no ] && { [ -e "$stage/previous" ] || [ -L "$stage/previous" ]; }; then

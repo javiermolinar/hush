@@ -18,10 +18,18 @@ import (
 )
 
 const (
-	TerminalName  = "terminal"
-	MaxThemeBytes = 8 << 10
-	MaxThemeCount = 64
+	TerminalName   = "terminal"
+	MaxThemeBytes  = 8 << 10
+	MaxThemeCount  = 64
+	stateDirName   = "state"
+	uiPrefsFile    = "ui.json"
+	maxUIPrefBytes = 1024
 )
+
+type uiPreferences struct {
+	Theme string   `json:"theme,omitempty"`
+	Fills FillMode `json:"fills,omitempty"`
+}
 
 type themeFile struct {
 	Version int               `json:"version"`
@@ -272,8 +280,9 @@ func resolveTheme(agent *os.Root, name string) (NamedTheme, error) {
 	return readThemeChoice(themes, name)
 }
 
-// Load resolves override (or saved ~/.hush/theme when override is empty),
-// preferring ~/.hush/themes/<name>.json over built-in presets.
+// Load resolves override (or saved ~/.hush/state/ui.json, falling back to
+// legacy ~/.hush/theme when override is empty), preferring
+// ~/.hush/themes/<name>.json over built-in presets.
 func (s Store) Load(override string) (NamedTheme, error) {
 	fallback := NamedTheme{Name: TerminalName}
 	if override != "" && !ValidName(override) {
@@ -297,20 +306,14 @@ func (s Store) Load(override string) (NamedTheme, error) {
 	defer agent.Close()
 	name := override
 	if name == "" {
-		current, err := readThemeFile(agent, "theme", 128)
-		if errors.Is(err, fs.ErrNotExist) {
-			return fallback, nil
-		}
+		saved, err := readSavedTheme(agent)
 		if err != nil {
-			return fallback, fmt.Errorf("read ~/.hush/theme: %w", err)
+			return fallback, err
 		}
-		name = strings.TrimSpace(string(current))
-		if name == TerminalName {
+		if saved == "" || saved == TerminalName {
 			return fallback, nil
 		}
-		if !ValidName(name) {
-			return fallback, errors.New("~/.hush/theme: expected one valid theme name")
-		}
+		name = saved
 	}
 	chosen, err := resolveTheme(agent, name)
 	if err != nil {
@@ -414,7 +417,8 @@ func (s Store) List(ctx context.Context) Book {
 	return book
 }
 
-// Save verifies that chosen still matches disk and persists its name to ~/.hush/theme.
+// Save verifies that chosen still matches disk and persists its name to
+// ~/.hush/state/ui.json.
 func (s Store) Save(ctx context.Context, chosen NamedTheme) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -437,10 +441,13 @@ func (s Store) Save(ctx context.Context, chosen NamedTheme) error {
 			return errors.New("theme changed on disk; reopen Themes to preview the edited file")
 		}
 	}
-	return writePreference(ctx, agent, "theme", name)
+	return writeUIPreferences(ctx, agent, func(p *uiPreferences) {
+		p.Theme = name
+	}, true, false)
 }
 
-// LoadFills reads ~/.hush/fills, returning FillAuto when absent.
+// LoadFills reads ~/.hush/state/ui.json (falling back to legacy ~/.hush/fills),
+// returning FillAuto when absent.
 func (s Store) LoadFills() (FillMode, error) {
 	agent, err := s.agent(false)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -450,21 +457,10 @@ func (s Store) LoadFills() (FillMode, error) {
 		return FillAuto, fmt.Errorf("open ~/.hush: %w", err)
 	}
 	defer agent.Close()
-	raw, err := readThemeFile(agent, "fills", 16)
-	if errors.Is(err, fs.ErrNotExist) {
-		return FillAuto, nil
-	}
-	if err != nil {
-		return FillAuto, fmt.Errorf("read ~/.hush/fills: %w", err)
-	}
-	switch mode := FillMode(strings.TrimSpace(string(raw))); mode {
-	case FillAuto, FillOn, FillOff:
-		return mode, nil
-	}
-	return FillAuto, errors.New("~/.hush/fills: expected auto, on or off")
+	return readSavedFills(agent)
 }
 
-// SaveFills persists mode to ~/.hush/fills atomically.
+// SaveFills persists mode to ~/.hush/state/ui.json atomically.
 func (s Store) SaveFills(ctx context.Context, mode FillMode) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -477,7 +473,147 @@ func (s Store) SaveFills(ctx context.Context, mode FillMode) error {
 		return err
 	}
 	defer agent.Close()
-	return writePreference(ctx, agent, "fills", string(mode))
+	return writeUIPreferences(ctx, agent, func(p *uiPreferences) {
+		p.Fills = mode
+	}, false, true)
+}
+
+func openStateDir(agent *os.Root, create bool) (*os.Root, error) {
+	if create {
+		if err := agent.Mkdir(stateDirName, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+			return nil, err
+		}
+	}
+	return openThemeDir(agent, stateDirName)
+}
+
+func readUIPreferences(agent *os.Root) (uiPreferences, bool, error) {
+	stateDir, err := openStateDir(agent, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return uiPreferences{}, false, nil
+	}
+	if err != nil {
+		return uiPreferences{}, false, fmt.Errorf("open ~/.hush/%s: %w", stateDirName, err)
+	}
+	defer stateDir.Close()
+	raw, err := readThemeFile(stateDir, uiPrefsFile, maxUIPrefBytes)
+	if errors.Is(err, fs.ErrNotExist) {
+		return uiPreferences{}, false, nil
+	}
+	if err != nil {
+		return uiPreferences{}, false, fmt.Errorf("read ~/.hush/%s/%s: %w", stateDirName, uiPrefsFile, err)
+	}
+	if !utf8.Valid(raw) {
+		return uiPreferences{}, false, fmt.Errorf("~/.hush/%s/%s: expected UTF-8", stateDirName, uiPrefsFile)
+	}
+	var prefs uiPreferences
+	if err := json.Unmarshal(raw, &prefs, json.RejectUnknownMembers(true)); err != nil {
+		return uiPreferences{}, false, fmt.Errorf("~/.hush/%s/%s: invalid JSON: %w", stateDirName, uiPrefsFile, err)
+	}
+	return prefs, true, nil
+}
+
+func readSavedTheme(agent *os.Root) (string, error) {
+	prefs, ok, err := readUIPreferences(agent)
+	if err != nil {
+		return "", err
+	}
+	if ok && prefs.Theme != "" {
+		if prefs.Theme == TerminalName || ValidName(prefs.Theme) {
+			return prefs.Theme, nil
+		}
+		return "", fmt.Errorf("~/.hush/%s/%s: expected one valid theme name", stateDirName, uiPrefsFile)
+	}
+	current, err := readThemeFile(agent, "theme", 128)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read ~/.hush/theme: %w", err)
+	}
+	name := strings.TrimSpace(string(current))
+	if name == TerminalName || ValidName(name) {
+		return name, nil
+	}
+	return "", errors.New("~/.hush/theme: expected one valid theme name")
+}
+
+func readSavedFillsWithPresence(agent *os.Root) (FillMode, bool, error) {
+	prefs, ok, err := readUIPreferences(agent)
+	if err != nil {
+		return FillAuto, false, err
+	}
+	if ok && prefs.Fills != "" {
+		switch prefs.Fills {
+		case FillAuto, FillOn, FillOff:
+			return prefs.Fills, true, nil
+		}
+		return FillAuto, false, fmt.Errorf("~/.hush/%s/%s: expected fills auto, on or off", stateDirName, uiPrefsFile)
+	}
+	raw, err := readThemeFile(agent, "fills", 16)
+	if errors.Is(err, fs.ErrNotExist) {
+		return FillAuto, false, nil
+	}
+	if err != nil {
+		return FillAuto, false, fmt.Errorf("read ~/.hush/fills: %w", err)
+	}
+	switch mode := FillMode(strings.TrimSpace(string(raw))); mode {
+	case FillAuto, FillOn, FillOff:
+		return mode, true, nil
+	}
+	return FillAuto, false, errors.New("~/.hush/fills: expected auto, on or off")
+}
+
+func readSavedFills(agent *os.Root) (FillMode, error) {
+	mode, _, err := readSavedFillsWithPresence(agent)
+	return mode, err
+}
+
+func removeLegacyRegular(agent *os.Root, name string) {
+	info, err := agent.Lstat(name)
+	if err == nil && info.Mode().IsRegular() {
+		_ = agent.Remove(name)
+	}
+}
+
+func writeUIPreferences(ctx context.Context, agent *os.Root, update func(*uiPreferences), setTheme, setFills bool) error {
+	var prefs uiPreferences
+	migratedTheme := setTheme
+	migratedFills := setFills
+	if !setTheme {
+		if saved, err := readSavedTheme(agent); err == nil {
+			prefs.Theme = saved
+			migratedTheme = true
+		}
+	}
+	if !setFills {
+		if saved, present, err := readSavedFillsWithPresence(agent); err == nil {
+			if present {
+				prefs.Fills = saved
+			}
+			migratedFills = true
+		}
+	}
+	update(&prefs)
+	encoded, err := json.Marshal(prefs, json.Deterministic(true))
+	if err != nil {
+		return err
+	}
+	stateDir, err := openStateDir(agent, true)
+	if err != nil {
+		return err
+	}
+	defer stateDir.Close()
+	if err := writePreference(ctx, stateDir, uiPrefsFile, string(encoded)); err != nil {
+		return err
+	}
+	if migratedTheme {
+		removeLegacyRegular(agent, "theme")
+	}
+	if migratedFills {
+		removeLegacyRegular(agent, "fills")
+	}
+	return nil
 }
 
 // Replace, rather than follow or truncate, a one-line preference file.
@@ -499,8 +635,8 @@ func writePreference(ctx context.Context, agent *os.Root, file, value string) er
 	return agent.Rename(tmp, file)
 }
 
-// ResolveNamed loads a theme by name (override or saved ~/.hush/theme), preferring
-// ~/.hush/themes/<name>.json over built-in presets, falling back to terminal.
+// ResolveNamed loads a theme by name (override or saved ~/.hush/state/ui.json),
+// preferring ~/.hush/themes/<name>.json over built-in presets, falling back to terminal.
 func ResolveNamed(override string) NamedTheme {
 	name := strings.TrimSpace(override)
 	if name == TerminalName {
@@ -517,7 +653,8 @@ func ResolveNamed(override string) NamedTheme {
 	return chosen
 }
 
-// ResolveSavedFills reads ~/.hush/fills unless an explicit override is given.
+// ResolveSavedFills reads ~/.hush/state/ui.json (or legacy ~/.hush/fills)
+// unless an explicit override is given.
 func ResolveSavedFills(override FillMode) FillMode {
 	switch override {
 	case FillOn, FillOff, FillAuto:
@@ -534,8 +671,8 @@ func ResolveSavedFills(override FillMode) FillMode {
 	return mode
 }
 
-// SaveSelection persists the selected theme name and fill mode to ~/.hush/theme
-// and ~/.hush/fills atomically using rooted opens.
+// SaveSelection persists the selected theme name and fill mode to
+// ~/.hush/state/ui.json atomically using rooted opens.
 func SaveSelection(themeName string, fills FillMode) error {
 	store, err := ClientStore()
 	if err != nil {
@@ -555,14 +692,13 @@ func SaveSelection(themeName string, fills FillMode) error {
 		return err
 	}
 	defer agent.Close()
-	ctx := context.Background()
-	if err := writePreference(ctx, agent, "theme", themeName); err != nil {
-		return err
-	}
-	return writePreference(ctx, agent, "fills", string(fills))
+	return writeUIPreferences(context.Background(), agent, func(p *uiPreferences) {
+		p.Theme = themeName
+		p.Fills = fills
+	}, true, true)
 }
 
-// SaveSelectionIn persists theme and fills under dir (testable seam).
+// SaveSelectionIn persists theme and fills under dir/state/ui.json (testable seam).
 func SaveSelectionIn(dir, themeName string, fills FillMode) error {
 	if themeName == "" {
 		themeName = TerminalName
@@ -581,9 +717,8 @@ func SaveSelectionIn(dir, themeName string, fills FillMode) error {
 		return err
 	}
 	defer root.Close()
-	ctx := context.Background()
-	if err := writePreference(ctx, root, "theme", themeName); err != nil {
-		return err
-	}
-	return writePreference(ctx, root, "fills", string(fills))
+	return writeUIPreferences(context.Background(), root, func(p *uiPreferences) {
+		p.Theme = themeName
+		p.Fills = fills
+	}, true, true)
 }
