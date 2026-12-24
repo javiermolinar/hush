@@ -215,6 +215,8 @@ export function customizeCodingTools(base: Extension): Extension {
         if (tool.name === "bash") return wrapBash(tool as ToolRegistration);
         if (tool.name === "edit") return wrapEdit(tool as ToolRegistration);
         return tool;
-      }),
+      })
+      .map(tool => codingOrder.includes(tool.name)
+        ? { ...tool, constrainedSampling: { type: "json_schema" as const, strict: "prefer" as const } } : tool),
   };
 }

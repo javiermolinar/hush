@@ -7,6 +7,18 @@ import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { collapseProgressBars, customizeCodingTools, defaultBashTimeoutSec, formatEditDiff, formatHeadTailOutput } from "../../dist/backend/src/coding-tools.js";
 import { buildToolEnv, LocalEnvironment } from "../../dist/backend/src/resources.js";
 
+test("customizeCodingTools prefers strict JSON schemas only for the four coding tools", () => {
+  const extra = { name: "codemode" };
+  const tools = [...CodingTools.tools, extra];
+  const customized = customizeCodingTools({ ...CodingTools, tools }).tools;
+  for (const name of ["read", "bash", "edit", "write"]) {
+    const tool = customized.find(t => t.name === name);
+    assert.deepEqual(tool.constrainedSampling, { type: "json_schema", strict: "prefer" }, name);
+  }
+  assert.equal(customized.find(t => t.name === extra.name), extra);
+  assert.equal(extra.constrainedSampling, undefined);
+});
+
 // Spill an output and return what the harness retains: its last 2000 lines, within 50 KB.
 async function spillOutput(t, text) {
   const dir = await mkdtemp("/tmp/hush-headtail-");
