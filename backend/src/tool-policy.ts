@@ -73,15 +73,17 @@ function pinned({ mode, workspace }: TurnPin): Profile {
   return mode ? disabled : { kind: "default", workspace: binding };
 }
 
+const codemodeNestedTools = new Set(["inspect_file", "list_files", "grep_files", "index_file"]);
+
 export function allowsTool(profile: Profile, name: string, nested: boolean) {
   if (isPaneTool(name) || isMcpTool(name) || name === threadStartName || name === threadReadName || name === loadSkillName ||
       name === subagentToolName || name === modelSearchName) return profile.kind === "default" && !nested && profile.workspace !== null;
   switch (profile.kind) {
     case "disabled": return false;
     case "worker": // Read-only tools, with an additional per-path grant.
-    case "read-only": return nested ? name === "inspect_file" : name === "read" || name === "codemode" ||
+    case "read-only": return nested ? codemodeNestedTools.has(name) : name === "read" || name === "index" || name === "codemode" ||
       profile.kind === "read-only" && name === delegateGitName;
-    case "subagent-write": return !nested && ["read", "bash", "edit", "write"].includes(name);
+    case "subagent-write": return !nested && ["read", "index", "bash", "edit", "write"].includes(name);
     case "default": return name !== delegateGitName && (!isPlanTool(name) || !nested);
     default: return false;
   }

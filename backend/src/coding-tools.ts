@@ -159,6 +159,184 @@ function withTimeoutDefault(parameters: object): object {
   return { ...parameters, properties: { ...properties, timeout } };
 }
 
+const bashTimeoutError = /^Command timed out after (.+) seconds$/;
+
+// Tokenize a single simple shell command. Returns undefined on any shell
+// operator (pipes, redirects, chaining, subshells, substitutions, heredocs,
+// newlines, or unterminated quotes) so only plain single commands match.
+function parseSimpleShellCommand(command: string): string[] | undefined {
+  const trimmed = command.trim();
+  if (!trimmed || trimmed.includes("\n") || trimmed.includes("\r")) return undefined;
+  const tokens: string[] = [];
+  let current = "";
+  let inToken = false;
+  let quote: "'" | '"' | undefined;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = undefined;
+      else current += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = undefined;
+      } else if (ch === "\\" && i + 1 < trimmed.length) {
+        current += trimmed[++i]!;
+      } else if (ch === "$" || ch === "`") {
+        return undefined;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === " " || ch === "\t") {
+      if (inToken) {
+        tokens.push(current);
+        current = "";
+        inToken = false;
+      }
+      continue;
+    }
+    if (ch === "|" || ch === "&" || ch === ";" || ch === "<" || ch === ">" ||
+        ch === "(" || ch === ")" || ch === "`" || ch === "$") {
+      return undefined;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (ch === "\\") {
+      if (i + 1 >= trimmed.length) return undefined;
+      current += trimmed[++i]!;
+      inToken = true;
+      continue;
+    }
+    current += ch;
+    inToken = true;
+  }
+  if (quote) return undefined;
+  if (inToken) tokens.push(current);
+  return tokens.length ? tokens : undefined;
+}
+
+const simpleReadFlags = new Set(["-n", "--lines"]);
+const simpleSearchBoolFlags = new Set([
+  "n", "i", "I", "H", "l", "F", "E", "w", "r", "R", "s", "S",
+]);
+const simpleSearchArgFlags = new Set(["-C", "-A", "-B", "-m", "-g", "-t", "-e"]);
+const simpleSearchLongBool = new Set([
+  "--line-number", "--ignore-case", "--files-with-matches", "--fixed-strings", "--smart-case",
+]);
+const simpleSearchLongArg = new Set([
+  "--context", "--after-context", "--before-context", "--max-count", "--glob", "--type", "--regexp",
+]);
+
+export function fileToolNote(command: string): string | undefined {
+  const tokens = parseSimpleShellCommand(command);
+  if (!tokens?.length) return undefined;
+  let idx = 0;
+  // Skip plain env assignments? No — env overrides indicate custom behavior.
+  const cmd = tokens[idx++]!;
+  if (cmd === "cat" || cmd === "head" || cmd === "tail" || cmd === "nl") {
+    const files: string[] = [];
+    let endOfFlags = false;
+    while (idx < tokens.length) {
+      const tok = tokens[idx++]!;
+      if (!endOfFlags && tok === "--") {
+        endOfFlags = true;
+        continue;
+      }
+      if (!endOfFlags && tok.startsWith("-") && tok !== "-") {
+        if (cmd === "cat" && tok === "-n") continue;
+        if ((cmd === "head" || cmd === "tail") && /^-\d+$/.test(tok)) continue;
+        if ((cmd === "head" || cmd === "tail") && simpleReadFlags.has(tok)) {
+          const val = tokens[idx++];
+          if (!val || !/^[+]?\d+$/.test(val)) return undefined;
+          continue;
+        }
+        if ((cmd === "head" || cmd === "tail") && /^--lines=[+]?\d+$/.test(tok)) continue;
+        if (cmd === "nl" && (tok === "-ba" || tok === "-bt")) continue;
+        return undefined;
+      }
+      if (tok === "-") return undefined;
+      files.push(tok);
+    }
+    if (files.length !== 1) return undefined;
+    return `[Use dedicated file tools instead of bash: prefer read, index, or codemode over ${cmd}. The command still ran.]`;
+  }
+  if (cmd === "grep" || cmd === "egrep" || cmd === "fgrep" || cmd === "rg") {
+    let positionals = 0;
+    let hasPatternFlag = false;
+    let endOfFlags = false;
+    while (idx < tokens.length) {
+      const tok = tokens[idx++]!;
+      if (!endOfFlags && tok === "--") {
+        endOfFlags = true;
+        continue;
+      }
+      if (!endOfFlags && tok.startsWith("-") && tok !== "-") {
+        if (simpleSearchLongBool.has(tok)) continue;
+        if (simpleSearchLongArg.has(tok)) {
+          if (idx >= tokens.length) return undefined;
+          if (tok === "--regexp") hasPatternFlag = true;
+          idx++;
+          continue;
+        }
+        if (tok.startsWith("--")) {
+          const eq = tok.indexOf("=");
+          if (eq > 0 && simpleSearchLongArg.has(tok.slice(0, eq))) {
+            if (tok.slice(0, eq) === "--regexp") hasPatternFlag = true;
+            continue;
+          }
+          return undefined;
+        }
+        if (simpleSearchArgFlags.has(tok)) {
+          if (idx >= tokens.length) return undefined;
+          if (tok === "-e") hasPatternFlag = true;
+          idx++;
+          continue;
+        }
+        if (tok.length > 1 && [...tok.slice(1)].every(flag => simpleSearchBoolFlags.has(flag))) continue;
+        return undefined;
+      }
+      if (tok === "-") return undefined;
+      positionals++;
+    }
+    if (!hasPatternFlag && positionals < 1) return undefined;
+    return `[Use dedicated file tools instead of bash: prefer codemode (grep_files) over ${cmd}. The command still ran.]`;
+  }
+  return undefined;
+}
+
+async function formatBashText(
+  text: string,
+  truncated: boolean,
+  fullOutputPath: string | undefined,
+): Promise<string | undefined> {
+  if (truncated) {
+    // Replacing the output drops the harness's truncation warning, so only
+    // do it to add a head from the spill file.
+    if (typeof fullOutputPath === "string") return formatHeadTailOutput(text, fullOutputPath);
+    return undefined;
+  }
+  if (text.includes("\r")) return collapseProgressBars(text);
+  return undefined;
+}
+
+function enrichExit124Diagnostics(
+  diagnostics: ToolExecutionResult["diagnostics"],
+  timeoutSec: number,
+): ToolExecutionResult["diagnostics"] {
+  if (!diagnostics?.length) return diagnostics;
+  return diagnostics.map(d =>
+    d.code === "exit_code" && d.message === "Command exited with code 124"
+      ? { ...d, message: `Command exited with code 124 (child process exited before the ${timeoutSec}s harness timeout)` }
+      : d,
+  );
+}
+
 function wrapBash(tool: ToolRegistration): ToolRegistration {
   return {
     ...tool,
@@ -166,22 +344,88 @@ function wrapBash(tool: ToolRegistration): ToolRegistration {
     parameters: withTimeoutDefault(tool.parameters),
     execute: async (args, api, ctx) => {
       const input = args && typeof args === "object" ? args as { command: string; timeout?: number } : undefined;
-      const effectiveArgs = input && input.timeout === undefined ? { ...input, timeout: defaultBashTimeoutSec } : args;
-      const res = await tool.execute(effectiveArgs, api, ctx) as ToolExecutionResult;
+      const effectiveTimeout = input?.timeout ?? defaultBashTimeoutSec;
+      const effectiveArgs = input && input.timeout === undefined ? { ...input, timeout: effectiveTimeout } : args;
+      let spillPath: string | undefined;
+      const trackedApi = api && typeof api === "object" && typeof api.diagnostic === "function"
+        ? new Proxy(api, {
+          get(target, prop, receiver) {
+            if (prop === "diagnostic") {
+              return (diagnostic: Parameters<typeof target.diagnostic>[0]) => {
+                if (diagnostic?.code === "full_output" && typeof diagnostic.message === "string") {
+                  const match = /^Full output:\s*(.+)$/.exec(diagnostic.message);
+                  if (match) spillPath = match[1];
+                }
+                return target.diagnostic(diagnostic);
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        })
+        : api;
+      let res: ToolExecutionResult;
+      try {
+        res = await tool.execute(effectiveArgs, trackedApi, ctx) as ToolExecutionResult;
+      } catch (error) {
+        if (ctx?.abortSignal?.aborted || !(error instanceof Error)) throw error;
+        const timeoutMatch = bashTimeoutError.exec(error.message);
+        const isAbort = error.message === "Command aborted";
+        if (!timeoutMatch && !isAbort) throw error;
+        const retained = typeof api?.retainedOutput === "function" ? api.retainedOutput() : undefined;
+        const rawText = retained?.text ?? "";
+        const truncated = retained?.truncated === true;
+        const formatted = retained ? await formatBashText(rawText, truncated, spillPath) : undefined;
+        const hasOutput = (formatted ?? rawText).length > 0;
+        const suffix = hasOutput ? " Partial output captured before termination is shown above." : " No output was captured before termination.";
+        const diagnostic = timeoutMatch
+          ? {
+            severity: "error" as const,
+            code: "timeout",
+            message: `Command timed out after ${timeoutMatch[1]}s (harness timeout; process terminated).${suffix}`,
+          }
+          : {
+            severity: "error" as const,
+            code: "aborted",
+            message: `Command aborted before exit.${suffix}`,
+          };
+        // Keep output undefined when truncated without a readable spill file so
+        // the harness attaches its retained tail and truncation diagnostic.
+        const output = formatted !== undefined
+          ? (formatted ? [{ type: "text" as const, text: formatted }] : [])
+          : (retained && !truncated ? (rawText ? [{ type: "text" as const, text: rawText }] : []) : undefined);
+        return {
+          ...(output === undefined ? {} : { output }),
+          isError: true,
+          diagnostics: [diagnostic],
+        };
+      }
       const so = res.structuredOutput && typeof res.structuredOutput === "object" && !Array.isArray(res.structuredOutput)
         ? res.structuredOutput as Record<string, JsonValue>
         : undefined;
       if (!so || typeof so.output !== "string") return res;
-      let text: string | undefined;
-      if (so.truncated === true) {
-        // Replacing the output drops the harness's truncation warning, so only
-        // do it to add a head from the spill file.
-        if (typeof so.fullOutputPath === "string") text = await formatHeadTailOutput(so.output, so.fullOutputPath);
-      } else if (so.output.includes("\r")) {
-        text = collapseProgressBars(so.output);
+      const text = await formatBashText(
+        so.output,
+        so.truncated === true,
+        typeof so.fullOutputPath === "string" ? so.fullOutputPath : spillPath,
+      );
+      const note = process.env.HUSH_FILE_TOOL_NOTE === "1" && input?.command ? fileToolNote(input.command) : undefined;
+      let finalText = text;
+      if (note) {
+        const baseText = text ?? so.output;
+        finalText = baseText ? `${baseText.replace(/\n$/, "")}\n\n${note}` : note;
       }
-      if (text === undefined || text === so.output) return res;
-      return { ...res, output: text ? [{ type: "text", text }] : [], structuredOutput: { ...so, output: text } };
+      const diagnostics = so.exitCode === 124 ? enrichExit124Diagnostics(res.diagnostics, effectiveTimeout) : res.diagnostics;
+      if (finalText !== undefined && finalText !== so.output) {
+        return {
+          ...res,
+          output: finalText ? [{ type: "text", text: finalText }] : [],
+          structuredOutput: { ...so, output: finalText },
+          ...(diagnostics === res.diagnostics ? {} : { diagnostics }),
+        };
+      }
+      if (diagnostics !== res.diagnostics) return { ...res, diagnostics };
+      return res;
     },
   };
 }

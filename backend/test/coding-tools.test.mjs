@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
-import { collapseProgressBars, customizeCodingTools, defaultBashTimeoutSec, formatEditDiff, formatHeadTailOutput } from "../../dist/backend/src/coding-tools.js";
+import { collapseProgressBars, customizeCodingTools, defaultBashTimeoutSec, fileToolNote, formatEditDiff, formatHeadTailOutput } from "../../dist/backend/src/coding-tools.js";
 import { buildToolEnv, LocalEnvironment } from "../../dist/backend/src/resources.js";
 
 test("customizeCodingTools prefers strict JSON schemas only for the four coding tools", () => {
@@ -291,4 +291,225 @@ test("LocalEnvironment inherits process.env for bash while stripping internals, 
   assert.equal(res.ok, true);
   assert.equal(res.value.exitCode, 0);
   assert.equal(stdout, "/work/go|/work/xdg|gh-dev-token|dev-profile|custom-ok||||||||||");
+});
+
+function makeBashApi(env) {
+  let retained = "";
+  let truncated = false;
+  const diagnostics = [];
+  return {
+    env,
+    diagnostics,
+    output(chunk, skipped = 0) {
+      retained += chunk;
+      if (skipped > 0) truncated = true;
+    },
+    retainedOutput() {
+      return { text: retained, truncated };
+    },
+    diagnostic(d) {
+      diagnostics.push(d);
+    },
+  };
+}
+
+test("bash harness timeout preserves collapsed partial output and distinguishes itself from child exit 124", async t => {
+  const dir = await mkdtemp("/tmp/hush-bash-timeout-");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bash = customizeCodingTools(CodingTools).tools.find(tool => tool.name === "bash");
+  const env = new LocalEnvironment(dir);
+
+  // (a) Real harness timeout with streamed partial output including progress bars.
+  const timeoutApi = makeBashApi(env);
+  const timedOut = await bash.execute(
+    { command: 'printf "step 10%%\\rstep 50%%\\npartial line\\n"; sleep 5', timeout: 0.2 },
+    timeoutApi,
+    context,
+  );
+  assert.equal(timedOut.isError, true);
+  assert.equal(timedOut.output?.[0]?.text, "step 50%\npartial line\n");
+  assert.equal(timedOut.diagnostics?.[0]?.code, "timeout");
+  assert.match(timedOut.diagnostics[0].message, /timed out after 0\.2s \(harness timeout; process terminated\)/);
+  assert.match(timedOut.diagnostics[0].message, /Partial output captured before termination/);
+
+  // (b) Child process exits 124 on its own before the harness deadline.
+  const exit124Api = makeBashApi(env);
+  const child124 = await bash.execute(
+    { command: 'printf "inner timeout output\\n"; exit 124', timeout: 10 },
+    exit124Api,
+    context,
+  );
+  assert.equal(child124.isError, true);
+  assert.equal(child124.structuredOutput.exitCode, 124);
+  assert.equal(child124.structuredOutput.output, "inner timeout output\n");
+  assert.equal(child124.diagnostics?.[0]?.code, "exit_code");
+  assert.match(child124.diagnostics[0].message, /code 124 \(child process exited before the 10s harness timeout\)/);
+});
+
+test("bash timeout formats spilled partial output as head+tail and keeps fallback when spill is unreadable", async t => {
+  const lines = [
+    ...Array.from({ length: 15 }, (_, i) => `TIMEOUT_HEAD_${i + 1}`),
+    ...Array.from({ length: 3000 }, (_, i) => `mid_${i}`),
+    ...Array.from({ length: 15 }, (_, i) => `TIMEOUT_TAIL_${i + 1}`),
+  ];
+  const { path, retained } = await spillOutput(t, `${lines.join("\n")}\n`);
+
+  const fake = customizeCodingTools({
+    name: "fake-timeout",
+    tools: [{
+      name: "bash",
+      description: "bash",
+      parameters: {},
+      async execute(_args, api) {
+        api.diagnostic({ severity: "info", code: "full_output", message: `Full output: ${path}` });
+        throw new Error("Command timed out after 5 seconds");
+      },
+    }],
+  }).tools[0];
+
+  const seenDiags = [];
+  const res = await fake.execute(
+    { command: "noisy", timeout: 5 },
+    {
+      diagnostic: d => seenDiags.push(d),
+      retainedOutput: () => ({ text: retained, truncated: true }),
+    },
+    context,
+  );
+  assert.equal(seenDiags.length, 1);
+  assert.equal(res.isError, true);
+  assert.match(res.output[0].text, /^TIMEOUT_HEAD_1\n/);
+  assert.match(res.output[0].text, /middle output omitted/);
+  assert.match(res.output[0].text, /TIMEOUT_TAIL_15\n$/);
+  assert.equal(res.diagnostics[0].code, "timeout");
+
+  // Unreadable spill keeps output undefined so harness attaches its retained tail + truncation notice.
+  const unreadable = customizeCodingTools({
+    name: "fake-timeout-unreadable",
+    tools: [{
+      name: "bash",
+      description: "bash",
+      parameters: {},
+      async execute(_args, api) {
+        api.diagnostic({ severity: "info", code: "full_output", message: "Full output: /nonexistent/spill.log" });
+        throw new Error("Command timed out after 5 seconds");
+      },
+    }],
+  }).tools[0];
+  const fallback = await unreadable.execute(
+    { command: "noisy", timeout: 5 },
+    {
+      diagnostic: () => {},
+      retainedOutput: () => ({ text: "tail only", truncated: true }),
+    },
+    context,
+  );
+  assert.equal(fallback.isError, true);
+  assert.equal(fallback.output, undefined);
+  assert.equal(fallback.diagnostics[0].code, "timeout");
+});
+
+test("bash non-runtime abort preserves partial output while runtime abort signal rethrows", async () => {
+  const fake = customizeCodingTools({
+    name: "fake-abort",
+    tools: [{
+      name: "bash",
+      description: "bash",
+      parameters: {},
+      async execute() {
+        throw new Error("Command aborted");
+      },
+    }],
+  }).tools[0];
+
+  const partial = await fake.execute(
+    { command: "work" },
+    { retainedOutput: () => ({ text: "10%\r80%\n", truncated: false }), diagnostic: () => {} },
+    context,
+  );
+  assert.equal(partial.isError, true);
+  assert.equal(partial.output[0].text, "80%\n");
+  assert.equal(partial.diagnostics[0].code, "aborted");
+
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    fake.execute(
+      { command: "work" },
+      { retainedOutput: () => ({ text: "ignored", truncated: false }), diagnostic: () => {} },
+      { ...context, abortSignal: controller.signal },
+    ),
+    /Command aborted/,
+  );
+});
+
+test("fileToolNote matches plain file reads/searches and skips pipes, redirects, heredocs, and complex flags", async () => {
+  // Positive read matches
+  for (const cmd of [
+    "cat src/index.ts",
+    "cat -n 'src/my file.ts'",
+    "head -n 40 README.md",
+    "head -20 README.md",
+    "tail --lines=50 app.log",
+    "nl -ba foo.py",
+  ]) {
+    const note = fileToolNote(cmd);
+    assert.ok(note && note.includes("prefer read, index, or codemode"), `expected read note for: ${cmd}`);
+  }
+  // Positive search matches
+  for (const cmd of [
+    "rg foo src/",
+    "rg -n --smart-case -g '*.ts' pattern src",
+    "grep -rn 'hello world' backend/",
+    "grep -i -C 3 -e foo bar.txt",
+  ]) {
+    const note = fileToolNote(cmd);
+    assert.ok(note && note.includes("prefer codemode (grep_files)"), `expected search note for: ${cmd}`);
+  }
+  // Negative cases: pipes, redirects, chaining, substitutions, heredocs, multi-file cat, unsupported flags
+  for (const cmd of [
+    "cat a.txt | head -n 5",
+    "cat a.txt > out.txt",
+    "cat <<'EOF'\nhi\nEOF",
+    "cat a.txt && echo done",
+    "cat a.txt b.txt",
+    "cat -A a.txt",
+    "tail -f app.log",
+    "head -c 100 a.bin",
+    "rg -v pattern src/",
+    "rg -P 'foo(?=bar)' src/",
+    "rg -c foo src/",
+    "rg foo $(pwd)",
+    "pytest -q",
+  ]) {
+    assert.equal(fileToolNote(cmd), undefined, `unexpected note for: ${cmd}`);
+  }
+
+  // Env-flag gate: off by default, appends note only when HUSH_FILE_TOOL_NOTE=1
+  const fake = customizeCodingTools({
+    name: "fake-note",
+    tools: [{
+      name: "bash",
+      description: "bash",
+      parameters: {},
+      async execute() {
+        return { structuredOutput: { output: "file contents\n", truncated: false, exitCode: 0 } };
+      },
+    }],
+  }).tools[0];
+  const saved = process.env.HUSH_FILE_TOOL_NOTE;
+  try {
+    delete process.env.HUSH_FILE_TOOL_NOTE;
+    const off = await fake.execute({ command: "cat a.txt" }, {}, context);
+    assert.equal(off.structuredOutput.output, "file contents\n");
+
+    process.env.HUSH_FILE_TOOL_NOTE = "1";
+    const on = await fake.execute({ command: "cat a.txt" }, {}, context);
+    assert.match(on.output[0].text, /^file contents\n\n\[Use dedicated file tools instead of bash: prefer read, index, or codemode over cat\. The command still ran\.\]$/);
+    const piped = await fake.execute({ command: "cat a.txt | wc -l" }, {}, context);
+    assert.equal(piped.structuredOutput.output, "file contents\n");
+  } finally {
+    if (saved === undefined) delete process.env.HUSH_FILE_TOOL_NOTE;
+    else process.env.HUSH_FILE_TOOL_NOTE = saved;
+  }
 });

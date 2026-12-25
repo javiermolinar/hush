@@ -1,4 +1,6 @@
 import { readScopedText, workspaceFileErrorFor } from "./workspace-file.js";
+import { grepWorkspaceFiles, listWorkspaceFiles, workspaceSearchError } from "./workspace-search.js";
+import { indexWorkspaceFile } from "./tree-sitter-index.js";
 import { LocalEnvironment } from "./resources.js";
 import { CodemodeSandbox, type CodemodeRunOptions } from "@earendil-works/pi-codemode";
 import { parseCodemodeSource } from "@earendil-works/pi-codemode/source";
@@ -15,26 +17,27 @@ const maxOutputLines = 2000;
 const maxTimeMs = 10_000;
 const maxCalls = 16;
 const maxWorkers = 4;
-const inspectDeclarationBudget = 256;
+const declarationBudget = 512;
 const inspectFileError = workspaceFileErrorFor(maxInspectBytes);
+
+function physicalCwd(env: unknown): string {
+  if (!(env instanceof LocalEnvironment) || env.requestedCwd !== env.cwd) throw new Error(inspectFileError);
+  return env.cwd;
+}
 
 const inspectFile = defineTool({
   name: "inspect_file",
-  description: `Read a workspace-relative UTF-8 file (up to ${maxInspectBytes / 1024} KiB, no links).`,
+  description: `Read workspace UTF-8 file (<=${maxInspectBytes / 1024} KiB, no links).`,
   callers: ["tools"],
   replay: "safe",
   parameters: {
-    type: "object", properties: { path: { type: "string", maxLength: 1024 } }, required: ["path"], additionalProperties: false,
+    type: "object", properties: { path: { type: "string" } }, required: ["path"], additionalProperties: false,
   },
   structuredOutputSchema: { type: "string" },
   async execute(args, api, ctx) {
     try {
       const { path } = args as { path: string };
-      // General tool trust resolves aliases, but Codemode still requires a
-      // physical cwd as well as a no-link path within it.
-      const env = api.env;
-      if (!(env instanceof LocalEnvironment) || env.requestedCwd !== env.cwd) throw new Error(inspectFileError);
-      const { text } = await readScopedText(env.cwd, path, maxInspectBytes, ctx.abortSignal);
+      const { text } = await readScopedText(physicalCwd(api.env), path, maxInspectBytes, ctx.abortSignal);
       return { output: [], structuredOutput: text };
     } catch {
       ctx.abortSignal?.throwIfAborted();
@@ -44,13 +47,97 @@ const inspectFile = defineTool({
   },
 });
 
+const listFiles = defineTool({
+  name: "list_files",
+  description: "List workspace files (limit<=500, no links).",
+  callers: ["tools"],
+  replay: "safe",
+  parameters: {
+    type: "object",
+    properties: {
+      dir: { type: "string" },
+      glob: { type: "string" },
+      limit: { type: "number" },
+    },
+    additionalProperties: false,
+  },
+  structuredOutputSchema: { type: "string" },
+  async execute(args, api, ctx) {
+    try {
+      const opts = (args ?? {}) as { dir?: string; glob?: string; limit?: number };
+      const text = await listWorkspaceFiles(physicalCwd(api.env), opts, ctx.abortSignal);
+      return { output: [], structuredOutput: text };
+    } catch {
+      ctx.abortSignal?.throwIfAborted();
+      return { output: [{ type: "text", text: workspaceSearchError }], isError: true };
+    }
+  },
+});
+
+const grepFiles = defineTool({
+  name: "grep_files",
+  description: "Search files by regex/literal (path:line: text, limit<=200).",
+  callers: ["tools"],
+  replay: "safe",
+  parameters: {
+    type: "object",
+    properties: {
+      pattern: { type: "string" },
+      dir: { type: "string" },
+      glob: { type: "string" },
+      literal: { type: "boolean" },
+      ignore_case: { type: "boolean" },
+      limit: { type: "number" },
+    },
+    required: ["pattern"],
+    additionalProperties: false,
+  },
+  structuredOutputSchema: { type: "string" },
+  async execute(args, api, ctx) {
+    try {
+      const opts = args as { pattern: string; dir?: string; glob?: string; literal?: boolean; ignore_case?: boolean; limit?: number };
+      const text = await grepWorkspaceFiles(physicalCwd(api.env), opts, ctx.abortSignal);
+      return { output: [], structuredOutput: text };
+    } catch (err) {
+      ctx.abortSignal?.throwIfAborted();
+      const message = err instanceof Error && err.message === "Invalid regular expression pattern."
+        ? err.message : workspaceSearchError;
+      return { output: [{ type: "text", text: message }], isError: true };
+    }
+  },
+});
+
+function createIndexFileTool(wasm: WasmAssets | undefined) {
+  return defineTool({
+    name: "index_file",
+    description: "File AST skeleton (imports/types/functions + line ranges).",
+    callers: ["tools"],
+    replay: "safe",
+    parameters: {
+      type: "object", properties: { path: { type: "string" } }, required: ["path"], additionalProperties: false,
+    },
+    structuredOutputSchema: { type: "string" },
+    async execute(args, api, ctx) {
+      try {
+        const { path } = args as { path: string };
+        const text = await indexWorkspaceFile(physicalCwd(api.env), path, wasm, ctx.abortSignal);
+        return { output: [], structuredOutput: text };
+      } catch {
+        ctx.abortSignal?.throwIfAborted();
+        return { output: [{ type: "text", text: inspectFileError }], isError: true };
+      }
+    },
+  });
+}
+
+const allowedTools = new Set(["inspect_file", "list_files", "grep_files", "index_file"]);
 const discovery = new Set(["api", "searchTools", "describeTool", "describeNamespace"]);
 class WorkspaceSandbox extends CodemodeSandbox {
   override start(code: string, options: CodemodeRunOptions) {
     const run = super.start(code, { ...options, onCall(call) {
       // Enforce the capability at the bridge, including during replay: the
       // persisted tool discovery list from an earlier attempt is not authority.
-      if (call.target === "tool" ? call.name !== inspectFile.name : !discovery.has(call.name))
+      if (call.target === "tool" ? !allowedTools.has(call.name) : !discovery.has(call.name))
         throw new Error("Call is not allowed in Hush Codemode");
       if (call.id > maxCalls) throw new Error(`Codemode permits at most ${maxCalls} calls per script`);
       if (Buffer.byteLength(JSON.stringify(call.args) ?? "") > 4096) throw new Error("Codemode call arguments are too large");
@@ -66,7 +153,7 @@ class WorkspaceSandbox extends CodemodeSandbox {
 }
 
 function scriptAgent(agent: Agent): Agent {
-  return { ...agent, callable: agent.callable.filter(tool => tool.name === inspectFile.name), extensions: [] };
+  return { ...agent, callable: agent.callable.filter(tool => allowedTools.has(tool.name)), extensions: [] };
 }
 
 export function workspaceCodemode(assets: WasmAssets | undefined) {
@@ -96,15 +183,16 @@ export function workspaceCodemode(assets: WasmAssets | undefined) {
       return () => { workers--; };
     },
   });
-  const upstream = createCodemodeExtension({ sandbox, models: false, inlineBudget: inspectDeclarationBudget });
+  const indexFile = createIndexFileTool(assets);
+  const upstream = createCodemodeExtension({ sandbox, models: false, inlineBudget: declarationBudget });
   const tool = upstream.tools?.find(tool => tool.name === CODEMODE_TOOL_NAME);
   if (!tool) throw new Error("Durable did not register Codemode");
   const boundedCodemode: ToolRegistration = {
     ...tool,
-    description: "Read several workspace files in one script and return only the excerpts you need; for one file, use read. " +
-      "Raw async JavaScript body, no fences; batch reads with Promise.all or Promise.allSettled. " +
-      `Only tools.inspect_file({ path }) is callable (returns string, up to ${maxInspectBytes / 1024} KiB per file, max ${maxCalls} calls). Lower limits with a first line ` +
-      `// @options: {\"max_output_tokens\": ${maxOutputTokens}, \"timeout_ms\": ${maxTimeMs}}.`,
+    description: "Explore several workspace files in one script and return only needed excerpts; for one file, use read. " +
+      "Raw async JS body, no fences; batch with Promise.all/Promise.allSettled. " +
+      `Tools: inspect_file, list_files, grep_files, index_file (max ${maxCalls} calls). Lower limits with ` +
+      `// @options: {"max_output_tokens": ${maxOutputTokens}, "timeout_ms": ${maxTimeMs}}.`,
     outputLimits: { maxBytes: maxOutputBytes, maxLines: maxOutputLines },
     async execute(args, api, ctx) {
       const { code: source } = args as CodemodeToolInput;
@@ -126,7 +214,7 @@ export function workspaceCodemode(assets: WasmAssets | undefined) {
   };
   const extension: Extension = {
     ...upstream,
-    tools: [boundedCodemode, inspectFile],
+    tools: [boundedCodemode, inspectFile, listFiles, grepFiles, indexFile],
     sections: upstream.sections?.map(section => ({ ...section, render: (input, ctx) =>
       input.agent.tools.some(t => t.name === CODEMODE_TOOL_NAME)
         ? section.render({ ...input, agent: scriptAgent(input.agent) }, ctx)

@@ -3,7 +3,19 @@ import { constants } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { BackendError } from "./config.js";
 
-export type WasmAsset = "photon" | "quickjs" | "imageWorker" | "codemodeWorker";
+export type TreeSitterGrammarAsset =
+  | "tsLangTypescript"
+  | "tsLangTsx"
+  | "tsLangJavascript"
+  | "tsLangGo"
+  | "tsLangPython"
+  | "tsLangRust"
+  | "tsLangC"
+  | "tsLangCpp"
+  | "tsLangJava"
+  | "tsLangBash";
+
+export type WasmAsset = "photon" | "quickjs" | "imageWorker" | "codemodeWorker" | "treeSitterWasm" | TreeSitterGrammarAsset;
 export type WorkerAsset = "imageWorker" | "codemodeWorker";
 type Slice = { offset: number; length: number; sha256: string };
 declare const HUSH_WASM_INDEX: Record<WasmAsset, Slice> | undefined;

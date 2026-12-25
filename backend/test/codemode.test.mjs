@@ -133,7 +133,7 @@ test("Codemode only inspects bounded, regular workspace text files", { timeout: 
       models: typeof models, node: typeof process, network: typeof fetch, tools: ALL_TOOLS.map(tool => tool.name) };
   `);
   assert.equal(restricted.isError, false, restricted.text);
-  assert.match(restricted.text, /{"inspect":"function","denied":true,"models":"undefined","node":"undefined","network":"undefined","tools":\["inspect_file"\]}/);
+  assert.match(restricted.text, /{"inspect":"function","denied":true,"models":"undefined","node":"undefined","network":"undefined","tools":\["inspect_file","list_files","grep_files","index_file"\]}/);
   const discovered = await script(wire, id, `return await api("inspect_file");`, "discovery");
   assert.equal(discovered.isError, false, discovered.text);
   assert.match(discovered.text, /inspect_file/);
@@ -304,21 +304,83 @@ test("workspaceCodemode retries lazy worker and WASM loading after a transient r
   await sandbox.close();
 });
 
-test("codemode prompt section exposes inspect_file declaration only when codemode is offered", async () => {
+test("codemode prompt section exposes workspace primitives only when codemode is offered and stays under +150 token budget", async () => {
   const { workspaceCodemode } = await import("../../dist/backend/src/codemode.js");
   const { extension, sandbox } = workspaceCodemode(undefined);
   try {
     const [section] = extension.sections ?? [];
     assert.ok(section, "codemode extension registers a prompt section");
-    const [codemodeTool, inspectFileTool] = extension.tools ?? [];
-    const active = section.render({ agent: { tools: [codemodeTool], callable: [inspectFileTool], extensions: [extension] } });
+    const [codemodeTool, ...nestedTools] = extension.tools ?? [];
+    const active = section.render({ agent: { tools: [codemodeTool], callable: nestedTools, extensions: [extension] } });
     assert.equal(typeof active, "string");
-    assert.match(active, /### `inspect_file`/);
-    assert.match(active, /up to 256 KiB/);
-    assert.match(active, /inspect_file\(args:\s*\{[\s\S]*path:\s*string;[\s\S]*\}\):\s*Promise<string>/);
-    const inactive = section.render({ agent: { tools: [], callable: [inspectFileTool], extensions: [extension] } });
+    assert.match(active, /inspect_file/);
+    assert.match(active, /list_files/);
+    assert.match(active, /grep_files/);
+    assert.match(active, /index_file/);
+    const toolJson = JSON.stringify({ name: codemodeTool.name, description: codemodeTool.description, parameters: codemodeTool.parameters });
+    // Previous codemode tool JSON (562B) + section (227B) = 789B (~198 tok).
+    // Keep incremental overhead under +150 tokens (<600 extra bytes, total <= 1389B).
+    const totalBytes = Buffer.byteLength(toolJson) + Buffer.byteLength(active);
+    assert.ok(totalBytes <= 1389, `codemode prompt overhead exceeded +150 token budget: ${totalBytes} bytes`);
+    const inactive = section.render({ agent: { tools: [], callable: nestedTools, extensions: [extension] } });
     assert.equal(inactive, undefined);
   } finally {
     await sandbox.close();
   }
+});
+
+test("Codemode collapses list_files, grep_files, index_file (.wasm-pack), and inspect_file into one turn with strict symlink bounds", { timeout: 20_000 }, async t => {
+  const { root, cwd, boot, save, settings } = await setup(t);
+  await settings(true);
+  const outside = join(root, "outside");
+  await mkdir(outside);
+  await mkdir(join(cwd, "src"));
+  await save(join(outside, "secret.ts"), "export const SECRET_NEEDLE = 'do-not-leak';\n");
+  await save(join(cwd, "src", "router.ts"), [
+    'import { parse } from "./parser";',
+    "",
+    "export class Router {",
+    "  match(path: string): string {",
+    "    // NEEDLE_TOKEN inside match",
+    "    return parse(path);",
+    "  }",
+    "}",
+  ].join("\n"));
+  await save(join(cwd, "src", "parser.py"), "def parse(text: str) -> str:\n    return text.strip()\n");
+  await symlink(outside, join(cwd, "src", "linked-outside"));
+  await symlink(join(outside, "secret.ts"), join(cwd, "src", "linked-secret.ts"));
+
+  const { wire } = await boot();
+  const id = await thread(wire);
+  const combined = await script(wire, id, `
+    const files = await tools.list_files({ dir: "src" });
+    const hits = await tools.grep_files({ pattern: "NEEDLE_TOKEN", dir: "src" });
+    const tsIndex = await tools.index_file({ path: "src/router.ts" });
+    const pyIndex = await tools.index_file({ path: "src/parser.py" });
+    const body = await tools.inspect_file({ path: "src/router.ts" });
+    return { files, hits, tsIndex, pyIndex, matchLine: body.split("\\n")[4].trim() };
+  `, "multi-primitive-one-turn");
+  assert.equal(combined.isError, false, combined.text);
+  assert.match(combined.text, /src\/router\.ts/);
+  assert.match(combined.text, /src\/parser\.py/);
+  assert.doesNotMatch(combined.text, /linked-secret|linked-outside|SECRET_NEEDLE/);
+  assert.match(combined.text, /src\/router\.ts:5:.*NEEDLE_TOKEN/);
+  assert.match(combined.text, /\[3-8\] export class Router/);
+  assert.match(combined.text, /\[1-2\] def parse\(text: str\) -> str/);
+
+  // Traversal and symlink rejection across all new primitives.
+  const denied = await script(wire, id, `
+    const results = await Promise.allSettled([
+      tools.list_files({ dir: "../outside" }),
+      tools.list_files({ dir: "src/linked-outside" }),
+      tools.grep_files({ pattern: "SECRET_NEEDLE", dir: "../outside" }),
+      tools.grep_files({ pattern: "SECRET_NEEDLE", dir: "src/linked-outside" }),
+      tools.index_file({ path: "src/linked-secret.ts" }),
+      tools.index_file({ path: "../outside/secret.ts" }),
+    ]);
+    return results.map(r => r.status).join(",");
+  `, "search-security-bounds");
+  assert.equal(denied.isError, false, denied.text);
+  assert.match(denied.text, /rejected,rejected,rejected,rejected,rejected,rejected/);
+  assert.doesNotMatch(denied.text, /do-not-leak/);
 });

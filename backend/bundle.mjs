@@ -72,6 +72,20 @@ const photonGlue = { name: "pinned-photon-glue", setup(builder) {
 const codemode = createRequire(import.meta.resolve("@earendil-works/pi-codemode"));
 const quickjsSource = codemode.resolve("quickjs-wasi/quickjs.wasm");
 const quickjs = readFileSync(quickjsSource);
+const rootRequire = createRequire(import.meta.url);
+const treeSitterWasmAssets = [
+  ["treeSitterWasm", rootRequire.resolve("web-tree-sitter/tree-sitter.wasm")],
+  ["tsLangTypescript", rootRequire.resolve("tree-sitter-typescript/tree-sitter-typescript.wasm")],
+  ["tsLangTsx", rootRequire.resolve("tree-sitter-typescript/tree-sitter-tsx.wasm")],
+  ["tsLangJavascript", rootRequire.resolve("tree-sitter-javascript/tree-sitter-javascript.wasm")],
+  ["tsLangGo", rootRequire.resolve("tree-sitter-go/tree-sitter-go.wasm")],
+  ["tsLangPython", rootRequire.resolve("tree-sitter-python/tree-sitter-python.wasm")],
+  ["tsLangRust", rootRequire.resolve("tree-sitter-rust/tree-sitter-rust.wasm")],
+  ["tsLangC", rootRequire.resolve("tree-sitter-c/tree-sitter-c.wasm")],
+  ["tsLangCpp", rootRequire.resolve("tree-sitter-cpp/tree-sitter-cpp.wasm")],
+  ["tsLangJava", rootRequire.resolve("tree-sitter-java/tree-sitter-java.wasm")],
+  ["tsLangBash", rootRequire.resolve("tree-sitter-bash/tree-sitter-bash.wasm")],
+].map(([name, path]) => [name, gzipSync(readFileSync(path), { level: 9 })]);
 const [imageWorker, codemodeWorker] = await Promise.all([
   worker("backend/src/image-worker.ts", {}, [...common.plugins, photonGlue]),
   worker(fileURLToPath(import.meta.resolve("@earendil-works/pi-codemode/worker"))),
@@ -82,6 +96,7 @@ const packedAssets = [
   ["quickjs", quickjs],
   ["imageWorker", imageWorker.bytes],
   ["codemodeWorker", codemodeWorker.bytes],
+  ...treeSitterWasmAssets,
 ];
 let packOffset = 0;
 const wasmIndex = Object.fromEntries(packedAssets.map(([name, bytes]) => {

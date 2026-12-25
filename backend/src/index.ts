@@ -70,6 +70,7 @@ import { MetricsCollector } from "./metrics-telemetry.js";
 import { MetricsQueryService } from "./metrics-query.js";
 import { startChannelRuntime, type ChannelAdapter, type ChannelRuntime } from "./channels/index.js";
 import { customizeCodingTools } from "./coding-tools.js";
+import { createIndexExtension } from "./tree-sitter-index.js";
 import { permanentErrorGuard } from "./retry-guard.js";
 
 const coding: Extension = customizeCodingTools(CodingTools);
@@ -283,11 +284,14 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
     if (config.dataDir && localSettings.codemode === true) {
       codemode = (await import("./codemode.js")).workspaceCodemode(wasm);
     }
+    const indexTool = config.dataDir && (localSettings.indexTool === true || process.env.HUSH_INDEX_TOOL === "1")
+      ? createIndexExtension(wasm) : undefined;
     const browser = trust && config.dataDir ? await workspaceFileHelper() : undefined;
     const protect = (ext: Extension) => policy?.protect(ext) ?? ext;
     const codingTools = protect(coding);
     const base = config.ephemeral ? [prompt] : [withWorkspaceChanges, codingTools];
     if (!config.ephemeral) {
+      if (indexTool) base.push(protect(indexTool));
       if (codemode) base.push(protect(codemode.extension));
       if (config.faux) base.push(protect(fauxTools));
       if (policy && !config.faux && !modelIssue) {
