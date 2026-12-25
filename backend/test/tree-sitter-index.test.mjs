@@ -202,6 +202,16 @@ test("index tool enforces strict workspace scoping, symlink rejection, and grace
   assert.notEqual(okRes.isError, true);
   assert.match(okRes.output[0].text, /\[1-2\] def ok\(\)/);
 
+  // Absolute path inside workspace and ./-prefixed path both work cleanly.
+  const absRes = await tool.execute({ path: join(cwd, "a.py") }, { env }, context);
+  assert.notEqual(absRes.isError, true);
+  assert.match(absRes.output[0].text, /^a\.py \(python, 3 lines\)/);
+  assert.match(absRes.output[0].text, /\[1-2\] def ok\(\)/);
+
+  const dotRes = await tool.execute({ path: "./a.py" }, { env }, context);
+  assert.notEqual(dotRes.isError, true);
+  assert.match(dotRes.output[0].text, /\[1-2\] def ok\(\)/);
+
   const txtRes = await tool.execute({ path: "notes.txt" }, { env }, context);
   assert.notEqual(txtRes.isError, true);
   assert.match(txtRes.output[0].text, /unsupported language for AST indexing, 3 lines/);
@@ -217,8 +227,8 @@ test("index tool enforces strict workspace scoping, symlink rejection, and grace
   assert.match(direct, /\[1-2\] def ok\(\)/);
 });
 
-test("standalone index tool schema stays compact (~80-120 tokens)", () => {
+test("standalone index tool schema stays compact (~100-140 tokens)", () => {
   const tool = createIndexExtension(undefined).tools[0];
   const json = JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.parameters });
-  assert.ok(json.length <= 450, `index tool schema too large: ${json.length} chars`);
+  assert.ok(json.length <= 560, `index tool schema too large: ${json.length} chars`);
 });

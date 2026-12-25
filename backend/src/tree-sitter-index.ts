@@ -8,6 +8,7 @@ import type { TreeSitterGrammarAsset, WasmAssets } from "./wasm-assets.js";
 import { readScopedText, workspaceFileErrorFor } from "./workspace-file.js";
 
 export const indexToolName = "index";
+export const indexToolHint = "On unfamiliar or large source files (>100 lines), call index first to get the symbol skeleton with line ranges, then read only the needed offset/limit sections.";
 export const maxIndexFileBytes = 256 * 1024;
 const indexFileError = workspaceFileErrorFor(maxIndexFileBytes);
 const maxSigChars = 140;
@@ -450,24 +451,32 @@ export async function indexSource(
   }
 }
 
+function normalizeWorkspacePath(cwd: string, path: string): string {
+  const prefix = cwd.endsWith("/") ? cwd : `${cwd}/`;
+  let rel = path.startsWith(prefix) ? path.slice(prefix.length) : path;
+  while (rel.startsWith("./")) rel = rel.slice(2);
+  return rel;
+}
+
 export async function indexWorkspaceFile(
   cwd: string,
   path: string,
   wasm?: WasmAssets,
   signal?: AbortSignal,
 ): Promise<string> {
-  const { text } = await readScopedText(cwd, path, maxIndexFileBytes, signal);
-  return indexSource(path, text, wasm);
+  const rel = normalizeWorkspacePath(cwd, path);
+  const { text } = await readScopedText(cwd, rel, maxIndexFileBytes, signal);
+  return indexSource(rel, text, wasm);
 }
 
 export function createIndexExtension(wasm?: WasmAssets): Extension {
   const tool = defineTool({
     name: indexToolName,
-    description: "Return a compact structural skeleton of a workspace file (imports, types, classes, function signatures with 1-based line ranges). Use before read on large files to inspect only the ranges you need.",
+    description: "Return a compact AST skeleton of a source file (imports, types, classes, function signatures with 1-based [start-end] line ranges) — ~70-90% smaller than read. Call index FIRST on large source files to find the exact line ranges, then call read with offset/limit.",
     parameters: {
       type: "object",
       properties: {
-        path: { type: "string", maxLength: 1024, description: "Workspace-relative file path" },
+        path: { type: "string", maxLength: 1024, description: "File path (relative to workspace or absolute inside workspace)" },
       },
       required: ["path"],
       additionalProperties: false,

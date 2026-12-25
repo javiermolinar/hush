@@ -14,6 +14,7 @@ import { canOfferSubagent, subagentHint } from "./subagents.js";
 import { canOfferThreadStart, threadMoveHint, threadStartName } from "./thread-start.js";
 import { canOfferThreadRead, threadReadName } from "./thread-read.js";
 import { allowsTool, type ToolPolicy } from "./tool-policy.js";
+import { indexToolHint, indexToolName } from "./tree-sitter-index.js";
 import { loadSkillHint, loadSkillName } from "./workspace-skills.js";
 
 const scopedTool = (name: string) => name === modelSearchName || isMcpTool(name);
@@ -98,6 +99,7 @@ export function modelToolOffer(harness: () => Harness, policy: Pick<ToolPolicy, 
     }
     const live = caps ? panes.map(tool => ({ ...tool, description: paneDescription(tool, caps, offered) })) : panes;
     const sections = { ...system.sections,
+      ...(offered.has(indexToolName) && { hushIndex: indexToolHint }),
       ...(offerSkills && { hushSkillUse: loadSkillHint }),
       ...(offered.has(savePlanTool) && offered.has(readPlanTool) && { hushPlan: planAuthorHint }),
       ...(hasPanes || turn?.paneOnly ? { hushPaneControl: paneHint(live.length > 0) } : {}),
