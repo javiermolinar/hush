@@ -39,7 +39,7 @@ assert.deepEqual(readdirSync(join(notices, 'texts')).sort(), [...texts].sort().m
 const indexed = new Set(rows.map(([name, version]) => `${name}@${version}`));
 const lock = read('package-lock.json');
 const lockHash = sha(lock);
-assert.equal(lockHash, '96213dd8972f38a114cbc3f34c47324d00283b4e09fed965eb1ddddd98a28c5e', 'refresh attribution for a changed npm lock');
+assert.equal(lockHash, 'd87bf31a0afdec1f142d91b85fc649c62c4e3878ad7a1318360ec42a2d0e8f7a', 'refresh attribution for a changed npm lock');
 const pkgs = JSON.parse(lock).packages;
 // pi-mcp is the standalone transport client. Neither the Pi CLI nor the MCP SDK ships with Hush.
 const piOnly = /(?:^|\/)node_modules\/(?:@earendil-works\/pi-(?:coding-agent|tui)|@modelcontextprotocol\/sdk)(?:\/|$)/;
@@ -79,7 +79,9 @@ assert.equal(inlineWorkers.length, 0, 'lazy workers must not be inlined in prima
 const workerSources = [];
 const embeddedWasm = new Set();
 let packEnd = 0;
-for (const name of ['photon', 'quickjs', 'imageWorker', 'codemodeWorker']) {
+const treeSitterAssets = Object.keys(input.treeSitterWasmPaths ?? {});
+assert.equal(treeSitterAssets.length, 11, 'expected 11 tree-sitter WASM slices');
+for (const name of ['photon', 'quickjs', 'imageWorker', 'codemodeWorker', ...treeSitterAssets]) {
   const { offset, length, sha256 } = input.wasm[name];
   assert.equal(offset, packEnd);
   assert.ok(length > 0 && Number.isSafeInteger(length) && offset + length <= pack.length);
@@ -90,6 +92,11 @@ for (const name of ['photon', 'quickjs', 'imageWorker', 'codemodeWorker']) {
   assert.ok(bundle.includes(sha256), 'backend identity must bind each packed asset');
   if (name === 'imageWorker' || name === 'codemodeWorker') {
     workerSources.push(payload.toString('utf8'));
+  } else if (input.treeSitterWasmPaths?.[name]) {
+    const rawWasm = gunzipSync(payload);
+    const rawSha = sha(rawWasm);
+    assert.equal(sha(read(input.treeSitterWasmPaths[name])), rawSha, `resolved ${name} source must match packed gzipped WASM`);
+    embeddedWasm.add(rawSha);
   } else {
     embeddedWasm.add(sha256);
   }

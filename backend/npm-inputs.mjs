@@ -9,7 +9,7 @@ export function primaryMetafiles(input) {
 // Keep the draft inventory and release verifier on the same definition of
 // a contributor: bytes in a JS output, or QuickJS WASM in the asset pack.
 export function npmContributors(input) {
-  const { image, codemode, wasm, quickjsWasmPath } = input;
+  const { image, codemode, wasm, quickjsWasmPath, treeSitterWasmPaths } = input;
   const bundled = new Map();
   function contribute(path, bytes, output) {
     const row = bundled.get(path) ?? { bytes: 0, outputs: new Set() };
@@ -33,5 +33,10 @@ export function npmContributors(input) {
     throw new Error("Missing QuickJS npm path; rerun npm run backend:bundle");
   }
   contribute(quickjs, wasm.quickjs.length, "codemode-wasm");
+  for (const [asset, relPath] of Object.entries(treeSitterWasmPaths ?? {})) {
+    const pkg = npmLockPath(relPath);
+    if (!pkg || !wasm[asset]) throw new Error(`Missing tree-sitter npm path for ${asset}; rerun npm run backend:bundle`);
+    contribute(pkg, wasm[asset].length, "tree-sitter-wasm");
+  }
   return bundled;
 }

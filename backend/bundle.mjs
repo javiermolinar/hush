@@ -73,7 +73,7 @@ const codemode = createRequire(import.meta.resolve("@earendil-works/pi-codemode"
 const quickjsSource = codemode.resolve("quickjs-wasi/quickjs.wasm");
 const quickjs = readFileSync(quickjsSource);
 const rootRequire = createRequire(import.meta.url);
-const treeSitterWasmAssets = [
+const treeSitterWasmSources = [
   ["treeSitterWasm", rootRequire.resolve("web-tree-sitter/tree-sitter.wasm")],
   ["tsLangTypescript", rootRequire.resolve("tree-sitter-typescript/tree-sitter-typescript.wasm")],
   ["tsLangTsx", rootRequire.resolve("tree-sitter-typescript/tree-sitter-tsx.wasm")],
@@ -85,7 +85,9 @@ const treeSitterWasmAssets = [
   ["tsLangCpp", rootRequire.resolve("tree-sitter-cpp/tree-sitter-cpp.wasm")],
   ["tsLangJava", rootRequire.resolve("tree-sitter-java/tree-sitter-java.wasm")],
   ["tsLangBash", rootRequire.resolve("tree-sitter-bash/tree-sitter-bash.wasm")],
-].map(([name, path]) => [name, gzipSync(readFileSync(path), { level: 9 })]);
+];
+const treeSitterWasmAssets = treeSitterWasmSources.map(([name, path]) => [name, gzipSync(readFileSync(path), { level: 9 })]);
+const treeSitterWasmPaths = Object.fromEntries(treeSitterWasmSources.map(([name, path]) => [name, relative(process.cwd(), path)]));
 const [imageWorker, codemodeWorker] = await Promise.all([
   worker("backend/src/image-worker.ts", {}, [...common.plugins, photonGlue]),
   worker(fileURLToPath(import.meta.resolve("@earendil-works/pi-codemode/worker"))),
@@ -179,5 +181,5 @@ const main = check(await build({ ...common, keepNames: false, entryPoints: ["bac
 writeFileSync(entry + ".wasm-pack", Buffer.concat(packedAssets.map(([, bytes]) => bytes)));
 writeFileSync(stem + "-inputs.json", JSON.stringify({
   main: main.metafile, sdks, image: imageWorker.meta, codemode: codemodeWorker.meta, wasm: wasmIndex,
-  npmLockSha256, quickjsWasmPath: relative(process.cwd(), quickjsSource),
+  npmLockSha256, quickjsWasmPath: relative(process.cwd(), quickjsSource), treeSitterWasmPaths,
 }));
