@@ -48,12 +48,13 @@ type cacheEnvKey struct {
 	themeRev      uint64
 	showReasoning bool
 	hideImages    bool
+	canRunInPane  bool
 }
 
 type cachedEntry struct {
 	lines         []string
-	toggleRelYs   []int                    // offsets inside lines that are burst/thought toggle headers
-	codeCopyYs    map[int]CopyCodeBlockMsg // offsets inside lines that are code-block copy rules
+	toggleRelYs   []int              // offsets inside lines that are burst/thought toggle headers
+	codeRowYs     map[int]codeRowHit // offsets inside lines that are code-block header rules
 	inputs        entryRenderInputs
 	cardToggleYs  map[int]cardToggle // offsets inside lines that toggle a subagent card
 	cardOpenLogYs map[int]sdk.ID     // offsets inside lines that open a subagent's full report
@@ -139,6 +140,7 @@ type mainPaneCacheKey struct {
 	cwd               string
 	showReasoning     bool
 	hideImages        bool
+	canRunInPane      bool
 	composerRev       uint64
 	slashCursor       int
 	slashDismissed    bool
@@ -234,6 +236,7 @@ type ThreadViewModel struct {
 	archiveDock            bool // suppress slash completions under the archive sheet
 	showReasoning          bool
 	hideImages             bool
+	canRunInPane           bool
 	disableSpinner         bool
 	statusInComposerBorder bool
 	cardExpanded           map[cardID]bool
@@ -1097,7 +1100,7 @@ func (tv *ThreadViewModel) SyncTranscript(store *Store, pal *theme.Palette, now 
 	}
 
 	entries := store.Entries()
-	sig := transcriptSignature(store, len(entries), tv.width, tv.vpHeight, pal.Revision, tv.showReasoning, &tv.vp, now)
+	sig := transcriptSignature(store, len(entries), tv.width, tv.vpHeight, pal.Revision, tv.showReasoning, tv.canRunInPane, &tv.vp, now)
 	if sig == tv.lastRenderedSig {
 		return
 	}
@@ -1107,7 +1110,7 @@ func (tv *ThreadViewModel) SyncTranscript(store *Store, pal *theme.Palette, now 
 	tv.transcriptRev++
 }
 
-func transcriptSignature(store *Store, entryCount, width, vpHeight int, themeRev uint64, showReasoning bool, vp *transcriptViewport, now time.Time) string {
+func transcriptSignature(store *Store, entryCount, width, vpHeight int, themeRev uint64, showReasoning, canRunInPane bool, vp *transcriptViewport, now time.Time) string {
 	var b strings.Builder
 	b.WriteString(string(store.ActiveThreadID))
 	b.WriteByte('|')
@@ -1154,6 +1157,9 @@ func transcriptSignature(store *Store, entryCount, width, vpHeight int, themeRev
 	}
 	if showReasoning {
 		b.WriteString("|r1")
+	}
+	if canRunInPane {
+		b.WriteString("|run1")
 	}
 	if store.ImagesRev > 0 {
 		b.WriteString("|img:")
@@ -1351,13 +1357,14 @@ func (tv *ThreadViewModel) renderVisibleTranscript(store *Store, entries []sdk.E
 		themeRev:      pal.Revision,
 		showReasoning: tv.showReasoning,
 		hideImages:    tv.hideImages,
+		canRunInPane:  tv.canRunInPane,
 	}
 	if tv.lastCacheEnv != env {
-		// Evict stale entries whenever width, theme, details, or image mode changes.
+		// Evict stale entries whenever width, theme, details, image mode, or pane run state changes.
 		clear(tv.cache)
 		tv.lastCacheEnv = env
 	}
-	md := markdown.Renderer{Palette: pal, Workspace: cwd}
+	md := markdown.Renderer{Palette: pal, Workspace: cwd, CanRun: tv.canRunInPane}
 
 	if !store.ActiveThreadID.Valid() {
 		rows, hits := tv.renderStartupIntro(store, pal, now, vpH)
@@ -1430,7 +1437,9 @@ func (tv *ThreadViewModel) renderVisibleTranscript(store *Store, entries []sdk.E
 		if !store.StoppedAt.IsZero() {
 			stoppedAtMS = uint64(store.StoppedAt.UnixMilli())
 		}
-		if liveRows := tv.renderLiveTail(store.ActiveState, lastEntryAborted(entries), stoppedAtMS, md, pal, bodyW); len(liveRows) > 0 {
+		liveMD := md
+		liveMD.CanRun = false
+		if liveRows := tv.renderLiveTail(store.ActiveState, lastEntryAborted(entries), stoppedAtMS, liveMD, pal, bodyW); len(liveRows) > 0 {
 			liveEntry = cachedEntry{lines: liveRows}
 		}
 	} else {
@@ -1493,10 +1502,10 @@ func (tv *ThreadViewModel) renderVisibleTranscript(store *Store, entries []sdk.E
 		if len(ce.toggleRelYs) > 0 && slices.Contains(ce.toggleRelYs, relY) {
 			r.toggle = true
 		}
-		if len(ce.codeCopyYs) > 0 {
-			if ref, ok := ce.codeCopyYs[relY]; ok {
-				r.hasCodeCopy = true
-				r.codeCopy = ref
+		if len(ce.codeRowYs) > 0 {
+			if hit, ok := ce.codeRowYs[relY]; ok {
+				r.hasCodeRow = true
+				r.codeRow = hit
 			}
 		}
 		if len(ce.cardToggleYs) > 0 {
@@ -1831,7 +1840,7 @@ func entryOnlyToolResults(e sdk.Entry) bool {
 func renderEntry(store *Store, e sdk.Entry, burst *collapsedBurst, spawns []subagentSpawnSpec, md markdown.Renderer, pal *theme.Palette, bodyW, paneW int, showReasoning bool, hideImages bool) cachedEntry {
 	var out []string
 	var toggles []int
-	var codeCopies map[int]CopyCodeBlockMsg
+	var codeHits map[int]codeRowHit
 	if burst != nil {
 		toggles = append(toggles, len(out))
 		for _, line := range burst.renderLines(pal, bodyW, showReasoning) {
@@ -1906,11 +1915,23 @@ func renderEntry(store *Store, e sdk.Entry, burst *collapsedBurst, spawns []suba
 			if len(textParts) > 0 {
 				base := len(out)
 				rendered, codeRows := md.RenderAnnotated(strings.Join(textParts, "\n\n"), bodyW, false)
-				for relY, blkIdx := range codeRows {
-					if codeCopies == nil {
-						codeCopies = make(map[int]CopyCodeBlockMsg)
+				for relY, cr := range codeRows {
+					if codeHits == nil {
+						codeHits = make(map[int]codeRowHit)
 					}
-					codeCopies[base+relY] = CopyCodeBlockMsg{EntryID: e.ID, MsgIdx: mi, Index: blkIdx}
+					hit := codeRowHit{
+						threadID: store.ActiveThreadID,
+						entryID:  e.ID,
+						msgIdx:   mi,
+						index:    cr.Index,
+					}
+					if cr.Runnable {
+						// Account for the 2-cell left margin prepended below.
+						hit.runnable = true
+						hit.runStart = cr.RunStart + 2
+						hit.runEnd = cr.RunEnd + 2
+					}
+					codeHits[base+relY] = hit
 				}
 				for _, line := range rendered {
 					out = append(out, "  "+line)
@@ -1932,7 +1953,7 @@ func renderEntry(store *Store, e sdk.Entry, burst *collapsedBurst, spawns []suba
 	for i, line := range out {
 		out[i] = text.Fit(line, paneW)
 	}
-	ce := cachedEntry{lines: out, toggleRelYs: toggles, codeCopyYs: codeCopies}
+	ce := cachedEntry{lines: out, toggleRelYs: toggles, codeRowYs: codeHits}
 	if len(spawns) > 0 {
 		appendSubagentSpawnCards(&ce, store, spawns, pal, bodyW, paneW)
 	}
@@ -2160,6 +2181,7 @@ func (tv *ThreadViewModel) buildMainCacheKey(store *Store, pal *theme.Palette, f
 		cwd:               store.ActiveThreadCWD(),
 		showReasoning:     tv.showReasoning,
 		hideImages:        tv.hideImages,
+		canRunInPane:      tv.canRunInPane,
 		composerRev:       tv.composer.rev,
 		slashCursor:       tv.slashCursor,
 		slashDismissed:    tv.slashDismissed,
@@ -2480,9 +2502,19 @@ func (tv *ThreadViewModel) HandleClick(localX, y int, store *Store) tea.Cmd {
 			tv.toggleSubagentCard(tv.vp.visibleCardToggle[row])
 			return nil
 		}
-		if row >= 0 && row < len(tv.vp.visibleHasCodeCopy) && tv.vp.visibleHasCodeCopy[row] {
-			ref := tv.vp.visibleCodeCopy[row]
-			return func() tea.Msg { return ref }
+		if row >= 0 && row < len(tv.vp.visibleHasCodeRow) && tv.vp.visibleHasCodeRow[row] {
+			hit := tv.vp.visibleCodeRows[row]
+			if hit.runnable && localX >= hit.runStart && localX < hit.runEnd {
+				if !hit.threadID.Valid() || hit.threadID != store.ActiveThreadID {
+					return nil
+				}
+				return func() tea.Msg {
+					return RunCodeBlockMsg{ThreadID: hit.threadID, EntryID: hit.entryID, MsgIdx: hit.msgIdx, Index: hit.index}
+				}
+			}
+			return func() tea.Msg {
+				return CopyCodeBlockMsg{EntryID: hit.entryID, MsgIdx: hit.msgIdx, Index: hit.index}
+			}
 		}
 		if row >= 0 && row < len(tv.vp.visibleToggles) && tv.vp.visibleToggles[row] {
 			return func() tea.Msg { return RunPaletteActionMsg{ActionID: "details"} }

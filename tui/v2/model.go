@@ -2,6 +2,7 @@ package v2
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"github.com/javiermolinar/hush/sdk"
 	"github.com/javiermolinar/hush/tui/internal/admission"
 	"github.com/javiermolinar/hush/tui/internal/imgrender"
+	"github.com/javiermolinar/hush/tui/internal/markdown"
 	"github.com/javiermolinar/hush/tui/internal/text"
 	"github.com/javiermolinar/hush/tui/internal/theme"
 )
@@ -101,6 +103,7 @@ type Options struct {
 	PaneCommands              bool
 	PaneCommandsAvailable     func() bool
 	ThreadTabs                *ThreadTabs
+	RunInPane                 func(context.Context, sdk.ID, string, string) error
 	CopyText                  func(string) error
 	OpenURL                   func(context.Context, string) error
 	OpenFile                  func(context.Context, string, int) error
@@ -136,6 +139,7 @@ type Model struct {
 	rKeys      RailKeys
 
 	archivePending        sdk.ID
+	runningPane           bool
 	helloProbe            helloProbeState
 	workspaceTrust        workspaceTrustProbe
 	fileScope             fileScopeLease
@@ -2242,6 +2246,48 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		code := CodeBlockByRef(m.store, msg.EntryID, msg.MsgIdx, msg.Index)
 		return m, m.copyToClipboard(code, "No code block found to copy", "✓ Copied code block")
 
+	case RunCodeBlockMsg:
+		if !m.canRunInPane() || m.runningPane || !m.store.ActiveThreadID.Valid() || msg.ThreadID != m.store.ActiveThreadID {
+			return m, nil
+		}
+		blk, ok := CodeBlockWithLangByRef(m.store, msg.EntryID, msg.MsgIdx, msg.Index)
+		if !ok || !blk.Closed || !markdown.IsRunnableLang(blk.Lang) {
+			m.store.Notice = "No command found to run"
+			m.store.NoticeRole = theme.RoleWarning
+			return m, nil
+		}
+		command, safe := markdown.SafeRunnableCommand(blk.Code)
+		if !safe {
+			m.store.Notice = "Command cannot be run safely"
+			m.store.NoticeRole = theme.RoleWarning
+			return m, nil
+		}
+		m.runningPane = true
+		m.store.Notice = "Opening pane…"
+		m.store.NoticeRole = theme.RoleQuiet
+		run := m.opts.RunInPane
+		ctx := m.ctx
+		threadID := msg.ThreadID
+		lang := blk.Lang
+		return m, func() tea.Msg {
+			return paneRunResultMsg{threadID: threadID, err: run(ctx, threadID, command, lang)}
+		}
+
+	case paneRunResultMsg:
+		m.runningPane = false
+		switch {
+		case errors.Is(msg.err, ErrPaneOpenUnknown):
+			m.store.Notice = "Pane opening was not confirmed; check your terminal"
+			m.store.NoticeRole = theme.RoleWarning
+		case msg.err != nil:
+			m.store.Notice = "Run in pane failed: " + text.OneLine(msg.err.Error())
+			m.store.NoticeRole = theme.RoleWarning
+		case msg.threadID == m.store.ActiveThreadID:
+			m.store.Notice = "✓ Ran command in new pane"
+			m.store.NoticeRole = theme.RoleSuccess
+		}
+		return m, nil
+
 	case OpenURLLinkMsg:
 		return m, openURLCmd(m.ctx, msg.URL, m.opts.OpenURL)
 
@@ -3440,6 +3486,7 @@ func (m *Model) renderMainBody(width, height int, layout LayoutMode, focus Focus
 	case m.mainMode == MainAgentLog:
 		lines = m.agentLog.ViewBodyLines(m.store, &m.palette, width, height, m.now)
 	default:
+		m.threadView.canRunInPane = m.canRunInPane()
 		lines = m.threadView.ViewBodyLines(m.store, &m.palette, focus, m.now, layout, width, height)
 	}
 	m.lastMainLines = lines

@@ -39,7 +39,9 @@ unless the change explicitly replaces them.
   When connected and idle with an empty prompt, double Esc within 450 ms
   can open the fork picker. Dismissing a suggestion or panel does not arm Stop.
 - With mouse capture, click to switch tabs, open `+N` and links, expand
-  activity, or copy code from its rule. A `thread_read` call is summarized as
+  activity, copy code from its rule, or click `run` beside `copy` on shell code
+  blocks to open a new pane and execute the command directly when a local
+  multiplexer adapter is available. A `thread_read` call is summarized as
   `Read thread #N`, not a bare tool name. Middle-click closes a closable tab;
   drag selects and copies via OSC 52, and the wheel scrolls. Show `✓ copied`
   on the code rule, with a brief sweep when motion is enabled.

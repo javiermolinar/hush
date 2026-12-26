@@ -196,6 +196,12 @@ type CopyCodeBlockMsg struct {
 	MsgIdx  int
 	Index   int
 }
+type RunCodeBlockMsg struct {
+	ThreadID sdk.ID
+	EntryID  sdk.ID
+	MsgIdx   int
+	Index    int
+}
 type OpenFileLinkMsg struct {
 	Path string
 	Line int
@@ -207,6 +213,10 @@ type linkOpenResultMsg struct {
 	label          string
 	returnedFromUI bool
 	err            error
+}
+type paneRunResultMsg struct {
+	threadID sdk.ID
+	err      error
 }
 
 func openURLCmd(ctx context.Context, rawURL string, hook func(context.Context, string) error) tea.Cmd {
@@ -268,16 +278,26 @@ func openFileCmd(ctx context.Context, path string, line int, workDir string, hoo
 // CodeBlockByRef extracts the index-th fenced code block from a specific assistant
 // message in an entry, matching the exact message index & SafeText parsing used during render.
 func CodeBlockByRef(store *Store, entryID sdk.ID, msgIdx, index int) string {
+	blk, ok := CodeBlockWithLangByRef(store, entryID, msgIdx, index)
+	if !ok {
+		return ""
+	}
+	return blk.Code
+}
+
+// CodeBlockWithLangByRef extracts the index-th code block and its normalized
+// lowercase language tag from a specific assistant message in an entry.
+func CodeBlockWithLangByRef(store *Store, entryID sdk.ID, msgIdx, index int) (markdown.CodeBlock, bool) {
 	for _, e := range store.Entries() {
 		if e.ID != entryID {
 			continue
 		}
 		if msgIdx < 0 || msgIdx >= len(e.Messages) {
-			return ""
+			return markdown.CodeBlock{}, false
 		}
 		msg := e.Messages[msgIdx]
 		if msg.Role != "assistant" {
-			return ""
+			return markdown.CodeBlock{}, false
 		}
 		var textParts []string
 		for _, blk := range msg.Blocks {
@@ -286,12 +306,12 @@ func CodeBlockByRef(store *Store, entryID sdk.ID, msgIdx, index int) string {
 			}
 		}
 		if len(textParts) == 0 {
-			return ""
+			return markdown.CodeBlock{}, false
 		}
-		blocks := markdown.ExtractCodeBlocks(strings.Join(textParts, "\n\n"))
+		blocks := markdown.ExtractCodeBlocksWithLang(strings.Join(textParts, "\n\n"))
 		if index >= 0 && index < len(blocks) {
-			return blocks[index]
+			return blocks[index], true
 		}
 	}
-	return ""
+	return markdown.CodeBlock{}, false
 }

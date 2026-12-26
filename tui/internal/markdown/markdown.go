@@ -37,14 +37,112 @@ var ipv4Port = regexp.MustCompile(`^\d{1,3}(?:\.\d{1,3}){3}:\d+$`)
 type Renderer struct {
 	Palette   *theme.Palette
 	Workspace string // optional absolute workspace root for validated file:// OSC 8 links
+	CanRun    bool   // show a "run" action beside "copy" on shell command code blocks
 }
 
-// ExtractCodeBlocks returns the raw source of every code block in source in document order,
-// using the exact same SafeText normalization as Renderer.Render.
+// CodeRow records the interactive header geometry of a rendered code block.
+type CodeRow struct {
+	Index    int
+	Runnable bool
+	RunStart int
+	RunEnd   int
+}
+
+// CodeBlock holds a code block's source text, normalized lowercase language
+// tag, and whether a fenced block had an explicit closing fence.
+type CodeBlock struct {
+	Lang   string
+	Code   string
+	Closed bool
+}
+
+// IsClosedFence reports whether a fenced code block is non-empty and followed
+// by an explicit closing fence line in src (rather than terminated by EOF or a
+// container boundary after an abort/truncation).
+func IsClosedFence(src []byte, n *ast.FencedCodeBlock) bool {
+	if n == nil || n.Lines().Len() == 0 {
+		return false
+	}
+	stop := n.Lines().At(n.Lines().Len() - 1).Stop
+	if stop < 0 || stop >= len(src) {
+		return false
+	}
+	rest := src[stop:]
+	if nl := bytes.IndexByte(rest, '\n'); nl >= 0 {
+		rest = rest[:nl]
+	}
+	// Strip optional blockquote markers and indentation before the closing fence.
+	for len(rest) > 0 {
+		if rest[0] == ' ' || rest[0] == '\t' || rest[0] == '>' {
+			rest = rest[1:]
+			continue
+		}
+		break
+	}
+	if len(rest) < 3 || (rest[0] != '`' && rest[0] != '~') {
+		return false
+	}
+	fence := rest[0]
+	i := 0
+	for i < len(rest) && rest[i] == fence {
+		i++
+	}
+	if i < 3 {
+		return false
+	}
+	for ; i < len(rest); i++ {
+		if rest[i] != ' ' && rest[i] != '\t' {
+			return false
+		}
+	}
+	return true
+}
+
+// IsRunnableLang reports whether a fenced code block language identifies a
+// shell command that can be executed directly in a terminal pane.
+func IsRunnableLang(lang string) bool {
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "sh", "bash", "zsh", "fish", "shell", "ksh", "dash", "ash", "mksh":
+		return true
+	default:
+		return false
+	}
+}
+
+// SafeRunnableCommand normalizes CRLF line endings and verifies that cmd is
+// non-empty and contains no control characters other than '\n' and '\t'.
+func SafeRunnableCommand(cmd string) (string, bool) {
+	cmd = strings.ReplaceAll(cmd, "\r\n", "\n")
+	if strings.TrimSpace(cmd) == "" {
+		return "", false
+	}
+	for _, r := range cmd {
+		if r != '\n' && r != '\t' && unicode.IsControl(r) {
+			return "", false
+		}
+	}
+	return cmd, true
+}
+
+// ExtractCodeBlocks returns the raw source of every code block in source in
+// document order, normalizing CRLF line endings while preserving tabs.
 func ExtractCodeBlocks(source string) []string {
-	b := []byte(text.SafeText(source))
+	blocks := ExtractCodeBlocksWithLang(source)
+	out := make([]string, len(blocks))
+	for i, blk := range blocks {
+		out[i] = blk.Code
+	}
+	return out
+}
+
+// ExtractCodeBlocksWithLang returns every code block's raw source and
+// normalized lowercase language tag in document order, normalizing CRLF line
+// endings while preserving tabs and leaving unsafe control characters intact
+// for callers to validate before execution.
+func ExtractCodeBlocksWithLang(source string) []CodeBlock {
+	b := []byte(strings.ReplaceAll(source, "\r\n", "\n"))
 	root := parser.Parser().Parse(gtext.NewReader(b))
-	var out []string
+	var out []CodeBlock
 	_ = ast.Walk(root, func(n ast.Node, enter bool) (ast.WalkStatus, error) {
 		if enter && (n.Kind() == ast.KindCodeBlock || n.Kind() == ast.KindFencedCodeBlock) {
 			var s bytes.Buffer
@@ -52,7 +150,13 @@ func ExtractCodeBlocks(source string) []string {
 				seg := n.Lines().At(i)
 				s.Write(seg.Value(b))
 			}
-			out = append(out, strings.TrimSuffix(s.String(), "\n"))
+			lang := ""
+			closed := false
+			if fenced, ok := n.(*ast.FencedCodeBlock); ok {
+				lang = strings.ToLower(string(fenced.Language(b)))
+				closed = IsClosedFence(b, fenced)
+			}
+			out = append(out, CodeBlock{Lang: lang, Code: strings.TrimSuffix(s.String(), "\n"), Closed: closed})
 		}
 		return ast.WalkContinue, nil
 	})
@@ -130,13 +234,13 @@ func (r Renderer) Render(source string, width int, quiet bool) []string {
 	return lines
 }
 
-// RenderAnnotated lays out Markdown and returns line-index -> code-block-index
-// positions for every framed code block top rule (without emitting private OSC 8 schemes).
-func (r Renderer) RenderAnnotated(source string, width int, quiet bool) ([]string, map[int]int) {
+// RenderAnnotated lays out Markdown and returns line-index -> code-block header
+// metadata for every framed code block top rule (without emitting private OSC 8 schemes).
+func (r Renderer) RenderAnnotated(source string, width int, quiet bool) ([]string, map[int]CodeRow) {
 	if width <= 0 {
 		return nil, nil
 	}
-	src := []byte(text.SafeText(source))
+	src := []byte(strings.ReplaceAll(source, "\r\n", "\n"))
 	root := parser.Parser().Parse(gtext.NewReader(src))
 	d := doc{r: r, src: src, quiet: quiet}
 	return d.childrenAnnotated(root, width)
@@ -148,8 +252,9 @@ func (r Renderer) RenderCode(source, lang string, width int, copyLabel bool) []s
 		return nil
 	}
 	d := doc{r: r}
-	lines := strings.Split(strings.TrimSuffix(text.SafeText(source), "\n"), "\n")
-	return d.code(lines, strings.ToLower(lang), width, copyLabel)
+	lines := strings.Split(strings.TrimSuffix(text.SafeText(strings.ReplaceAll(source, "\r\n", "\n")), "\n"), "\n")
+	rows, _ := d.codeAnnotated(lines, strings.ToLower(lang), width, copyLabel, true)
+	return rows
 }
 
 type doc struct {
@@ -181,21 +286,23 @@ func (d *doc) children(parent ast.Node, w int) []string {
 	return lines
 }
 
-func (d *doc) childrenAnnotated(parent ast.Node, w int) ([]string, map[int]int) {
+func (d *doc) childrenAnnotated(parent ast.Node, w int) ([]string, map[int]CodeRow) {
 	var out []string
-	var codeRows map[int]int
+	var codeRows map[int]CodeRow
 	for n := parent.FirstChild(); n != nil; n = n.NextSibling() {
-		beforeCodes := d.codes
-		rows := d.block(n, w)
+		rows, nested := d.blockAnnotated(n, w)
 		if len(rows) > 0 {
 			if len(out) > 0 {
 				out = append(out, "")
 			}
-			if !d.quiet && d.codes > beforeCodes && (n.Kind() == ast.KindFencedCodeBlock || n.Kind() == ast.KindCodeBlock) {
+			if !d.quiet && len(nested) > 0 {
 				if codeRows == nil {
-					codeRows = make(map[int]int)
+					codeRows = make(map[int]CodeRow, len(nested))
 				}
-				codeRows[len(out)] = beforeCodes
+				base := len(out)
+				for relY, cr := range nested {
+					codeRows[base+relY] = cr
+				}
 			}
 			out = append(out, rows...)
 		}
@@ -203,46 +310,62 @@ func (d *doc) childrenAnnotated(parent ast.Node, w int) ([]string, map[int]int) 
 	return out, codeRows
 }
 
-func (d *doc) block(n ast.Node, w int) []string {
+func (d *doc) blockAnnotated(n ast.Node, w int) ([]string, map[int]CodeRow) {
 	w = max(1, w)
 	switch v := n.(type) {
 	case *ast.ThematicBreak:
-		return []string{d.meta("· · ·")}
+		return []string{d.meta("· · ·")}, nil
 	case *ast.Heading:
 		s := d.inline(n, true)
 		if d.quiet {
-			return text.Wrap(s, w)
+			return text.Wrap(s, w), nil
 		}
 		switch v.Level {
 		case 1:
 			rule := d.ink(theme.RoleFaint, strings.Repeat("─", w))
 			lines := text.Wrap(d.ink(theme.RoleStrong, s), w)
-			return append([]string{rule}, lines...)
+			return append([]string{rule}, lines...), nil
 		case 2:
 			if d.r.Palette != nil && d.r.Palette.AccentBoldInk.Start != "" {
-				return text.Wrap(d.r.Palette.AccentBoldInk.Paint(s), w)
+				return text.Wrap(d.r.Palette.AccentBoldInk.Paint(s), w), nil
 			}
-			return text.Wrap(d.ink(theme.RoleStrong, s), w)
+			return text.Wrap(d.ink(theme.RoleStrong, s), w), nil
 		default:
-			return text.Wrap(d.ink(theme.RoleStrong, s), w)
+			return text.Wrap(d.ink(theme.RoleStrong, s), w), nil
 		}
 	case *ast.Paragraph, *ast.TextBlock:
-		return text.Wrap(d.inline(n, true), w)
+		return text.Wrap(d.inline(n, true), w), nil
 	case *ast.FencedCodeBlock:
-		return d.code(d.codeSource(n), strings.ToLower(string(v.Language(d.src))), w, !d.quiet)
+		rows, cr := d.codeAnnotated(d.codeSource(n), strings.ToLower(string(v.Language(d.src))), w, !d.quiet, IsClosedFence(d.src, v))
+		if cr == nil {
+			return rows, nil
+		}
+		return rows, map[int]CodeRow{0: *cr}
 	case *ast.CodeBlock:
-		return d.code(d.codeSource(n), "", w, !d.quiet)
+		rows, cr := d.codeAnnotated(d.codeSource(n), "", w, !d.quiet, false)
+		if cr == nil {
+			return rows, nil
+		}
+		return rows, map[int]CodeRow{0: *cr}
 	case *ast.Blockquote:
 		if w < 4 {
-			return d.children(n, w)
+			return d.childrenAnnotated(n, w)
 		}
-		rows := d.children(n, w-2)
+		rows, nested := d.childrenAnnotated(n, w-2)
 		for i, s := range rows {
 			rows[i] = d.meta("│ ") + s
 		}
-		return rows
+		for relY, cr := range nested {
+			if cr.Runnable {
+				cr.RunStart += 2
+				cr.RunEnd += 2
+				nested[relY] = cr
+			}
+		}
+		return rows, nested
 	case *ast.List:
 		var out []string
+		var codeRows map[int]CodeRow
 		index := v.Start
 		for item := v.FirstChild(); item != nil; item = item.NextSibling() {
 			bullet := "• "
@@ -260,11 +383,21 @@ func (d *doc) block(n ast.Node, w int) []string {
 				}
 			}
 			indent := text.Width(bullet)
+			base := len(out)
 			if w-indent < 2 {
-				out = append(out, d.children(item, w)...)
+				rows, nested := d.childrenAnnotated(item, w)
+				out = append(out, rows...)
+				if len(nested) > 0 {
+					if codeRows == nil {
+						codeRows = make(map[int]CodeRow, len(nested))
+					}
+					for relY, cr := range nested {
+						codeRows[base+relY] = cr
+					}
+				}
 				continue
 			}
-			rows := d.children(item, w-indent)
+			rows, nested := d.childrenAnnotated(item, w-indent)
 			for i, s := range rows {
 				if i == 0 {
 					out = append(out, d.meta(bullet)+s)
@@ -272,23 +405,35 @@ func (d *doc) block(n ast.Node, w int) []string {
 					out = append(out, text.Spaces(indent)+s)
 				}
 			}
+			if len(nested) > 0 {
+				if codeRows == nil {
+					codeRows = make(map[int]CodeRow, len(nested))
+				}
+				for relY, cr := range nested {
+					if cr.Runnable {
+						cr.RunStart += indent
+						cr.RunEnd += indent
+					}
+					codeRows[base+relY] = cr
+				}
+			}
 		}
-		return out
+		return out, codeRows
 	case *table.Table:
-		return d.layoutTable(v, w)
+		return d.layoutTable(v, w), nil
 	case *ast.HTMLBlock:
 		var b strings.Builder
 		for i := 0; i < v.Lines().Len(); i++ {
 			line := v.Lines().At(i)
 			b.Write(line.Value(d.src))
 		}
-		s := strings.TrimSpace(b.String())
+		s := strings.TrimSpace(text.SafeText(b.String()))
 		if strings.HasPrefix(s, "<!--") {
-			return nil
+			return nil, nil
 		}
-		return text.Wrap(d.meta(s), w)
+		return text.Wrap(d.meta(s), w), nil
 	default:
-		return text.Wrap(d.inline(n, true), w)
+		return text.Wrap(d.inline(n, true), w), nil
 	}
 }
 
@@ -460,30 +605,40 @@ func (d *doc) codeSource(n ast.Node) []string {
 	var rows []string
 	for i := 0; i < n.Lines().Len(); i++ {
 		seg := n.Lines().At(i)
-		rows = append(rows, strings.TrimSuffix(string(seg.Value(d.src)), "\n"))
+		rows = append(rows, text.SafeText(strings.TrimSuffix(string(seg.Value(d.src)), "\n")))
 	}
 	return rows
 }
 
 func frameWidth(w, widest int) int { return min(w, max(40, ((widest+13)/10)*10)) }
 
-func (d *doc) frameCode(lang string, width int, copyable bool) (string, string) {
+func (d *doc) frameCode(lang string, width int, copyable, closed bool) (top, bottom string, runStart, runEnd int) {
 	title := "── " + text.OneLine(lang)
 	if lang != "" {
 		title += " "
 	}
+	runnable := copyable && closed && d.r.CanRun && IsRunnableLang(lang) && width >= 20
 	action := ""
-	if copyable && width >= 14 {
+	runOffset := 0
+	if runnable {
+		action = "─ copy · run "
+		runOffset = text.Width("─ copy · ")
+	} else if copyable && width >= 14 {
 		action = "─ copy "
 	}
 	actionWidth := text.Width(action)
 	title = text.Cut(title, max(0, width-actionWidth-1))
-	top := d.meta(title + action + strings.Repeat("─", max(0, width-text.Width(title)-actionWidth)))
-	bottom := d.meta(strings.Repeat("─", width))
-	return top, bottom
+	titleWidth := text.Width(title)
+	if runnable {
+		runStart = titleWidth + runOffset
+		runEnd = runStart + text.Width("run")
+	}
+	top = d.meta(title + action + strings.Repeat("─", max(0, width-titleWidth-actionWidth)))
+	bottom = d.meta(strings.Repeat("─", width))
+	return top, bottom, runStart, runEnd
 }
 
-func (d *doc) code(source []string, lang string, w int, copyable bool) []string {
+func (d *doc) codeAnnotated(source []string, lang string, w int, copyable, closed bool) ([]string, *CodeRow) {
 	if len(source) == 0 {
 		source = []string{""}
 	}
@@ -492,8 +647,19 @@ func (d *doc) code(source []string, lang string, w int, copyable bool) []string 
 		widest = max(widest, text.Width(s))
 	}
 	width := frameWidth(w, widest)
-	top, bottom := d.frameCode(lang, width, copyable)
+	top, bottom, runStart, runEnd := d.frameCode(lang, width, copyable, closed)
+	index := d.codes
 	d.codes++
+
+	var cr *CodeRow
+	if copyable {
+		cr = &CodeRow{
+			Index:    index,
+			Runnable: runEnd > runStart,
+			RunStart: runStart,
+			RunEnd:   runEnd,
+		}
+	}
 
 	out := []string{top}
 	var st syntax.State
@@ -502,7 +668,7 @@ func (d *doc) code(source []string, lang string, w int, copyable bool) []string 
 		rs, st = d.codeLine(s, lang, width, st)
 		out = append(out, rs...)
 	}
-	return append(out, bottom)
+	return append(out, bottom), cr
 }
 
 func (d *doc) codeLine(s, lang string, w int, state syntax.State) ([]string, syntax.State) {

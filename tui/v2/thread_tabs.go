@@ -72,6 +72,10 @@ func (m *Model) paneCommandsAvailable() bool {
 	return m.opts.PaneCommands && (m.opts.PaneCommandsAvailable == nil || m.opts.PaneCommandsAvailable())
 }
 
+func (m *Model) canRunInPane() bool {
+	return m.opts.RunInPane != nil && (m.opts.PaneCommandsAvailable == nil || m.opts.PaneCommandsAvailable())
+}
+
 func (m *Model) openThreadTab(v tabOpenMsg) tea.Cmd {
 	result := ErrPaneOpenUnavailable
 	var watch, refresh, focus tea.Cmd

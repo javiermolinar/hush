@@ -114,6 +114,141 @@ func TestCodeBlockFramingAndTable(t *testing.T) {
 	}
 }
 
+func TestCodeBlockRunActionAndGeometry(t *testing.T) {
+	for _, lang := range []string{"sh", "bash", "zsh", "fish", "shell", "ksh", "dash", "ash", "mksh", "BASH", " sh "} {
+		if !IsRunnableLang(lang) {
+			t.Fatalf("expected IsRunnableLang(%q) = true", lang)
+		}
+	}
+	for _, lang := range []string{"", "go", "python", "json", "diff", "markdown", "rust", "console", "terminal"} {
+		if IsRunnableLang(lang) {
+			t.Fatalf("expected IsRunnableLang(%q) = false", lang)
+		}
+	}
+
+	// SafeRunnableCommand preserves tabs, normalizes CRLF, and rejects unsafe controls.
+	if got, ok := SafeRunnableCommand("awk -F'\t' '{print $1}'\r\necho done"); !ok || got != "awk -F'\t' '{print $1}'\necho done" {
+		t.Fatalf("SafeRunnableCommand valid input: got (%q, %t)", got, ok)
+	}
+	for _, bad := range []string{"", "  \t\n ", "echo \x00 hi", "echo \x1b[31mhi", "echo a\rb", "echo \x08x"} {
+		if got, ok := SafeRunnableCommand(bad); ok {
+			t.Fatalf("SafeRunnableCommand(%q) unexpectedly accepted: %q", bad, got)
+		}
+	}
+
+	pal := &theme.Palette{TrueColor: true}
+	pal.Refresh(theme.NamedTheme{Name: theme.TerminalName}, theme.FillOff)
+
+	src := "```go\nfunc f() {}\n```\n\n```sh\necho\ttop\n```\n\n> > ```fish\n> > echo quoted\n> > ```\n\n10. Run it:\n\n    > ```bash\n    > echo nested\n    > ```\n"
+
+	// With CanRun=false, no block gets "run".
+	rNoRun := Renderer{Palette: pal, CanRun: false}
+	linesNoRun, rowsNoRun := rNoRun.RenderAnnotated(src, 60, false)
+	if strings.Contains(ansi.Strip(strings.Join(linesNoRun, "\n")), "· run") {
+		t.Fatalf("unexpected run button when CanRun=false:\n%s", ansi.Strip(strings.Join(linesNoRun, "\n")))
+	}
+	for _, cr := range rowsNoRun {
+		if cr.Runnable {
+			t.Fatalf("unexpected runnable code row when CanRun=false: %+v", cr)
+		}
+	}
+
+	// With CanRun=true, shell blocks (including double-quoted and blockquote-in-double-digit-list) get exact [RunStart, RunEnd) covering "run".
+	rRun := Renderer{Palette: pal, CanRun: true}
+	lines, rows := rRun.RenderAnnotated(src, 60, false)
+	if len(rows) != 4 {
+		t.Fatalf("expected 4 annotated code rows, got %d (%+v)", len(rows), rows)
+	}
+	byIdx := map[int]struct {
+		row  CodeRow
+		line string
+	}{}
+	for y, cr := range rows {
+		byIdx[cr.Index] = struct {
+			row  CodeRow
+			line string
+		}{row: cr, line: ansi.Strip(lines[y])}
+	}
+	if byIdx[0].row.Runnable || strings.Contains(byIdx[0].line, "· run") {
+		t.Fatalf("go block should not be runnable: %+v %q", byIdx[0].row, byIdx[0].line)
+	}
+	for _, idx := range []int{1, 2, 3} {
+		got := byIdx[idx]
+		if !got.row.Runnable {
+			t.Fatalf("block %d should be runnable: %+v %q", idx, got.row, got.line)
+		}
+		if label := ansi.Cut(got.line, got.row.RunStart, got.row.RunEnd); label != "run" {
+			t.Fatalf("block %d run span [%d,%d) sliced %q from %q, want %q", idx, got.row.RunStart, got.row.RunEnd, label, got.line, "run")
+		}
+	}
+
+	// Quiet mode (thoughts) never produces runnable rows even when CanRun=true.
+	qLines, qRows := rRun.RenderAnnotated("```sh\nls\n```", 60, true)
+	if len(qRows) != 0 || strings.Contains(ansi.Strip(strings.Join(qLines, "\n")), "run") {
+		t.Fatalf("quiet mode must not expose run button: rows=%+v lines=%q", qRows, ansi.Strip(strings.Join(qLines, "\n")))
+	}
+
+	// Width boundary: 19 drops "run", 20 shows "run".
+	w19Lines, w19Rows := rRun.RenderAnnotated("```sh\nls\n```", 19, false)
+	if len(w19Rows) != 1 || w19Rows[0].Runnable || strings.Contains(ansi.Strip(w19Lines[0]), "run") {
+		t.Fatalf("width 19 should omit run button: %+v %q", w19Rows, ansi.Strip(w19Lines[0]))
+	}
+	if w := ansi.StringWidth(w19Lines[0]); w > 19 {
+		t.Fatalf("width 19 header overflowed: %d", w)
+	}
+	w20Lines, w20Rows := rRun.RenderAnnotated("```sh\nls\n```", 20, false)
+	if len(w20Rows) != 1 || !w20Rows[0].Runnable || ansi.Cut(ansi.Strip(w20Lines[0]), w20Rows[0].RunStart, w20Rows[0].RunEnd) != "run" {
+		t.Fatalf("width 20 should show run button cleanly: %+v %q", w20Rows, ansi.Strip(w20Lines[0]))
+	}
+
+	// ExtractCodeBlocksWithLang preserves language, tabs, and CRLF normalization.
+	blocks := ExtractCodeBlocksWithLang(src)
+	if len(blocks) != 4 || blocks[0].Lang != "go" || blocks[1].Lang != "sh" || blocks[1].Code != "echo\ttop" ||
+		blocks[2].Lang != "fish" || blocks[2].Code != "echo quoted" || blocks[3].Lang != "bash" || blocks[3].Code != "echo nested" {
+		t.Fatalf("unexpected extracted blocks: %+v", blocks)
+	}
+
+	// Unclosed committed fenced code blocks are never runnable.
+	unclosed := "```sh\nrm -rf ./"
+	uLines, uRows := rRun.RenderAnnotated(unclosed, 60, false)
+	if len(uRows) != 1 || uRows[0].Runnable || strings.Contains(ansi.Strip(strings.Join(uLines, "\n")), "· run") {
+		t.Fatalf("unclosed fence must not be runnable: rows=%+v lines=%q", uRows, ansi.Strip(strings.Join(uLines, "\n")))
+	}
+	uBlocks := ExtractCodeBlocksWithLang(unclosed)
+	if len(uBlocks) != 1 || uBlocks[0].Closed {
+		t.Fatalf("expected unclosed block Closed=false, got %+v", uBlocks)
+	}
+
+	// Tab-indented lines produce identical code-block indices between RenderAnnotated and ExtractCodeBlocksWithLang.
+	tabDoc := "\tIndented note\n\n```sh\necho first\n```\n\n```sh\necho second\n```\n"
+	_, tabRows := rRun.RenderAnnotated(tabDoc, 60, false)
+	tabBlocks := ExtractCodeBlocksWithLang(tabDoc)
+	if len(tabRows) != len(tabBlocks) || len(tabBlocks) != 3 {
+		t.Fatalf("index mismatch with leading tab: rendered=%d extracted=%d", len(tabRows), len(tabBlocks))
+	}
+	for _, cr := range tabRows {
+		if cr.Index == 2 && (!cr.Runnable || tabBlocks[cr.Index].Code != "echo second") {
+			t.Fatalf("second shell block index shifted: row=%+v block=%+v", cr, tabBlocks[cr.Index])
+		}
+	}
+
+	// Stream matches Render prefix-by-prefix on CRLF shell blocks and invalidates on CanRun toggle.
+	var st Stream
+	streamDoc := "Intro\r\n\r\n```sh\r\necho hi\r\necho bye\r\n```\r\n"
+	for step := 5; step <= len(streamDoc); step += 5 {
+		got := st.Render(rRun, streamDoc[:step], 60, false)
+		want := rRun.Render(streamDoc[:step], 60, false)
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("stream mismatch at prefix %d:\ngot:\n%s\nwant:\n%s", step, strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+	}
+	before := ansi.Strip(strings.Join(st.Render(rNoRun, "```sh\necho hi\n```\n", 60, false), "\n"))
+	after := ansi.Strip(strings.Join(st.Render(rRun, "```sh\necho hi\n```\n", 60, false), "\n"))
+	if strings.Contains(before, "· run") || !strings.Contains(after, "─ copy · run") {
+		t.Fatalf("stream did not update on CanRun toggle:\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+}
+
 func TestStreamEquivalenceAndLateRef(t *testing.T) {
 	ws := makeTestWorkspace(t, "tui/v2/model.go")
 	pal := &theme.Palette{TrueColor: true}

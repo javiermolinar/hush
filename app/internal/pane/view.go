@@ -1,9 +1,11 @@
 package pane
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/javiermolinar/hush/sdk"
 )
@@ -29,16 +31,31 @@ func ViewLaunch(exe string, attachment sdk.PaneAttachment, view sdk.PaneLaunch) 
 	return Launch{Mode: LaunchArgv, Program: exe, Args: append(args, "--socket", attachment.Socket, "--pane-epoch", attachment.Epoch)}, nil
 }
 
-// Start a local interactive shell, optionally executing an initial command
-// before returning control to the interactive prompt. Use argv so even
-// adapters without a native cwd parameter honor the pinned cwd.
-func terminalLaunch(text string) Launch {
+func resolveUserShell() string {
 	shell := os.Getenv("SHELL")
 	if !filepath.IsAbs(shell) {
-		shell = "/bin/sh"
-	} else if _, err := exec.LookPath(shell); err != nil {
-		shell = "/bin/sh"
+		return "/bin/sh"
 	}
+	if _, err := exec.LookPath(shell); err != nil {
+		return "/bin/sh"
+	}
+	return shell
+}
+
+func isPOSIXShell(base string) bool {
+	switch base {
+	case "sh", "bash", "zsh", "dash", "ash", "ksh", "mksh":
+		return true
+	default:
+		return false
+	}
+}
+
+// TerminalLaunch starts a local interactive shell, optionally executing an
+// initial command before returning control to the interactive prompt. Use argv
+// so even adapters without a native cwd parameter honor the pinned cwd.
+func TerminalLaunch(text string) Launch {
+	shell := resolveUserShell()
 	if text == "" {
 		return Launch{Mode: LaunchArgv, Program: shell, Args: []string{"-i"}}
 	}
@@ -51,5 +68,51 @@ func terminalLaunch(text string) Launch {
 		return Launch{Mode: LaunchArgv, Program: shell, Args: []string{"-i", "-c", `eval " $1"; exec "$0" -i`, shell, text}}
 	default:
 		return Launch{Mode: LaunchArgv, Program: "/bin/sh", Args: []string{"-i", "-c", `eval " $1"; exec "$2" -i`, "hush-pane", text, shell}}
+	}
+}
+
+func lookPathAbs(name string) (string, bool) {
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if !filepath.IsAbs(dir) {
+			continue
+		}
+		if path, err := exec.LookPath(filepath.Join(dir, name)); err == nil && filepath.IsAbs(path) {
+			return path, true
+		}
+	}
+	return "", false
+}
+
+// CommandTerminalLaunch builds an interactive pane launch for a code-block
+// command tagged with lang. When lang names a specific shell dialect that
+// differs from $SHELL (for example a bash block on a fish user, or a fish
+// block on a zsh user), it runs the command with that shell rather than
+// feeding incompatible syntax to $SHELL.
+func CommandTerminalLaunch(text, lang string) (Launch, error) {
+	userShell := resolveUserShell()
+	userBase := filepath.Base(userShell)
+	lang = strings.ToLower(strings.TrimSpace(lang))
+	if lang == "" || lang == "shell" || lang == userBase || (lang == "sh" && isPOSIXShell(userBase)) {
+		return TerminalLaunch(text), nil
+	}
+	switch {
+	case lang == "fish":
+		fishPath, ok := lookPathAbs("fish")
+		if !ok {
+			return Launch{}, fmt.Errorf("shell %q is not installed", lang)
+		}
+		return Launch{Mode: LaunchArgv, Program: fishPath, Args: []string{"-i", "--init-command=" + text}}, nil
+	case isPOSIXShell(lang):
+		targetPath, ok := lookPathAbs(lang)
+		if !ok {
+			if lang == "sh" {
+				targetPath = "/bin/sh"
+			} else {
+				return Launch{}, fmt.Errorf("shell %q is not installed", lang)
+			}
+		}
+		return Launch{Mode: LaunchArgv, Program: targetPath, Args: []string{"-i", "-c", `eval " $1"; exec "$2" -i`, targetPath, text, userShell}}, nil
+	default:
+		return Launch{}, fmt.Errorf("unsupported command shell %q", lang)
 	}
 }

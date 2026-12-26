@@ -49,8 +49,8 @@ type transcriptViewport struct {
 
 	visibleLines       []string
 	visibleToggles     []bool
-	visibleCodeCopy    []CopyCodeBlockMsg
-	visibleHasCodeCopy []bool
+	visibleCodeRows    []codeRowHit
+	visibleHasCodeRow  []bool
 	visibleCardToggle  []cardToggle
 	visibleCardOpenLog []sdk.ID
 	screensUp          int
@@ -241,12 +241,22 @@ func (st *blockIndexState) appendEntries(blocks []transcriptBlock, entries []sdk
 	return blocks
 }
 
+type codeRowHit struct {
+	threadID sdk.ID
+	entryID  sdk.ID
+	msgIdx   int
+	index    int
+	runnable bool
+	runStart int
+	runEnd   int
+}
+
 type renderedRow struct {
 	line        string
 	anchor      blockAnchor
 	toggle      bool
-	hasCodeCopy bool
-	codeCopy    CopyCodeBlockMsg
+	hasCodeRow  bool
+	codeRow     codeRowHit
 	cardToggle  cardToggle
 	cardOpenLog sdk.ID
 }
@@ -255,15 +265,15 @@ func (v *transcriptViewport) setVisibleRows(rows []renderedRow, width, height in
 	if cap(v.visibleLines) < height {
 		v.visibleLines = make([]string, height)
 		v.visibleToggles = make([]bool, height)
-		v.visibleCodeCopy = make([]CopyCodeBlockMsg, height)
-		v.visibleHasCodeCopy = make([]bool, height)
+		v.visibleCodeRows = make([]codeRowHit, height)
+		v.visibleHasCodeRow = make([]bool, height)
 		v.visibleCardToggle = make([]cardToggle, height)
 		v.visibleCardOpenLog = make([]sdk.ID, height)
 	} else {
 		v.visibleLines = v.visibleLines[:height]
 		v.visibleToggles = v.visibleToggles[:height]
-		v.visibleCodeCopy = v.visibleCodeCopy[:height]
-		v.visibleHasCodeCopy = v.visibleHasCodeCopy[:height]
+		v.visibleCodeRows = v.visibleCodeRows[:height]
+		v.visibleHasCodeRow = v.visibleHasCodeRow[:height]
 		v.visibleCardToggle = v.visibleCardToggle[:height]
 		v.visibleCardOpenLog = v.visibleCardOpenLog[:height]
 	}
@@ -272,15 +282,15 @@ func (v *transcriptViewport) setVisibleRows(rows []renderedRow, width, height in
 		if i < len(rows) {
 			v.visibleLines[i] = rows[i].line
 			v.visibleToggles[i] = rows[i].toggle
-			v.visibleCodeCopy[i] = rows[i].codeCopy
-			v.visibleHasCodeCopy[i] = rows[i].hasCodeCopy
+			v.visibleCodeRows[i] = rows[i].codeRow
+			v.visibleHasCodeRow[i] = rows[i].hasCodeRow
 			v.visibleCardToggle[i] = rows[i].cardToggle
 			v.visibleCardOpenLog[i] = rows[i].cardOpenLog
 		} else {
 			v.visibleLines[i] = blank
 			v.visibleToggles[i] = false
-			v.visibleCodeCopy[i] = CopyCodeBlockMsg{}
-			v.visibleHasCodeCopy[i] = false
+			v.visibleCodeRows[i] = codeRowHit{}
+			v.visibleHasCodeRow[i] = false
 			v.visibleCardToggle[i] = cardToggle{}
 			v.visibleCardOpenLog[i] = ""
 		}

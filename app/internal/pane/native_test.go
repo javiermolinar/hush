@@ -550,7 +550,7 @@ func TestPaneHandlerTypedViewsNeverGrantRead(t *testing.T) {
 
 func TestTerminalLaunchRunsInitialCommand(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
-	launch := terminalLaunch(`printf '%s' 'ready'; exit`)
+	launch := TerminalLaunch(`printf '%s' 'ready'; exit`)
 	cmd := exec.CommandContext(t.Context(), launch.Program, launch.Args...)
 	cmd.Env = []string{"HOME=" + t.TempDir(), "PATH=/usr/bin:/bin"}
 	if out, err := cmd.Output(); err != nil || string(out) != "ready" {
@@ -584,11 +584,75 @@ func TestTerminalLaunchShells(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("SHELL", tc.shell)
-			got := terminalLaunch(tc.text)
+			got := TerminalLaunch(tc.text)
 			if got.Mode != LaunchArgv || got.Program != tc.program || !slices.Equal(got.Args, tc.args) {
 				t.Fatalf("got %+v, want program=%q args=%q", got, tc.program, tc.args)
 			}
 		})
+	}
+}
+
+func TestCommandTerminalLaunchDialects(t *testing.T) {
+	bin := t.TempDir()
+	mkShell := func(name string) string {
+		p := filepath.Join(bin, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	fish := mkShell("fish")
+	zsh := mkShell("zsh")
+	bash := mkShell("bash")
+	t.Setenv("PATH", bin)
+
+	// Matching dialect runs directly in $SHELL.
+	t.Setenv("SHELL", fish)
+	got, err := CommandTerminalLaunch("set -gx FOO bar", "fish")
+	if err != nil || got.Program != fish || !slices.Equal(got.Args, []string{"-i", "--init-command=set -gx FOO bar"}) {
+		t.Fatalf("fish on fish: got %+v, err=%v", got, err)
+	}
+
+	// Generic "shell" runs in $SHELL.
+	got, err = CommandTerminalLaunch("echo hi", "shell")
+	if err != nil || got.Program != fish {
+		t.Fatalf("shell on fish: got %+v, err=%v", got, err)
+	}
+
+	// POSIX "bash" on fish runs bash then execs interactive fish.
+	got, err = CommandTerminalLaunch("for i in 1 2; do echo $i; done", "bash")
+	if err != nil || got.Program != bash || !slices.Equal(got.Args, []string{"-i", "-c", `eval " $1"; exec "$2" -i`, bash, "for i in 1 2; do echo $i; done", fish}) {
+		t.Fatalf("bash on fish: got %+v, err=%v", got, err)
+	}
+
+	// "fish" block on zsh user runs fish instead of feeding fish syntax to zsh.
+	t.Setenv("SHELL", zsh)
+	got, err = CommandTerminalLaunch("set -gx FOO bar", "fish")
+	if err != nil || got.Program != fish || !slices.Equal(got.Args, []string{"-i", "--init-command=set -gx FOO bar"}) {
+		t.Fatalf("fish on zsh: got %+v, err=%v", got, err)
+	}
+
+	// "sh" block on zsh user stays in interactive zsh.
+	got, err = CommandTerminalLaunch("echo hi", "sh")
+	if err != nil || got.Program != zsh || !slices.Equal(got.Args, []string{"-i", "-c", `eval " $1"; exec "$0" -i`, zsh, "echo hi"}) {
+		t.Fatalf("sh on zsh: got %+v, err=%v", got, err)
+	}
+
+	// Missing shell returns an error instead of running in an incompatible shell.
+	t.Setenv("PATH", t.TempDir())
+	if _, err := CommandTerminalLaunch("set -gx FOO bar", "fish"); err == nil {
+		t.Fatal("expected error when requested fish shell is not installed")
+	}
+
+	// Relative PATH entries must be ignored.
+	t.Setenv("PATH", ".:bin")
+	if _, err := CommandTerminalLaunch("set -gx FOO bar", "fish"); err == nil {
+		t.Fatal("expected relative PATH entries to be ignored")
+	}
+
+	// Non-shell language is rejected.
+	if _, err := CommandTerminalLaunch("func main() {}", "go"); err == nil {
+		t.Fatal("expected error for unsupported shell language")
 	}
 }
 

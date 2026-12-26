@@ -122,8 +122,9 @@ func runInteractive(ctx context.Context, o headless.InteractiveOptions) error {
 			return err
 		}
 	}
+	views := newPaneWorkflows(adapter, client, executable)
 	if o.V2 {
-		m := tuiv2.New(ctx, client, tuiv2.Options{
+		v2Options := tuiv2.Options{
 			ThreadID:              o.Thread,
 			CWD:                   cwd,
 			WorkspaceLocal:        local,
@@ -137,7 +138,13 @@ func runInteractive(ctx context.Context, o headless.InteractiveOptions) error {
 			PaneCommands:          adapter != nil,
 			PaneCommandsAvailable: client.PaneCommandsAvailable,
 			ThreadTabs:            v2Tabs,
-		})
+		}
+		if views != nil {
+			v2Options.RunInPane = func(ctx context.Context, thread sdk.ID, command, lang string) error {
+				return views.runCommand(ctx, thread, command, lang, tuiv2.ErrPaneOpenUnknown)
+			}
+		}
+		m := tuiv2.New(ctx, client, v2Options)
 		err = m.Run()
 		if err == nil && o.Socket == "" && os.Getenv("HUSH_SOCKET") == "" {
 			backendstart.ReportServiceAfterExit(ctx, os.Stderr)
@@ -157,7 +164,7 @@ func runInteractive(ctx context.Context, o headless.InteractiveOptions) error {
 		PaneCommandsAvailable: client.PaneCommandsAvailable,
 		ThreadTabs:            tabs,
 	}
-	if views := newPaneWorkflows(adapter, client, executable); views != nil {
+	if views != nil {
 		options.OpenThreadPane = views.openThread
 	}
 	m, err := tui.New(ctx, client, options)

@@ -18,6 +18,7 @@ type Stream struct {
 	themeRev        uint64
 	workspace       string
 	quiet           bool
+	canRun          bool
 	text            string
 	stable, scanned int
 	blank, unsafe   bool
@@ -63,18 +64,20 @@ func (st *Stream) Render(r Renderer, source string, width int, quiet bool) []str
 	if width <= 0 {
 		return nil
 	}
+	source = strings.ReplaceAll(source, "\r\n", "\n")
 	var themeRev uint64
 	if r.Palette != nil {
 		themeRev = r.Palette.Revision
 	}
 	appendOnly := st.text != "" && strings.HasPrefix(source, st.text)
-	if !appendOnly || st.width != width || st.themeRev != themeRev || st.workspace != r.Workspace || st.quiet != quiet {
+	if !appendOnly || st.width != width || st.themeRev != themeRev || st.workspace != r.Workspace || st.quiet != quiet || st.canRun != r.CanRun {
 		refsSeen := appendOnly && st.refsSeen
 		*st = Stream{
 			width:     width,
 			themeRev:  themeRev,
 			workspace: r.Workspace,
 			quiet:     quiet,
+			canRun:    r.CanRun,
 			refsSeen:  refsSeen,
 		}
 	}
@@ -117,7 +120,7 @@ func (st *Stream) Render(r Renderer, source string, width int, quiet bool) []str
 }
 
 func (d *doc) streamChunk(st *Stream, source string) ([]string, bool) {
-	d.src = []byte(text.SafeText(source))
+	d.src = []byte(source)
 	if st.refsSeen {
 		root := parser.Parser().Parse(gtext.NewReader(d.src))
 		return d.children(root, st.width), false
@@ -212,7 +215,7 @@ func (d *doc) liveFence(st *Stream, s string) ([]string, bool) {
 			f.rows = append(f.rows, rows...)
 		}
 	}
-	top, bottom := d.frameCode(f.lang, width, !d.quiet)
+	top, bottom, _, _ := d.frameCode(f.lang, width, !d.quiet, false)
 	rows := append([]string{top}, f.rows[max(0, len(f.rows)-streamMaxRows):]...)
 	if partial != "" || len(f.source) == 0 {
 		p, _ := d.codeLine(partial, f.lang, width, f.state)

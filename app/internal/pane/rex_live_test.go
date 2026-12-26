@@ -76,7 +76,7 @@ func TestRexAdapterLive(t *testing.T) {
 	}
 	if fish, err := exec.LookPath("fish"); err == nil {
 		t.Setenv("SHELL", fish)
-		fishRef := requireConfirmed(t, a.Open(ctx, OpenRequest{Placement: Right, Dir: dir, Launch: terminalLaunch("set -gx PANE_FISH_OK yes; echo FISH_INIT_RAN")}))
+		fishRef := requireConfirmed(t, a.Open(ctx, OpenRequest{Placement: Right, Dir: dir, Launch: TerminalLaunch("set -gx PANE_FISH_OK yes; echo FISH_INIT_RAN")}))
 		b, err := a.target(ctx, fishRef)
 		if err != nil {
 			t.Fatal(err)
