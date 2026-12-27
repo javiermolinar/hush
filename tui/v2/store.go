@@ -507,6 +507,18 @@ func (s *Store) applyDirectory(rows []sdk.ThreadDirectoryRow, workspaces []*sdk.
 	s.invalidateOpen()
 }
 
+// SetThreadTitle updates a thread's cached presentation title and invalidates
+// open-row and duplicate-title disambiguation caches.
+func (s *Store) SetThreadTitle(id sdk.ID, title string) {
+	if !id.Valid() || title == "" {
+		return
+	}
+	if info := s.Threads[id]; info != nil {
+		info.Title = title
+		s.invalidateOpen()
+	}
+}
+
 // setThreadArchived changes discoverability, not the current transcript or
 // checkout. An unarchived thread is regrouped by the next directory listing.
 func (s *Store) setThreadArchived(info *ThreadInfo, archived bool) {

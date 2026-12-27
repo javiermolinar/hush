@@ -53,6 +53,16 @@ func threadCommand(ctx context.Context, c *sdk.Client, o options, out io.Writer)
 			return fmt.Errorf("fork thread: %w", err)
 		}
 		return writeValue(out, o.json, thread, fmt.Sprintf("thread %s forked from %s at %s", thread.ID, o.thread, o.atEntry))
+	case renameThread:
+		title, err := c.RenameThread(ctx, o.thread, o.create.Title)
+		if err != nil {
+			return fmt.Errorf("rename thread: %w", err)
+		}
+		value := struct {
+			ID    sdk.ID `json:"id"`
+			Title string `json:"title"`
+		}{o.thread, title}
+		return writeValue(out, o.json, value, fmt.Sprintf("thread %s renamed to %s", o.thread, strconv.QuoteToGraphic(title)))
 	case archiveThread, unarchiveThread:
 		archived := o.command == archiveThread
 		if err := c.SetThreadArchived(ctx, o.thread, archived); err != nil {

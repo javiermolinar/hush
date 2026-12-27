@@ -139,6 +139,7 @@ type Model struct {
 	rKeys      RailKeys
 
 	archivePending        sdk.ID
+	renamePending         sdk.ID
 	runningPane           bool
 	helloProbe            helloProbeState
 	workspaceTrust        workspaceTrustProbe
@@ -1856,6 +1857,8 @@ func (m *Model) setFocus(zone FocusZone) tea.Cmd {
 	m.focus = zone
 	if zone == FocusRail {
 		m.rail.Sync(m.store)
+	} else if m.rail.IsRenaming() {
+		m.rail.CancelRename()
 	}
 	return tea.Batch(m.threadView.SetFocused(zone == FocusComposer), m.syncFilePicker(), m.ensureWaveTick())
 }
@@ -2205,6 +2208,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.Update(tea.PasteMsg{Content: msg.content})
 
 	case tea.PasteMsg:
+		if m.leaderPending != "" {
+			m.leaderPending = ""
+			return m, nil
+		}
+		if m.focus == FocusRail && m.rail.IsRenaming() && !m.overlay.Active() && !m.showHelp {
+			var intent tea.Msg
+			m.rail, intent = m.rail.updateIntent(msg, m.store)
+			return m.dispatchRailIntent(intent)
+		}
 		if m.focus != FocusComposer || m.mainMode != MainThread || m.overlay.Active() || m.showHelp {
 			return m, nil
 		}
@@ -2401,6 +2413,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case threadArchiveResultMsg:
 		return m, m.finishThreadArchive(msg)
+
+	case threadRenameResultMsg:
+		return m, m.finishThreadRename(msg)
 
 	case workspaceTrustMsg:
 		return m, m.receiveWorkspaceTrust(msg)
@@ -2758,6 +2773,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case DismissOpenThreadMsg:
 		return m, m.dismissOpenThread(msg.ThreadID)
 
+	case StartRailRenameMsg:
+		return m, m.startRailRename(msg.ThreadID, msg.RowKey)
+
+	case SubmitRailRenameMsg:
+		return m, m.submitThreadRename(msg.ThreadID, msg.Title)
+
+	case CancelRailRenameMsg:
+		m.store.Notice = ""
+		return m, nil
+
 	case ToggleWorkspacesSectionMsg:
 		m.store.WorkspacesSectionCollapsed = !m.store.WorkspacesSectionCollapsed
 		m.rail.Sync(m.store)
@@ -2982,6 +3007,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		bodyY := mouse.Y - m.lastTopH
 		railW := m.visibleRailWidth()
 		if railW > 0 && mouse.X < railW {
+			if m.rail.IsRenaming() {
+				return m, nil
+			}
 			if mouse.Button == tea.MouseWheelUp || mouse.Button == tea.MouseWheelDown {
 				delta := 3
 				if mouse.Button == tea.MouseWheelUp {
@@ -3062,6 +3090,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.showHelp {
 			m.showHelp = false
 			return m, nil
+		}
+		if m.leaderPending != "" {
+			m.leaderPending = ""
+		}
+		if m.rail.IsRenaming() {
+			bodyY := mouse.Y - m.lastTopH
+			railW := m.visibleRailWidth()
+			if mouse.Y >= m.lastTopH && mouse.Y < m.height && railW > 0 && mouse.X < railW && bodyY == m.rail.renameRowY {
+				return m, nil
+			}
+			m.rail.CancelRename()
+			m.store.Notice = ""
 		}
 		// 1. Band 1 (full-width header) hit-testing.
 		if mouse.Y < m.lastTopH {
@@ -3149,10 +3189,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.showHelp = false
 				return m, tea.Batch(m.syncWorkspaceTrust(), m.syncFilePicker())
 			}
+			if m.leaderPending != "" {
+				m.leaderPending = ""
+				m.store.Notice = ""
+				return m, nil
+			}
 			if m.overlay.Active() {
 				m.stopCatalogSearch()
 				m.overlay.Close()
 				return m, tea.Batch(m.syncWorkspaceTrust(), m.syncFilePicker())
+			}
+			if m.rail.IsRenaming() {
+				m.rail.CancelRename()
+				m.store.Notice = ""
+				return m, nil
 			}
 			if m.mainMode == MainThread && !m.threadView.ComposerEmpty() {
 				m.threadView.ClearComposer()
@@ -3184,72 +3234,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.overlay, cmd = m.overlay.Update(msg, m.store, &m.palette)
 			return m, cmd
 		}
+		if m.focus == FocusRail && m.rail.IsRenaming() {
+			var intent tea.Msg
+			m.rail, intent = m.rail.updateIntent(msg, m.store)
+			return m.dispatchRailIntent(intent)
+		}
 		// Ctrl+X leader chords (preserving existing Hush leader paths).
 		if m.leaderPending != "" {
-			seq := m.leaderPending
-			m.leaderPending = ""
-			k := strings.ToLower(msg.String())
-			if k == "esc" {
-				m.store.Notice = ""
-				return m, nil
-			}
-			if seq == "ctrl+x" {
-				switch k {
-				case "i":
-					m.leaderPending = "ctrl+x i"
-					m.store.Notice = "ctrl+x i … (n plans, d diff, o config, h theme, t trust)"
-					m.store.NoticeRole = theme.RoleQuiet
-					return m, nil
-				case "s", "shift+s":
-					return m, m.executeAction("threads")
-				case "v":
-					return m, m.executeAction("archive")
-				case "n":
-					return m, m.executeAction("new")
-				case "m":
-					return m, m.executeAction("model")
-				case "t":
-					return m, m.executeAction("thinking")
-				case "p":
-					return m, m.executeAction("palette")
-				case "o":
-					return m, m.executeAction("details")
-				case "y":
-					return m, m.executeAction("copy")
-				case "c":
-					return m, m.executeAction("copy-code")
-				case "d":
-					return m, tea.Quit
-				}
-			} else if seq == "ctrl+x i" {
-				switch k {
-				case "n":
-					return m, m.executeAction("plans")
-				case "d":
-					return m, m.executeAction("diff")
-				case "o":
-					return m, m.executeAction("config")
-				case "h":
-					return m, m.executeAction("theme")
-				case "g":
-					return m, m.executeAction("agents")
-				case "u":
-					return m, m.executeAction("usage")
-				case "t":
-					return m, m.executeAction("trust")
-				case "l":
-					if m.providerLoginAvailable() {
-						return m, m.executeAction("login")
-					}
-				}
-			}
-			m.store.Notice = ""
-			return m, nil
+			return m, m.handleLeaderKey(msg)
 		}
 		if msg.String() == "ctrl+x" {
 			m.leaderPending = "ctrl+x"
-			m.store.Notice = "ctrl+x … (s threads, m model, t thinking, p palette, i …)"
-			m.store.NoticeRole = theme.RoleQuiet
 			return m, nil
 		}
 		if key.Matches(msg, m.cKeys.OpenThreads) {
@@ -3384,6 +3379,9 @@ func (m *Model) dispatchRailIntent(intent tea.Msg) (tea.Model, tea.Cmd) {
 		ToggleOpenRowMsg,
 		ToggleShowAllOpenMsg,
 		DismissOpenThreadMsg,
+		StartRailRenameMsg,
+		SubmitRailRenameMsg,
+		CancelRailRenameMsg,
 		ToggleWorkspacesSectionMsg,
 		TogglePlansSectionMsg,
 		ToggleAgentsSectionMsg,
@@ -3412,8 +3410,11 @@ func (m *Model) View() tea.View {
 	v.ReportFocus = true
 	v.WindowTitle = m.windowTitle()
 	if m.width >= MinCols && m.height >= MinRows && m.focus == FocusComposer && m.mainMode == MainThread &&
-		!m.overlay.Active() && !m.showHelp {
+		!m.overlay.Active() && !m.showHelp && m.leaderPending == "" {
 		v.Cursor = m.threadView.ComposerCursor(m.store, m.mainPaneOriginX(), m.lastTopH)
+	} else if m.width >= MinCols && m.height >= MinRows && m.focus == FocusRail && m.rail.IsRenaming() &&
+		!m.overlay.Active() && !m.showHelp && m.leaderPending == "" {
+		v.Cursor = m.rail.RenameCursor(m.lastTopH)
 	}
 	return v
 }
@@ -3583,6 +3584,10 @@ func (m *Model) renderFrame() string {
 	if m.showHelp {
 		rows := strings.Split(b.String(), "\n")
 		return strings.Join(overlayBottom(rows, m.threadView.RenderFullHelp(&m.palette, m.focus, m.width)), "\n")
+	}
+	if m.leaderPending != "" {
+		rows := strings.Split(b.String(), "\n")
+		return strings.Join(overlayBottom(rows, m.renderLeaderPanel()), "\n")
 	}
 	return b.String()
 }

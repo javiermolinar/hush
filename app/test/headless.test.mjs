@@ -212,6 +212,8 @@ test("native thread CLI persists checkout ownership, titles, done status and arc
   const archived = (await command("list", "--all")).threads.find(row => row.id === id);
   assert.deepEqual(archived, { ...page.threads[0], archived: true });
   assert.deepEqual(await command("unarchive", "--thread", id), { id, archived: false });
+  assert.deepEqual(await command("rename", "--thread", id, "--title", "  Renamed   checkout  "), { id, title: "Renamed checkout" });
+  assert.equal((await command("list")).threads.find(row => row.id === id).title, "Renamed checkout");
 
   const history = ok(await wire.send("history", { threadId: id, limit: 1, range: { kind: "before", beforeEntryId: null } }));
   const atEntryId = history.entries[0].id;
@@ -237,7 +239,7 @@ test("native thread CLI persists checkout ownership, titles, done status and arc
   lines.close();
   const reopened = (await command("list", "--all")).threads;
   assert.deepEqual(reopened.find(row => row.id === fork.id), { ...forkRow, archived: true });
-  assert.equal(reopened.find(row => row.id === id).title, created.title);
+  assert.equal(reopened.find(row => row.id === id).title, "Renamed checkout");
   assert.equal(reopened.find(row => row.id === id).status, "done");
   const current = await command("list");
   assert.ok(current.threads.some(row => row.id === id));

@@ -1030,7 +1030,7 @@ func TestFooterBarAndHeaderDeduplication(t *testing.T) {
 				t.Fatalf("rail body viewport height = (%d, vp=%d), want %d", m.threadView.vpHeight, m.threadView.vp.Height(), wantBodyH)
 			}
 			lastRailLine := railLines[tc.h-1]
-			for _, hint := range []string{"↵ open", "+ new"} {
+			for _, hint := range []string{"←→ fold", "+ new"} {
 				if !strings.Contains(lastRailLine, hint) {
 					t.Errorf("expected rail last-row hint %q on bottom row in %s mode, got %q", hint, tc.name, lastRailLine)
 				}
@@ -2020,7 +2020,7 @@ func TestPhase5NarrowStripDrawerAndTinyMode(t *testing.T) {
 			t.Errorf("expected dimmed background slice painted with RoleQuiet")
 		}
 		// Rail's last row shows contextual hints on Chrome.
-		if !strings.Contains(drawerLines[23], "↵ open") || !strings.Contains(drawerLines[23], "+ new") {
+		if !strings.Contains(drawerLines[23], "←→ fold") || !strings.Contains(drawerLines[23], "+ new") {
 			t.Errorf("expected rail last-row hints when drawer open, got %q", drawerLines[23])
 		}
 
@@ -2084,7 +2084,7 @@ func TestPhase5NarrowStripDrawerAndTinyMode(t *testing.T) {
 		if strings.Contains(drawerLines[1], "│") {
 			t.Errorf("tiny drawer should occupy full width without split divider: %q", drawerLines[1])
 		}
-		if !strings.Contains(drawerLines[0], "hush › code look") || !strings.Contains(drawerLines[1], "WORKSPACES") || !strings.Contains(drawerLines[19], "↵ open") {
+		if !strings.Contains(drawerLines[0], "hush › code look") || !strings.Contains(drawerLines[1], "WORKSPACES") || !strings.Contains(drawerLines[19], "←→ fold") {
 			t.Errorf("tiny drawer layout mismatch:\n%s", ansi.Strip(vd.Content))
 		}
 

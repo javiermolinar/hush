@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
@@ -183,6 +184,11 @@ type railCacheKey struct {
 	activeAgentID    sdk.ID
 	filterActive     bool
 	filterQuery      string
+	renameActive     bool
+	renameKey        string
+	renameText       string
+	renameCursor     int
+	renameScroll     int
 	activeThreadID   sdk.ID
 	expandedWS       string
 	focusedWS        string
@@ -236,6 +242,15 @@ type RailModel struct {
 	filterActive     bool
 	filterQuery      string
 
+	renameActive   bool
+	renameKey      string
+	renameThreadID sdk.ID
+	renameBuf      []rune
+	renameCursor   int
+	renameScroll   int
+	renameRowY     int
+	renameCursorX  int
+
 	syncRev       uint64
 	waveFrame     uint64
 	reducedMotion bool
@@ -247,7 +262,7 @@ type RailModel struct {
 func NewRailModel(keys RailKeys) RailModel {
 	h := help.New()
 	h.ShortSeparator = " · "
-	return RailModel{keys: keys, help: h, lastThemeRev: ^uint64(0), openHeaderIdx: -1, wsScrollStartY: -1, wsScrollEndY: -1, openStartY: -1, openEndY: -1}
+	return RailModel{keys: keys, help: h, lastThemeRev: ^uint64(0), openHeaderIdx: -1, wsScrollStartY: -1, wsScrollEndY: -1, openStartY: -1, openEndY: -1, renameRowY: -1, renameCursorX: -1}
 }
 
 func railContentHeight(height int) int {
@@ -710,6 +725,29 @@ func (r *RailModel) sync(store *Store, scrollToCursor bool) {
 		}
 	}
 
+	// Keep inline rename pinned to its row across background refreshes.
+	if r.renameActive {
+		for i, it := range r.items {
+			if it.key() == r.renameKey {
+				r.cursor = i
+				r.ensureVisible(r.lastBodyH)
+				return
+			}
+		}
+		// If the edited row disappeared (e.g. thread moved into "older · N" or
+		// closed from `open`), re-attach to the alternate row for the same thread.
+		for i, it := range r.items {
+			if (it.kind == railThreadRow || it.kind == railOpenRow) && it.threadID == r.renameThreadID {
+				r.renameKey = it.key()
+				r.cursor = i
+				r.ensureVisible(r.lastBodyH)
+				return
+			}
+		}
+		r.CancelRename()
+		store.Notice, store.NoticeRole = "Rename cancelled · thread no longer listed", theme.RoleWarning
+	}
+
 	// Restore cursor to same item, else active thread, else first selectable row.
 	if prevKey != "" {
 		for i, it := range r.items {
@@ -803,6 +841,88 @@ func (r *RailModel) FocusActiveThread(id sdk.ID) {
 			return
 		}
 	}
+}
+
+// FocusedThreadKey returns the focused row key if the rail cursor is on a row
+// representing threadID, else empty string.
+func (r *RailModel) FocusedThreadKey(threadID sdk.ID) string {
+	if !threadID.Valid() || r.cursor < 0 || r.cursor >= len(r.items) {
+		return ""
+	}
+	it := r.items[r.cursor]
+	if (it.kind == railThreadRow || it.kind == railOpenRow) && it.threadID == threadID {
+		return it.key()
+	}
+	return ""
+}
+
+// IsRenaming reports whether a thread row in the rail is currently being edited inline.
+func (r *RailModel) IsRenaming() bool { return r.renameActive }
+
+// RenameText returns the current inline rename buffer text.
+func (r *RailModel) RenameText() string { return string(r.renameBuf) }
+
+// BeginRename enters inline editing for the given rail thread row.
+func (r *RailModel) BeginRename(rowKey string, threadID sdk.ID, initial string) {
+	if rowKey == "" || !threadID.Valid() {
+		return
+	}
+	buf := sanitizeInlineInput(initial, maxThreadTitleRunes)
+	r.renameActive = true
+	r.renameKey = rowKey
+	r.renameThreadID = threadID
+	r.renameBuf = buf
+	r.renameCursor = len(buf)
+	r.renameScroll = 0
+	r.renameRowY = -1
+	r.renameCursorX = -1
+	r.FocusByKey(rowKey)
+	r.cacheValid = false
+}
+
+// CancelRename exits inline editing without saving.
+func (r *RailModel) CancelRename() {
+	if r.renameActive {
+		r.renameActive = false
+		r.renameKey = ""
+		r.renameThreadID = ""
+		r.renameBuf = nil
+		r.renameCursor = 0
+		r.renameScroll = 0
+		r.renameRowY = -1
+		r.renameCursorX = -1
+		r.cacheValid = false
+	}
+}
+
+// RenameCursor returns the hardware terminal cursor positioned inside the active
+// inline rename row, or nil when not renaming or scrolled out of view.
+func (r *RailModel) RenameCursor(bodyTopY int) *tea.Cursor {
+	if !r.renameActive || r.renameRowY < 0 || r.renameCursorX < 0 {
+		return nil
+	}
+	return tea.NewCursor(r.renameCursorX, bodyTopY+r.renameRowY)
+}
+
+func (r *RailModel) insertRenameRunes(in []rune) {
+	if len(in) == 0 {
+		return
+	}
+	room := maxThreadTitleRunes - len(r.renameBuf)
+	if room <= 0 {
+		return
+	}
+	if len(in) > room {
+		in = in[:room]
+	}
+	cur := max(0, min(r.renameCursor, len(r.renameBuf)))
+	next := make([]rune, 0, len(r.renameBuf)+len(in))
+	next = append(next, r.renameBuf[:cur]...)
+	next = append(next, in...)
+	next = append(next, r.renameBuf[cur:]...)
+	r.renameBuf = next
+	r.renameCursor = cur + len(in)
+	r.cacheValid = false
 }
 
 func (r *RailModel) SelectedWorkspace(store *Store) *Workspace {
@@ -1006,6 +1126,118 @@ func (r RailModel) Update(msg tea.Msg, store *Store) (RailModel, tea.Cmd) {
 }
 
 func (r RailModel) updateIntent(msg tea.Msg, store *Store) (RailModel, tea.Msg) {
+	if r.renameActive {
+		if p, ok := msg.(tea.PasteMsg); ok {
+			if room := maxThreadTitleRunes - len(r.renameBuf); room > 0 {
+				r.insertRenameRunes(sanitizeInlineInput(p.Content, room))
+			}
+			r.ensureVisible(r.lastBodyH)
+			return r, nil
+		}
+		k, ok := msg.(tea.KeyPressMsg)
+		if !ok {
+			return r, nil
+		}
+		switch k.String() {
+		case "esc":
+			r.CancelRename()
+			return r, CancelRailRenameMsg{}
+		case "tab", "shift+tab", "\t":
+			return r, nil
+		case "enter":
+			title := sanitizeThreadTitle(string(r.renameBuf))
+			if title == "" {
+				r.ensureVisible(r.lastBodyH)
+				return r, SubmitRailRenameMsg{ThreadID: r.renameThreadID, Title: ""}
+			}
+			id := r.renameThreadID
+			r.CancelRename()
+			return r, SubmitRailRenameMsg{ThreadID: id, Title: title}
+		case "left", "ctrl+b":
+			if r.renameCursor > 0 {
+				r.renameCursor--
+				r.cacheValid = false
+			}
+			r.ensureVisible(r.lastBodyH)
+			return r, nil
+		case "right", "ctrl+f":
+			if r.renameCursor < len(r.renameBuf) {
+				r.renameCursor++
+				r.cacheValid = false
+			}
+			r.ensureVisible(r.lastBodyH)
+			return r, nil
+		case "home", "ctrl+a":
+			if r.renameCursor != 0 {
+				r.renameCursor = 0
+				r.cacheValid = false
+			}
+			r.ensureVisible(r.lastBodyH)
+			return r, nil
+		case "end", "ctrl+e":
+			if r.renameCursor != len(r.renameBuf) {
+				r.renameCursor = len(r.renameBuf)
+				r.cacheValid = false
+			}
+			r.ensureVisible(r.lastBodyH)
+			return r, nil
+		case "backspace", "ctrl+h":
+			if r.renameCursor > 0 && r.renameCursor <= len(r.renameBuf) {
+				r.renameBuf = slices.Delete(r.renameBuf, r.renameCursor-1, r.renameCursor)
+				r.renameCursor--
+				r.cacheValid = false
+			}
+			r.ensureVisible(r.lastBodyH)
+			return r, nil
+		case "delete", "ctrl+d":
+			if r.renameCursor >= 0 && r.renameCursor < len(r.renameBuf) {
+				r.renameBuf = slices.Delete(r.renameBuf, r.renameCursor, r.renameCursor+1)
+				r.cacheValid = false
+			}
+			r.ensureVisible(r.lastBodyH)
+			return r, nil
+		case "ctrl+u":
+			if r.renameCursor > 0 && r.renameCursor <= len(r.renameBuf) {
+				r.renameBuf = slices.Delete(r.renameBuf, 0, r.renameCursor)
+				r.renameCursor = 0
+				r.renameScroll = 0
+				r.cacheValid = false
+			}
+			r.ensureVisible(r.lastBodyH)
+			return r, nil
+		case "ctrl+k":
+			if r.renameCursor >= 0 && r.renameCursor < len(r.renameBuf) {
+				r.renameBuf = r.renameBuf[:r.renameCursor]
+				r.cacheValid = false
+			}
+			r.ensureVisible(r.lastBodyH)
+			return r, nil
+		case "ctrl+w", "alt+backspace":
+			if r.renameCursor > 0 && r.renameCursor <= len(r.renameBuf) {
+				i := r.renameCursor
+				for i > 0 && unicode.IsSpace(r.renameBuf[i-1]) {
+					i--
+				}
+				for i > 0 && !unicode.IsSpace(r.renameBuf[i-1]) {
+					i--
+				}
+				r.renameBuf = slices.Delete(r.renameBuf, i, r.renameCursor)
+				r.renameCursor = i
+				r.cacheValid = false
+			}
+			r.ensureVisible(r.lastBodyH)
+			return r, nil
+		default:
+			if k.Text != "" && !strings.ContainsAny(k.Text, "\r\n\t") {
+				if room := maxThreadTitleRunes - len(r.renameBuf); room > 0 {
+					r.insertRenameRunes(sanitizeInlineInput(k.Text, room))
+				}
+				r.ensureVisible(r.lastBodyH)
+			}
+		}
+		return r, nil
+	}
+
 	k, ok := msg.(tea.KeyPressMsg)
 	if !ok {
 		return r, nil
@@ -1064,6 +1296,14 @@ func (r RailModel) updateIntent(msg tea.Msg, store *Store) (RailModel, tea.Msg) 
 	case key.Matches(k, r.keys.DismissOpen):
 		if r.cursor >= 0 && r.cursor < len(r.items) && r.items[r.cursor].kind == railOpenRow {
 			return r, DismissOpenThreadMsg{ThreadID: r.items[r.cursor].threadID}
+		}
+		return r, nil
+	case key.Matches(k, r.keys.Rename):
+		if r.cursor >= 0 && r.cursor < len(r.items) {
+			it := r.items[r.cursor]
+			if it.kind == railThreadRow || it.kind == railOpenRow {
+				return r, StartRailRenameMsg{ThreadID: it.threadID, RowKey: it.key()}
+			}
 		}
 		return r, nil
 	case key.Matches(k, r.keys.Up):
@@ -1397,6 +1637,11 @@ func (r *RailModel) buildCacheKey(store *Store, pal *theme.Palette, width, heigh
 		activeAgentID:    r.activeAgentID,
 		filterActive:     r.filterActive,
 		filterQuery:      r.filterQuery,
+		renameActive:     r.renameActive,
+		renameKey:        r.renameKey,
+		renameText:       string(r.renameBuf),
+		renameCursor:     r.renameCursor,
+		renameScroll:     r.renameScroll,
 		activeThreadID:   store.ActiveThreadID,
 		expandedWS:       store.ExpandedWorkspaceID,
 		focusedWS:        store.FocusedWorkspaceID,
@@ -1426,7 +1671,7 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 		return nil
 	}
 	ck := r.buildCacheKey(store, pal, width, height, focused, drawer, now)
-	if r.cacheValid && len(r.cachedLines) == height {
+	if r.cacheValid && len(r.cachedLines) == height && !r.renameActive {
 		prev := r.cacheKey
 		oldCursor := prev.cursor
 		prev.cursor = ck.cursor
@@ -1439,6 +1684,10 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 						lines[y] = r.renderRow(idx, r.items[idx], store, pal, width, focused, now)
 					}
 				}
+				filtering := strings.TrimSpace(r.filterQuery) != "" || r.filterActive
+				if height >= 7 && !(drawer && filtering) {
+					lines[height-1] = r.renderFooterHint(pal, width)
+				}
 				r.cachedLines = lines
 			}
 			r.cacheKey = ck
@@ -1446,6 +1695,8 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 		}
 	}
 
+	r.renameRowY = -1
+	r.renameCursorX = -1
 	out := make([]string, 0, height)
 	rowMap := make([]int, 0, height)
 	appendRow := func(line string, itemIdx int) {
@@ -1453,6 +1704,13 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 			out = append(out, line)
 			rowMap = append(rowMap, itemIdx)
 		}
+	}
+	renderItem := func(idx int) string {
+		it := r.items[idx]
+		if r.renameActive && focused && it.key() == r.renameKey && (it.kind == railThreadRow || it.kind == railOpenRow) {
+			return r.renderRenameRow(pal, width, len(out))
+		}
+		return r.renderRow(idx, it, store, pal, width, focused, now)
 	}
 
 	blank := pal.PaintSidebar(text.Spaces(width))
@@ -1536,7 +1794,7 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 					if idx >= r.wsScrollStart || idx >= len(r.items) {
 						break
 					}
-					appendRow(r.renderRow(idx, r.items[idx], store, pal, width, focused, now), idx)
+					appendRow(renderItem(idx), idx)
 				}
 				r.openEndY = len(out)
 				if scrollLen > 0 && s.allocH >= 2 {
@@ -1551,7 +1809,7 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 				if idx >= s.bodyEnd || idx >= len(r.items) {
 					break
 				}
-				appendRow(r.renderRow(idx, r.items[idx], store, pal, width, focused, now), idx)
+				appendRow(renderItem(idx), idx)
 			}
 			r.wsScrollEndY = len(out)
 			s.endY = len(out)
@@ -1577,25 +1835,13 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 		out[height-1] = r.RenderBrand(store, pal, width, true, now)
 		rowMap[height-1] = -1
 	} else if focused && height >= 8 {
-		if pal != nil && r.lastThemeRev != pal.Revision {
-			r.lastThemeRev = pal.Revision
-			r.help.Styles = pal.HelpStyles()
-		}
-		r.help.ShowAll = false
-		r.help.SetWidth(max(1, width-2))
-		hintRow := pal.PaintSidebar(text.Fit(" "+r.help.View(r.keys), width))
+		hintRow := r.renderFooterHint(pal, width)
 		out[height-2] = sectionDivider
 		rowMap[height-2] = -1
 		out[height-1] = hintRow
 		rowMap[height-1] = -1
 	} else if focused && height >= 7 {
-		if pal != nil && r.lastThemeRev != pal.Revision {
-			r.lastThemeRev = pal.Revision
-			r.help.Styles = pal.HelpStyles()
-		}
-		r.help.ShowAll = false
-		r.help.SetWidth(max(1, width-2))
-		hintRow := pal.PaintSidebar(text.Fit(" "+r.help.View(r.keys), width))
+		hintRow := r.renderFooterHint(pal, width)
 		out[height-1] = hintRow
 		rowMap[height-1] = -1
 	}
@@ -1604,6 +1850,107 @@ func (r *RailModel) ViewLines(store *Store, pal *theme.Palette, width, height in
 	r.cacheKey = r.buildCacheKey(store, pal, width, height, focused, drawer, now)
 	r.cacheValid = true
 	return r.cachedLines
+}
+
+func (r *RailModel) footerBindings() []key.Binding {
+	k := r.keys
+	if r.cursor >= 0 && r.cursor < len(r.items) {
+		switch r.items[r.cursor].kind {
+		case railThreadRow:
+			return []key.Binding{k.Open, k.Rename, k.NewThread, k.Filter, k.Help}
+		case railOpenRow:
+			return []key.Binding{k.Rename, k.DismissOpen, k.Open, k.Filter, k.Help}
+		case railWorkspaceRow:
+			return []key.Binding{k.foldHint, k.NewThread, k.Filter, k.Help}
+		default:
+			return []key.Binding{k.Open, k.foldHint, k.Filter, k.Help}
+		}
+	}
+	return k.ShortHelp()
+}
+
+func (r *RailModel) renderFooterHint(pal *theme.Palette, width int) string {
+	if r.renameActive {
+		hint := " " +
+			pal.InkSidebar(theme.RoleStrong, false, "↵") + " " +
+			pal.InkSidebar(theme.RoleQuiet, false, "save · ") +
+			pal.InkSidebar(theme.RoleStrong, false, "esc") + " " +
+			pal.InkSidebar(theme.RoleQuiet, false, "cancel")
+		return pal.PaintSidebar(text.Fit(hint, width))
+	}
+	if pal != nil && r.lastThemeRev != pal.Revision {
+		r.lastThemeRev = pal.Revision
+		r.help.Styles = pal.HelpStyles()
+	}
+	r.help.ShowAll = false
+	r.help.SetWidth(max(1, width-2))
+	return pal.PaintSidebar(text.Fit(" "+r.help.ShortHelpView(r.footerBindings()), width))
+}
+
+func renameWindow(buf []rune, cur, scroll, avail int) (start, end, cursorCell int) {
+	if avail <= 0 {
+		return 0, 0, 0
+	}
+	cur = max(0, min(cur, len(buf)))
+	scroll = max(0, min(scroll, cur))
+	runeW := func(ch rune) int {
+		w := text.Width(string(ch))
+		if w < 1 {
+			return 1
+		}
+		return w
+	}
+	cursorNeed := 1
+	if cur < len(buf) {
+		cursorNeed = runeW(buf[cur])
+	}
+	// Advance scroll until the text before the cursor plus the cursor cell fits.
+	for scroll < cur {
+		w := text.Width(string(buf[scroll:cur]))
+		if w+cursorNeed <= avail {
+			break
+		}
+		scroll++
+	}
+	// Pull scroll left when deletions free room at the right edge so backspacing
+	// from the end of a long title never leaves the visible field looking empty.
+	for scroll > 0 && text.Width(string(buf[scroll-1:]))+1 <= avail {
+		scroll--
+	}
+	used := 0
+	end = scroll
+	for end < len(buf) {
+		rw := runeW(buf[end])
+		if used+rw > avail {
+			break
+		}
+		used += rw
+		end++
+	}
+	cursorCell = text.Width(string(buf[scroll:cur]))
+	if cursorCell >= avail {
+		cursorCell = avail - 1
+	}
+	return scroll, end, max(0, cursorCell)
+}
+
+func (r *RailModel) renderRenameRow(pal *theme.Palette, width, screenY int) string {
+	const prefixCols = 5 // "   › " (col 0 painted as accent "▎")
+	prefix := "   " + pal.InkSidebar(theme.RoleAccent, true, "›") + " "
+	avail := max(1, width-prefixCols-1)
+	start, end, cursorCell := renameWindow(r.renameBuf, r.renameCursor, r.renameScroll, avail)
+	r.renameScroll = start
+	r.renameRowY = screenY
+	r.renameCursorX = min(width-1, prefixCols+cursorCell)
+
+	var field string
+	if len(r.renameBuf) == 0 {
+		field = pal.InkSidebar(theme.RoleQuiet, true, text.Truncate("Rename…", avail))
+	} else {
+		field = pal.InkSidebar(theme.RoleStrong, true, string(r.renameBuf[start:end]))
+	}
+	row := text.Fit(prefix+field, width)
+	return pal.PaintSidebarSelectedBarRow(row, true)
 }
 
 func (r *RailModel) clampScroll(bodyHeight int) {

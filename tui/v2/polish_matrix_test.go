@@ -248,7 +248,7 @@ func TestPhase5FullVerificationMatrix(t *testing.T) {
 			if !strings.Contains(drawerLines[0], "bars rendered · hush") {
 				t.Errorf("%s narrow drawer must not cover top header: %q", pf.name, drawerLines[0])
 			}
-			if !strings.Contains(drawerLines[len(drawerLines)-1], "↵ open") || !strings.Contains(drawerLines[len(drawerLines)-1], "+ new") {
+			if !strings.Contains(drawerLines[len(drawerLines)-1], "↵ open") || !strings.Contains(drawerLines[len(drawerLines)-1], "r rename") {
 				t.Errorf("%s narrow drawer rail last row missing contextual hints: %q", pf.name, drawerLines[len(drawerLines)-1])
 			}
 

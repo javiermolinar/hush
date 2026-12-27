@@ -132,6 +132,9 @@ func Run(ctx context.Context, args []string, in, out, stderr *os.File,
 	sdkOpts := sdk.ClientOptions{ExpectedEpoch: o.paneEpoch}
 	if o.command >= listThreads && o.command < localAuth {
 		sdkOpts.Capabilities = map[string][]uint64{"threadDirectory": {sdk.ThreadManagementVersion, sdk.ThreadDirectoryVersion}}
+		if o.command == renameThread {
+			sdkOpts.Capabilities["intro"] = []uint64{sdk.IntroActionsVersion}
+		}
 	}
 	if o.command == scheduleCommand {
 		sdkOpts.Capabilities = map[string][]uint64{"schedules": {sdk.SchedulesVersion}}
@@ -196,7 +199,7 @@ func Run(ctx context.Context, args []string, in, out, stderr *os.File,
 		return report(o.checkpoint.run(ctx, client, o.json, out))
 	case metricsCommand:
 		return report(o.metrics.run(ctx, client, o.json, out))
-	case listThreads, newThread, forkThread, archiveThread, unarchiveThread:
+	case listThreads, newThread, forkThread, renameThread, archiveThread, unarchiveThread:
 		return report(threadCommand(ctx, client, o, out))
 	default:
 		return report(errors.New("unknown command"))

@@ -48,7 +48,11 @@ unless the change explicitly replaces them.
 
 V2 is the default interactive UI; `--mode v1` selects the legacy shell. In V2,
 `Ctrl+↑` and `Ctrl+↓` at an empty prompt move between user
-turns. Spawned subagents render as cards in the conversation; click a spawned
+turns. When no overlay is open, press `Ctrl+X` to open the bottom leader strip
+and `Ctrl+X B` (even mid-draft) or `Tab` on an empty prompt to focus the
+sidebar; press `r` on any thread row to rename it inline (`Enter` saves via
+`intro` v2, `Esc` cancels), and `Esc` or `Tab` to return to the composer.
+Spawned subagents render as cards in the conversation; click a spawned
 card or press `Alt+F` at an empty prompt to open its live log. Click a merged
 worker card to fold or expand the preview, or click **full report** to open it.
 

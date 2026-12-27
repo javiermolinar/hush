@@ -96,6 +96,7 @@ type RailKeys struct {
 	Collapse    key.Binding
 	Open        key.Binding
 	NewThread   key.Binding
+	Rename      key.Binding
 	Filter      key.Binding
 	DismissOpen key.Binding
 	NextOpen    key.Binding
@@ -118,12 +119,13 @@ func DefaultRailKeys() RailKeys {
 		Collapse:    key.NewBinding(key.WithKeys("left"), key.WithHelp("←", "collapse")),
 		Open:        key.NewBinding(key.WithKeys("enter"), key.WithHelp("↵", "open")),
 		NewThread:   key.NewBinding(key.WithKeys("+", "n"), key.WithHelp("+", "new")),
+		Rename:      key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "rename")),
 		Filter:      key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "filter")),
 		DismissOpen: key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "close")),
 		NextOpen:    key.NewBinding(key.WithKeys("ctrl+j"), key.WithHelp("ctrl+j", "next open")),
 		PrevOpen:    key.NewBinding(key.WithKeys("ctrl+k"), key.WithHelp("ctrl+k", "prev open")),
 		JumpOpen:    key.NewBinding(key.WithKeys("alt+1", "alt+2", "alt+3", "alt+4", "alt+5", "alt+6", "alt+7", "alt+8", "alt+9"), key.WithHelp("alt+1-9", "jump open")),
-		Back:        key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "close")),
+		Back:        key.NewBinding(key.WithKeys("esc", "tab"), key.WithHelp("esc/tab", "back")),
 		Help:        key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "keys")),
 		Quit:        key.NewBinding(key.WithKeys("ctrl+c"), key.WithHelp("ctrl+c", "quit")),
 		moveHint:    key.NewBinding(key.WithKeys("up", "down"), key.WithHelp("↑↓", "move")),
@@ -138,7 +140,7 @@ func (k RailKeys) ShortHelp() []key.Binding {
 func (k RailKeys) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
 		{k.Up, k.Down, k.Expand, k.Collapse},
-		{k.Open, k.NewThread, k.Filter, k.DismissOpen, k.NextOpen, k.PrevOpen, k.JumpOpen},
+		{k.Open, k.NewThread, k.Rename, k.Filter, k.DismissOpen, k.NextOpen, k.PrevOpen, k.JumpOpen},
 		{k.Back, k.Help, k.Quit},
 	}
 }

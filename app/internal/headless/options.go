@@ -36,6 +36,7 @@ const usage = `Usage:
   hush thread list [--all] [--limit N] [--cursor CURSOR] [--json]
   hush thread new [--cwd PATH] [--title TITLE] [--worktree] [--json]
   hush thread fork --thread ID --at-entry ID [--json]
+  hush thread rename --thread ID --title TITLE [--json]
   hush thread archive|unarchive --thread ID [--json]
   hush submission get|wait --thread ID (--request-id KEY | --submission-id ID) [--json]
   hush schedule add --thread ID --target ID --at RFC3339 --text TEXT [--after THREAD/SUBMISSION] [--allow-late] [--json]
@@ -73,6 +74,7 @@ const (
 	listThreads
 	newThread
 	forkThread
+	renameThread
 	archiveThread
 	unarchiveThread
 	localAuth
@@ -353,13 +355,13 @@ func parse(args []string) (options, error) {
 		case "wait":
 			o.command, rest = waitIdle, rest[1:]
 		case "thread":
-			commands := map[string]command{"list": listThreads, "new": newThread, "fork": forkThread, "archive": archiveThread, "unarchive": unarchiveThread}
+			commands := map[string]command{"list": listThreads, "new": newThread, "fork": forkThread, "rename": renameThread, "archive": archiveThread, "unarchive": unarchiveThread}
 			var ok bool
 			if len(rest) >= 2 {
 				o.command, ok = commands[rest[1]]
 			}
 			if !ok {
-				return o, errors.New("use thread list, new, fork, archive, or unarchive")
+				return o, errors.New("use thread list, new, fork, rename, archive, or unarchive")
 			}
 			rest = rest[2:]
 		case "submission":
@@ -386,7 +388,7 @@ func parse(args []string) (options, error) {
 		name    string
 		flags   []string
 	}{
-		{newThread, "thread new", []string{"cwd", "title", "worktree"}},
+		{newThread, "thread new", []string{"cwd", "worktree"}},
 		{listThreads, "thread list", []string{"limit", "cursor", "all"}},
 		{forkThread, "thread fork", []string{"at-entry"}},
 	} {
@@ -395,6 +397,9 @@ func parse(args []string) (options, error) {
 				return o, fmt.Errorf("--%s is for %s", name, group.name)
 			}
 		}
+	}
+	if o.command != newThread && o.command != renameThread && f.Changed("title") {
+		return o, errors.New("--title is for thread new or thread rename")
 	}
 
 	var emptyFlag string
@@ -485,16 +490,20 @@ func parse(args []string) (options, error) {
 		if o.thread == "" || (o.key == "") == (o.submission == "") {
 			return o, errors.New("submission commands require --thread and exactly one of --request-id or --submission-id")
 		}
-	case listThreads, newThread, forkThread, archiveThread, unarchiveThread:
+	case listThreads, newThread, forkThread, renameThread, archiveThread, unarchiveThread:
 		if o.submission != "" || o.key != "" {
 			return o, errors.New("submission IDs and keys are for submission commands")
 		}
 		if o.command == listThreads || o.command == newThread {
 			if o.thread != "" {
-				return o, errors.New("--thread is for thread fork, archive, or unarchive")
+				return o, errors.New("--thread is for thread fork, rename, archive, or unarchive")
 			}
 			if o.directory.Limit < 1 || o.directory.Limit > 100 {
 				return o, errors.New("--limit must be between 1 and 100")
+			}
+		} else if o.command == renameThread {
+			if !o.thread.Valid() || strings.TrimSpace(o.create.Title) == "" || !utf8.ValidString(o.create.Title) || utf8.RuneCountInString(o.create.Title) > 256 {
+				return o, errors.New("thread rename requires --thread and a non-empty --title (at most 256 characters)")
 			}
 		} else if !o.thread.Valid() || o.command == forkThread && !o.atEntry.Valid() {
 			return o, errors.New("thread fork requires --thread and --at-entry; archive/unarchive requires --thread")
