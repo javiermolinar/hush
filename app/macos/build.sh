@@ -32,7 +32,7 @@ cp "$here/icon/Hush.icns" "$here/icon/MenuTemplate.png" "$here/icon/MenuTemplate
 swiftc -O -parse-as-library -target "$(uname -m)-apple-macos13.0" \
   -framework AppKit -framework SwiftUI -framework Charts -framework ServiceManagement \
   -o "$app/Contents/MacOS/HushMenu" \
-  "$here/HushMenu.swift" "$here/MetricsModels.swift" "$here/MetricsWindow.swift"
+  "$here/HushMenu.swift" "$here/MetricsModels.swift" "$here/MetricsWindow.swift" "$here/HushSetup.swift"
 cp "$hush" "$app/Contents/MacOS/hush"
 chmod 755 "$app/Contents/MacOS/HushMenu" "$app/Contents/MacOS/hush"
 if [ "${3:-}" = --release ]; then

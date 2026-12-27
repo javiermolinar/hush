@@ -846,6 +846,64 @@ func TestParseServiceStatusJSON(t *testing.T) {
 	}
 }
 
+func TestParseSetupCommand(t *testing.T) {
+	o, err := parse([]string{"setup", "status", "--json"})
+	if err != nil || o.command != localSetup || o.setupAction != "status" || !o.json {
+		t.Fatalf("setup status --json = %+v, %v", o, err)
+	}
+	for _, action := range []string{"cli", "path", "service", "all"} {
+		o, err := parse([]string{"setup", action})
+		if err != nil || o.command != localSetup || o.setupAction != action || o.setupDryRun {
+			t.Errorf("setup %s = %+v, %v", action, o, err)
+		}
+	}
+	// --dry-run is only for the steps that write shell files or links.
+	for _, action := range []string{"cli", "path", "all"} {
+		o, err := parse([]string{"setup", action, "--dry-run"})
+		if err != nil || !o.setupDryRun || o.setupAction != action {
+			t.Errorf("setup %s --dry-run = %+v, %v", action, o, err)
+		}
+	}
+	for _, action := range []string{"status", "service"} {
+		if _, err := parse([]string{"setup", action, "--dry-run"}); err == nil {
+			t.Errorf("setup %s --dry-run was accepted", action)
+		}
+	}
+	// --json is status-only.
+	for _, action := range []string{"cli", "path", "service", "all"} {
+		if _, err := parse([]string{"setup", action, "--json"}); err == nil {
+			t.Errorf("setup %s --json was accepted", action)
+		}
+	}
+	// --backend is only for the service steps, and must not be empty.
+	for _, action := range []string{"service", "all"} {
+		o, err := parse([]string{"setup", action, "--backend", "/tmp/bundle.mjs"})
+		if err != nil || o.bundle != "/tmp/bundle.mjs" || o.setupAction != action {
+			t.Errorf("setup %s --backend = %+v, %v", action, o, err)
+		}
+	}
+	for _, action := range []string{"status", "cli", "path"} {
+		if _, err := parse([]string{"setup", action, "--backend", "/tmp/bundle.mjs"}); err == nil || !strings.Contains(err.Error(), "setup requires the local Hush profile") {
+			t.Errorf("setup %s --backend = %v, want a local-profile error", action, err)
+		}
+	}
+	if _, err := parse([]string{"setup", "service", "--backend"}); err == nil {
+		t.Error("empty --backend was accepted")
+	}
+	// Setup has no socket selection: --socket is not a setup flag.
+	if _, err := parse([]string{"setup", "status", "--socket", "/tmp/x.sock"}); err == nil {
+		t.Error("setup status accepted --socket")
+	}
+	if _, err := parse([]string{"setup", "status", "--dry-run"}); err == nil || !strings.Contains(err.Error(), "setup requires the local Hush profile") {
+		t.Errorf("setup status --dry-run = %v", err)
+	}
+	for _, args := range [][]string{{"setup"}, {"setup", "bogus"}, {"setup", "status", "extra"}} {
+		if _, err := parse(args); err == nil {
+			t.Errorf("parse(%v) was accepted", args)
+		}
+	}
+}
+
 func TestPaneEpochIsOnlyForExactAttachOnlyViews(t *testing.T) {
 	base := []string{"--socket", "/tmp/backend.sock", "--pane-epoch", "backend-epoch"}
 	for _, tail := range [][]string{nil, {"--local"}, {"-t", "7"}} {
@@ -897,5 +955,41 @@ func TestTUIModeV1AndV2Selection(t *testing.T) {
 		if err == nil && !o.uiFlags {
 			t.Fatalf("expected %v to reject or flag interactive-only UI option, got %+v", bad, o)
 		}
+	}
+}
+
+func TestSetupRejectsHushSocketWithStableJSON(t *testing.T) {
+	t.Setenv("HUSH_SOCKET", "/tmp/somewhere-else.sock")
+	root := t.TempDir()
+	inFile, err := os.CreateTemp(root, "in-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inFile.Close()
+	outFile, err := os.CreateTemp(root, "out-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outFile.Close()
+	errFile, err := os.CreateTemp(root, "err-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer errFile.Close()
+	code := Run(t.Context(), []string{"setup", "status", "--json"}, inFile, outFile, errFile,
+		func(context.Context, InteractiveOptions) error {
+			t.Fatal("setup must not open the UI")
+			return nil
+		})
+	if code != 1 {
+		t.Fatalf("setup status with HUSH_SOCKET exit = %d", code)
+	}
+	raw, _ := os.ReadFile(outFile.Name())
+	var parsed map[string]string
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("setup error is not one JSON object: %q (%v)", raw, err)
+	}
+	if parsed["error"] != "unset_hush_socket" || !strings.Contains(parsed["message"], "HUSH_SOCKET") {
+		t.Fatalf("setup error JSON = %v", parsed)
 	}
 }

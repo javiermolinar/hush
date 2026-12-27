@@ -45,6 +45,7 @@ final class HushMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var metricsSummary7d: MetricsSummary?
     private var topWorkspaces7d: [MetricsBreakdownRow] = []
     private var metricsWindow: MetricsWindowController?
+    private var setupWindow: SetupWizardController?
     private var loading = false
 
     private var cli: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/hush") }
@@ -62,6 +63,7 @@ final class HushMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
         item.menu = menu
         rebuild()
+        offerSetupOnce()
     }
 
     func menuWillOpen(_ menu: NSMenu) { refresh() }
@@ -218,10 +220,9 @@ final class HushMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch s?.state {
         case "running", "unavailable": menu.addItem(action("Restart Backend", #selector(restart)))
         case "paused": menu.addItem(action("Resume Backend", #selector(resume)))
-        case "not_installed" where packaged:
-            menu.addItem(action("Install Background Service…", #selector(installService)))
         default: break
         }
+        menu.addItem(action("Set Up Hush…", #selector(openSetup)))
         if s?.log != nil { menu.addItem(action("Show Service Log", #selector(showLog))) }
         menu.addItem(.separator())
         let openIn = NSMenuItem(title: "Open In", action: nil, keyEquivalent: "")
@@ -233,9 +234,6 @@ final class HushMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         openIn.submenu = choices
         menu.addItem(openIn)
-        if packaged {
-            menu.addItem(action("Install Command Line Tool…", #selector(installCLI)))
-        }
         let login = action("Open Menu at Login", #selector(toggleLogin))
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
@@ -364,59 +362,45 @@ final class HushMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func showLog() {
         if let log = status?.log { NSWorkspace.shared.open(URL(fileURLWithPath: log)) }
     }
-    private var packaged: Bool {
-        FileManager.default.isExecutableFile(atPath: cli.deletingLastPathComponent().appendingPathComponent("node").path)
-    }
+    /// Opens the setup wizard and automatically repairs the CLI link and
+    /// required service. The wizard blocks those steps from a mounted image or
+    /// App Translocation; PATH edits always remain explicit.
+    @objc private func openSetup() { openSetupWindow() }
 
-    // The CLI link and LaunchAgent both pin the app location. Never install
-    // from a mounted image or an App Translocation path.
-    private func confirmInstall(_ title: String, _ detail: String) -> Bool {
-        let alert = NSAlert()
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let parent = Bundle.main.bundleURL.deletingLastPathComponent().path
-        guard parent == "/Applications" || parent == home.appendingPathComponent("Applications").path else {
-            alert.messageText = "Move Hush to Applications first"
-            alert.informativeText = "Quit Hush, copy it to Applications, then open it there."
-            alert.runModal()
-            return false
-        }
-        alert.messageText = title
-        alert.informativeText = detail
-        alert.addButton(withTitle: "Install")
-        alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertFirstButtonReturn
-    }
-
-    @objc private func installCLI() {
-        guard confirmInstall("Install the hush command?", "Create ~/.local/bin/hush as a link to this app. Existing commands won’t be replaced.") else { return }
-        let files = FileManager.default
-        let bin = files.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin")
-        let link = bin.appendingPathComponent("hush")
-        do {
-            try files.createDirectory(at: bin, withIntermediateDirectories: true)
-            if (try? files.destinationOfSymbolicLink(atPath: link.path)) != cli.path {
-                try files.createSymbolicLink(at: link, withDestinationURL: cli)
-            }
-            let alert = NSAlert()
-            alert.messageText = "Installed ~/.local/bin/hush"
-            alert.informativeText = "Run ~/.local/bin/hush in your project. Add ~/.local/bin to PATH to run it as hush."
-            alert.runModal()
-        } catch {
-            NSAlert(error: error).runModal()
-        }
-    }
-
-    @objc private func installService() {
-        guard confirmInstall("Start the Hush backend at login?", "Install a LaunchAgent for your account. If a standalone backend is running, let its work finish and run hush stop first.") else { return }
+    /// Opens the wizard by itself the first time Hush runs with a step still
+    /// missing, so a fresh install sees it without opening the menu. The offer
+    /// is recorded once it counts, so a closed wizard is not reopened; the menu
+    /// item stays available for later.
+    private func offerSetupOnce() {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: "setupOffered") else { return }
+        let cliURL = self.cli
         DispatchQueue.global(qos: .userInitiated).async {
-            let installed = self.run(["service", "install"]) != nil
+            guard case .success(let status) = SetupCLIRunner(cliURL: cliURL).status(), !status.ready else { return }
+            // The very first launch is usually from the disk image, where the
+            // wizard can only say to move Hush to Applications. Count the offer
+            // once Hush runs from /Applications or ~/Applications, so the first
+            // launch there opens it again.
+            let placed = status.app.inApplications && !status.app.onImage && !status.app.translocated
             DispatchQueue.main.async {
-                self.refresh()
-                let alert = NSAlert()
-                alert.messageText = installed ? "Background service installed" : "Could not confirm service installation"
-                alert.informativeText = installed ? "Run hush service status to check readiness." : "Check hush service status. If a standalone backend is running, let its work finish and run hush stop before trying again."
-                alert.runModal()
+                guard !defaults.bool(forKey: "setupOffered") else { return }
+                if placed { defaults.set(true, forKey: "setupOffered") }
+                self.openSetupWindow()
             }
+        }
+    }
+
+    private func openSetupWindow() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let controller = self.setupWindow ?? SetupWizardController(cliURL: self.cli) { [weak self] command in
+                switch command {
+                case .authStatus: self?.openTerminal(["auth", "status"])
+                case .hush: self?.openTerminal([])
+                }
+            }
+            self.setupWindow = controller
+            controller.show(automatically: true)
         }
     }
 

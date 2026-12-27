@@ -68,6 +68,27 @@ func findBundle(path string) (string, error) {
 
 var nodeVersion = regexp.MustCompile(`^v([0-9]+)\.([0-9]+)\.[0-9]+$`)
 
+// NodeRuntime reports the Node.js executable the backend would use, and its
+// version, after checking the 22.19.0 minimum. It is the same selection a
+// managed start makes: a packaged app's private runtime, else node on PATH.
+func NodeRuntime(ctx context.Context) (path, version string, err error) {
+	return findNode(ctx)
+}
+
+// IsBundledNode reports whether path is the private runtime shipped inside a
+// Hush.app rather than a user-installed Node.js.
+func IsBundledNode(path string) bool {
+	exe, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	real, err := filepath.EvalSymlinks(exe)
+	if err != nil {
+		return false
+	}
+	return strings.HasSuffix(real, ".app/Contents/MacOS/hush") && filepath.Dir(path) == filepath.Dir(real)
+}
+
 func findNode(ctx context.Context) (path, version string, err error) {
 	path, version, _, err = findNodeCached(ctx, "")
 	return

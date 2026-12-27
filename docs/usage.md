@@ -77,9 +77,15 @@ user service, use `hush service restart` instead.
 ## Keep the backend running after exit
 
 Run `hush service install` as the desktop login user to opt in to a macOS
-LaunchAgent or Linux systemd user unit. Stop any manually started backend first
-with `hush stop`. The service pins the Hush, Node, bundle, and keyring helper
-paths. On startup, the supervised runner captures your login shell's
+LaunchAgent or Linux systemd user unit. If a Hush-managed backend is already
+running for the default profile (for example one that the menu bar app started
+on demand), install adopts it: it asks the backend to stop through the runtime
+stop handshake and waits for the old epoch to disappear before claiming the
+profile. If active runs do not finish within the bounded wait, install fails
+and asks you to let them finish and retry; it never signals a process. A
+profile locked by a store operation or cutover is still refused. The service
+pins the Hush, Node, bundle, and keyring helper paths. On startup, the
+supervised runner captures your login shell's
 environment (`PATH` and environment variables) in memory without writing env
 files to disk, falling back to `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`
 on macOS or `/usr/bin:/bin` on Linux if the probe fails. Run
@@ -100,15 +106,47 @@ scripts and status displays.
 ## Menu bar app (macOS)
 
 The [macOS disk image](../README.md#macos-13-or-later) bundles the CLI, server and
-Node.js runtime. Keep `Hush.app` in `/Applications` or `~/Applications`. The
-**Install Command Line Tool…** action creates `~/.local/bin/hush` without replacing
-an existing command. Add `~/.local/bin` to your shell’s `PATH` to type `hush`.
+Node.js runtime. Keep `Hush.app` in `/Applications` or `~/Applications`.
 The bundled Node.js runs the backend only, not your project's commands.
 
-By default, Hush starts the backend on demand. For a persistent LaunchAgent,
-let any active runs finish, run `hush stop`, then choose **Install Background
-Service…**. Check `hush service status`. **Open Menu at Login** controls the
-menu icon separately. Before removing the app, run `hush service uninstall`
+Hush opens the setup wizard by itself the first time it runs from
+`/Applications` or `~/Applications` with a step still missing, and **Set Up
+Hush…** in the menu opens it again at any time. Opening the wizard automatically
+installs or repairs the command line tool and required background service. It
+never edits shell startup files without approval. Each step shows real state:
+
+1. **Applications** — blocks automatic setup until `Hush.app` is in
+   `/Applications` or `~/Applications`, not on a mounted image or an App
+   Translocation path. **Move to Applications** copies the app there (into
+   `~/Applications` when `/Applications` is not writable), replaces an older
+   copy after sending it to the Trash, and relaunches Hush from the new location.
+2. **Command Line Tool** — automatically creates `~/.local/bin/hush` as a link
+   to this app. A link to another Hush.app's CLI or a standalone binary built
+   from Hush's own CLI is replaced; any unrelated existing command is preserved
+   and requires manual intervention.
+3. **PATH** — detects your login shell (`fish`, `zsh` or `bash`) and proposes
+   the exact guarded line or block it will add to `~/.config/fish/config.fish`,
+   `~/.zshrc` or `~/.bashrc`, only if the directory exists and is not already
+   on `PATH`. **Fix PATH** backs the file up first, is idempotent, and never
+   touches a file it cannot parse. This edit is never applied automatically.
+4. **Background Service** — automatically installs or repairs the LaunchAgent
+   and waits for a running backend. Current services are resumed or restarted;
+   incomplete services and definitions pinned to another Hush.app are repaired
+   without discarding their ownership claim. If HushMenu itself is holding the
+   backend, installation asks that backend to stop through the runtime stop
+   handshake first, letting active runs finish. On success the wizard offers to
+   turn off **Open Menu at Login** so the service is the only thing that starts
+   the backend.
+5. **Done** — a summary; opens a terminal running `hush auth status` or `hush`.
+
+Each step is re-runnable and reads its state again from
+`hush setup status --json` after running it. The same steps are available as
+`hush setup status --json`, `hush setup cli`, `hush setup path [--dry-run]`,
+`hush setup service` and `hush setup all`; every failure is one JSON object
+with a stable `error` code and a readable `message`.
+
+By default, Hush starts the backend on demand. **Open Menu at Login** controls
+the menu icon separately. Before removing the app, run `hush service uninstall`
 if installed and remove the CLI link if it points to this app.
 
 The menu shows service status, active threads and threads that need attention.

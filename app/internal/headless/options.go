@@ -26,6 +26,10 @@ const usage = `Usage:
   hush service install [--backend BUNDLE]
   hush service status [--json]
   hush service pause|resume|restart|uninstall
+  hush setup status --json
+  hush setup cli|path [--dry-run]
+  hush setup service [--backend BUNDLE]
+  hush setup all [--dry-run] [--backend BUNDLE]
   hush stop [--socket PATH] [--json | -q]
   hush restart [--backend BUNDLE] [--open [--thread ID] [--theme NAME]]
   hush auth login|status|logout [PROVIDER] [--backend BUNDLE]
@@ -87,6 +91,7 @@ const (
 	metricsCommand
 	acpCommand
 	localService
+	localSetup
 )
 
 // InteractiveOptions are passed to the terminal frontend only after routing.
@@ -115,6 +120,8 @@ type options struct {
 	trustScope              string
 	storeAction, storeFrom  string
 	serviceAction           string
+	setupAction             string
+	setupDryRun             bool
 	schedule                scheduleOptions
 	checkpoint              checkpointOptions
 	metrics                 metricsOptions
@@ -163,6 +170,7 @@ func parse(args []string) (options, error) {
 	f.StringVar(&submission, "submission-id", "", "")
 	f.StringVar(&o.key, "request-id", "", "")
 	f.BoolVar(&o.json, "json", false, "")
+	f.BoolVar(&o.setupDryRun, "dry-run", false, "")
 	f.BoolVarP(&o.quiet, "quiet", "q", false, "")
 	f.BoolVar(&o.restartOpen, "open", false, "")
 	f.BoolVar(&o.noWait, "no-wait", false, "")
@@ -259,6 +267,27 @@ func parse(args []string) (options, error) {
 			return o, errors.New("service requires the local Hush profile; only install accepts --backend and only status accepts --json")
 		}
 		o.command, o.serviceAction = localService, rest[1]
+		return o, nil
+	}
+	// `hush setup` drives the macOS setup wizard. It is local-profile only:
+	// no --socket, no HUSH_SOCKET; --backend exists only for a development
+	// service install.
+	if len(rest) != 0 && rest[0] == "setup" && f.ArgsLenAtDash() != 0 {
+		if len(rest) != 2 || !slices.Contains([]string{"status", "cli", "path", "service", "all"}, rest[1]) {
+			return o, errors.New("use setup status, cli, path, service, or all")
+		}
+		action := rest[1]
+		var invalid bool
+		f.Visit(func(v *pflag.Flag) {
+			invalid = invalid || v.Name != "profile" &&
+				!(v.Name == "json" && action == "status") &&
+				!(v.Name == "dry-run" && (action == "path" || action == "cli" || action == "all")) &&
+				!(v.Name == "backend" && (action == "service" || action == "all"))
+		})
+		if invalid || f.Changed("backend") && o.bundle == "" {
+			return o, errors.New("setup requires the local Hush profile; only status accepts --json, only path/cli/all accept --dry-run, and only service/all accept --backend")
+		}
+		o.command, o.setupAction, o.setupDryRun = localSetup, action, f.Changed("dry-run")
 		return o, nil
 	}
 	if len(rest) != 0 && rest[0] == "store" && f.ArgsLenAtDash() != 0 {

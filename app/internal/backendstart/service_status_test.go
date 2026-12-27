@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -69,6 +70,69 @@ func TestServiceStatusJSONStates(t *testing.T) {
 	}
 	if s := status(); s.State != "paused" {
 		t.Fatalf("legacy hold: %+v", s)
+	}
+}
+
+func TestServiceInfoRequiresCurrentDefinition(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	s, err := servicePaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(s.agent, serviceStateDir)
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const token = "00000000-0000-4000-8000-000000000000"
+	claim := []byte(`{"token":"` + token + `"}`)
+	if err := os.WriteFile(filepath.Join(stateDir, serviceClaim), claim, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := ServiceState(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Claimed || info.Installed {
+		t.Fatalf("claim-only service = %+v", info)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if real, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = real
+	}
+	if err := os.MkdirAll(filepath.Dir(s.definition), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{exe, ServiceRunnerArg, token, "/usr/bin/node", "/tmp/backend.mjs", exe}
+	definition := serviceDefinition(runtime.GOOS, s, args)
+	if err := os.WriteFile(s.definition, []byte(definition), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err = ServiceState(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Claimed || !info.Installed {
+		t.Fatalf("current complete service = %+v", info)
+	}
+
+	args[0] = filepath.Join(home, "Old Hush.app", "Contents", "MacOS", "hush")
+	if err := os.WriteFile(s.definition, []byte(serviceDefinition(runtime.GOOS, s, args)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err = ServiceState(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Claimed || info.Installed {
+		t.Fatalf("stale service = %+v", info)
 	}
 }
 

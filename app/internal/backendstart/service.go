@@ -160,6 +160,58 @@ type loginService struct {
 	home, agent, name, definition string
 }
 
+type serviceInstallation struct {
+	claimed    bool
+	definition bool
+	current    bool
+}
+
+func (s loginService) installation() (serviceInstallation, error) {
+	var state serviceInstallation
+	claimed, err := serviceInstalled(s.agent)
+	if err != nil {
+		return state, err
+	}
+	state.claimed = claimed
+	exists, err := privateServiceFile(s.definition)
+	if errors.Is(err, os.ErrNotExist) {
+		err = nil
+	}
+	if err != nil {
+		return state, err
+	}
+	state.definition = exists
+	if !exists {
+		return state, nil
+	}
+	data, err := os.ReadFile(s.definition)
+	if err != nil {
+		return state, err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return state, err
+	}
+	if real, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = real
+	}
+	state.current = serviceDefinitionCurrent(runtime.GOOS, data, exe)
+	return state, nil
+}
+
+func serviceDefinitionCurrent(goos string, data []byte, exe string) bool {
+	if goos == "darwin" {
+		var escaped strings.Builder
+		_ = xml.EscapeText(&escaped, []byte(exe))
+		needle := "<key>ProgramArguments</key><array><string>" + escaped.String() +
+			"</string><string>" + ServiceRunnerArg + "</string>"
+		return strings.Contains(string(data), needle)
+	}
+	quote := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "%", "%%")
+	needle := `ExecStart=:"` + quote.Replace(exe) + `" "` + ServiceRunnerArg + `"`
+	return strings.Contains(string(data), needle)
+}
+
 func servicePaths() (loginService, error) {
 	agent, err := hushDirectory()
 	if err != nil {
@@ -344,10 +396,83 @@ func (s loginService) lock() (*os.File, error) {
 
 var serviceToken = regexp.MustCompile(`^[a-f0-9-]{36}$`)
 
-func (s loginService) install(ctx context.Context, bundle string, stderr io.Writer) error {
-	if _, err := os.Lstat(s.definition); !errors.Is(err, os.ErrNotExist) {
+func serviceClaimToken(agent string) (string, error) {
+	marker, exists, err := findServiceClaim(agent)
+	if err != nil || !exists {
+		return "", errors.New("the Hush service claim is unavailable")
+	}
+	var claim struct{ Token string }
+	data, err := os.ReadFile(marker)
+	if err != nil || len(data) > 4096 || json.Unmarshal(data, &claim) != nil || !serviceToken.MatchString(claim.Token) {
+		return "", errors.New("the Hush service claim is invalid")
+	}
+	return claim.Token, nil
+}
+
+func (s loginService) restoreDefinition(ctx context.Context, data []byte) error {
+	if err := s.unload(ctx, false); err != nil {
+		return err
+	}
+	if err := removeServiceFile(s.definition); err != nil {
+		return err
+	}
+	if err := writeServiceFile(s.definition, string(data)); err != nil {
+		return err
+	}
+	return s.load(ctx, true)
+}
+
+func (s loginService) restoreStandalone(ctx context.Context, bundle, token string, definitionTouched bool) error {
+	running, err := standaloneAt(ctx, profileSocket(s.agent))
+	if err != nil {
+		return err
+	}
+	if running {
+		return nil
+	}
+	if definitionTouched {
+		// Do not remove a claim after an ambiguous supervisor result. Confirm
+		// the job is absent first, then remove only this installation's claim.
+		if err := s.unload(ctx, false); err != nil {
+			return err
+		}
+		if err := removeServiceFile(s.definition); err != nil {
+			return err
+		}
+	}
+	marker, exists, err := findServiceClaim(s.agent)
+	if err != nil {
+		return err
+	}
+	if exists {
+		claimed, err := serviceClaimToken(s.agent)
+		if err != nil {
+			return err
+		}
+		if claimed != token {
+			return errors.New("refusing to remove a different Hush service claim")
+		}
+		if err := removeServiceFile(marker); err != nil {
+			return err
+		}
+	}
+	t := target{agent: s.agent, socket: profileSocket(s.agent)}
+	return t.ensure(ctx, bundle)
+}
+
+func (s loginService) install(ctx context.Context, bundle string, stderr io.Writer, repair bool) (err error) {
+	state, err := s.installation()
+	if err != nil {
+		return err
+	}
+	if repair && !state.claimed {
+		return errors.New("cannot repair a service without its ownership claim")
+	}
+	if !repair && state.definition {
 		return fmt.Errorf("service definition already exists or is inaccessible: %s", s.definition)
 	}
+	// Resolve and validate every runtime path before disrupting a healthy
+	// standalone backend or an older service definition.
 	node, entry, err := LocalRuntime(ctx, bundle)
 	if err != nil {
 		return err
@@ -377,33 +502,83 @@ func (s loginService) install(ctx context.Context, bundle string, stderr io.Writ
 			return fmt.Errorf("pin keyring helper: %w", err)
 		}
 	}
-	var nonce [16]byte
-	rand.Read(nonce[:])
-	nonce[6], nonce[8] = nonce[6]&0x0f|0x40, nonce[8]&0x3f|0x80
-	token := fmt.Sprintf("%x-%x-%x-%x-%x", nonce[:4], nonce[4:6], nonce[6:8], nonce[8:10], nonce[10:])
+	token := ""
+	if repair {
+		token, err = serviceClaimToken(s.agent)
+	} else {
+		var nonce [16]byte
+		_, err = rand.Read(nonce[:])
+		nonce[6], nonce[8] = nonce[6]&0x0f|0x40, nonce[8]&0x3f|0x80
+		token = fmt.Sprintf("%x-%x-%x-%x-%x", nonce[:4], nonce[4:6], nonce[6:8], nonce[8:10], nonce[10:])
+	}
+	if err != nil {
+		return err
+	}
 	materialized, cleanup, err := materialize(entry)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
-	cmd := exec.CommandContext(ctx, node, materialized, "--hush-internal-service-claim", token)
-	cmd.Dir = s.home
-	cmd.Env = []string{"HOME=" + s.home}
-	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("claim Hush service ownership (stop any managed backend first): %w", err)
-	}
-	// From this point, an interrupted install leaves a reversible ownership
-	// claim. Never remove it on an ambiguous supervisor result.
 	if err := os.MkdirAll(filepath.Dir(s.definition), 0o700); err != nil {
 		return err
 	}
+
+	var previous []byte
+	if repair && state.definition {
+		previous, err = os.ReadFile(s.definition)
+		if err != nil {
+			return err
+		}
+		if err := s.unload(ctx, false); err != nil {
+			return err
+		}
+		if err := removeServiceFile(s.definition); err != nil {
+			return err
+		}
+	}
+
+	adopted := false
+	definitionTouched := false
+	if !repair {
+		adopted, err = s.adoptStandalone(ctx, stderr)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil || !adopted {
+				return
+			}
+			recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+			defer cancel()
+			if recovery := s.restoreStandalone(recoveryCtx, bundle, token, definitionTouched); recovery != nil {
+				err = errors.Join(err, fmt.Errorf("restore the previous managed backend: %w", recovery))
+			} else if stderr != nil {
+				fmt.Fprintln(stderr, "Hush: service installation failed; the previous managed backend is available again.")
+			}
+		}()
+		cmd := exec.CommandContext(ctx, node, materialized, "--hush-internal-service-claim", token)
+		cmd.Dir = s.home
+		cmd.Env = []string{"HOME=" + s.home}
+		cmd.Stderr = stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("claim Hush service ownership (stop any managed backend first): %w", err)
+		}
+	}
+
 	args := []string{exe, ServiceRunnerArg, token, node, entry, helper}
+	definitionTouched = true
 	if err := writeServiceFile(s.definition, serviceDefinition(runtime.GOOS, s, args)); err != nil {
+		if repair && state.definition {
+			err = errors.Join(err, s.restoreDefinition(ctx, previous))
+		}
 		return err
 	}
 	if err := s.load(ctx, true); err != nil {
-		return fmt.Errorf("service was claimed but startup was not confirmed; inspect with 'hush service status' or uninstall: %w", err)
+		err = fmt.Errorf("service was claimed but startup was not confirmed; inspect with 'hush service status' or uninstall: %w", err)
+		if repair && state.definition {
+			err = errors.Join(err, s.restoreDefinition(ctx, previous))
+		}
+		return err
 	}
 	return nil
 }
@@ -452,10 +627,14 @@ func Service(ctx context.Context, action, bundle string, out, stderr io.Writer) 
 	hold := serviceStatePath(s.agent, serviceHold)
 	legacyHold := filepath.Join(s.agent, serviceHold)
 	if action == "install" {
-		if installed {
-			return errors.New("a Hush service already owns this profile; run 'hush service status'")
+		installation, stateErr := s.installation()
+		if stateErr != nil {
+			return stateErr
 		}
-		err = s.install(ctx, bundle, stderr)
+		if installation.claimed && installation.definition && installation.current {
+			return ErrServiceInstalled
+		}
+		err = s.install(ctx, bundle, stderr, installation.claimed)
 	} else if !installed {
 		return errors.New("no Hush user service is installed")
 	} else {
@@ -524,7 +703,7 @@ func Service(ctx context.Context, action, bundle string, out, stderr io.Writer) 
 func (s loginService) intro(ctx context.Context) (sdk.IntroReport, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	client := sdk.NewClient(filepath.Join(s.agent, "runtime", "hush.sock"), sdk.ClientOptions{
+	client := sdk.NewClient(profileSocket(s.agent), sdk.ClientOptions{
 		Capabilities: map[string][]uint64{"intro": {sdk.IntroActionsVersion}}, RequiredCapabilities: map[string]uint64{"hushProfile": 1},
 	})
 	defer client.Close()
@@ -551,13 +730,23 @@ func ServiceStatusJSON(ctx context.Context, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	status, err := serviceStatus(ctx, s)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(status)
+}
+
+// serviceStatus builds the machine-readable service state. An unavailable
+// service is a state, not an error.
+func serviceStatus(ctx context.Context, s loginService) (ServiceStatus, error) {
 	status := ServiceStatus{State: "not_installed", Attention: []sdk.IntroAttention{}}
 	if installed, err := serviceInstalled(s.agent); err != nil {
-		return err
+		return ServiceStatus{}, err
 	} else if installed {
 		status.Log = serviceLogPath(s.agent)
 		if held, err := serviceHeld(s.agent); err != nil {
-			return err
+			return ServiceStatus{}, err
 		} else if held {
 			status.State = "paused"
 		} else if report, err := s.intro(ctx); err != nil {
@@ -567,7 +756,7 @@ func ServiceStatusJSON(ctx context.Context, out io.Writer) error {
 			status.Attention = append(status.Attention, report.Attention...)
 		}
 	}
-	return json.NewEncoder(out).Encode(status)
+	return status, nil
 }
 
 func (s loginService) report(ctx context.Context, out io.Writer) bool {

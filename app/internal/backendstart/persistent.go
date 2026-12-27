@@ -71,11 +71,18 @@ func resolveTarget(opts Options) (target, error) {
 	if err != nil {
 		return target{}, fmt.Errorf("resolve default backend (or use --socket): %w", err)
 	}
-	socket = filepath.Join(agent, "runtime", "hush.sock")
+	socket = profileSocket(agent)
 	if err := validateSocketPath(socket); err != nil {
 		return target{}, err
 	}
 	return target{socket: socket, agent: agent}, nil
+}
+
+// profileSocket is the default profile's runtime socket. Both the managed
+// launcher and the login service use it; it is never chosen by --socket or
+// HUSH_SOCKET.
+func profileSocket(agent string) string {
+	return filepath.Join(agent, "runtime", "hush.sock")
 }
 
 func (t target) clientOptions(opts sdk.ClientOptions) sdk.ClientOptions {

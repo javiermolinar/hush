@@ -191,6 +191,12 @@ func parseDsclShell(output string) string {
 	return ""
 }
 
+// LoginShell reports the user's login shell and account name, using the same
+// dscl/passwd lookup the service uses to capture the login environment.
+func LoginShell(ctx context.Context, goos, home string) (shell, username string) {
+	return defaultLoginShell(ctx, goos, home)
+}
+
 func defaultLoginShell(ctx context.Context, goos, home string) (shell, username string) {
 	u, err := user.Current()
 	sameHome := false

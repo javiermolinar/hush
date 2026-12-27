@@ -115,19 +115,22 @@ test('native user supervisor bootstrap, reattach, restart, pause, resume and uni
   t.after(async () => { if (seed.exitCode === null && seed.signalCode === null) seed.kill('SIGTERM'); await stopped; });
   const ready = () => f.cli('status', '--socket', f.socket, '--json').then(json);
   await eventually(ready);
-  // Install must decline a living writer, not stop or replace it.
-  const concurrent = await f.cli('service', 'install', '--backend', entry);
-  assert.notEqual(concurrent.code, 0);
-  await ready();
-  ok(await f.cli('stop'));
-  assert.equal(await stopped, 0);
+  // This profile is format 1: the service does not migrate it.
   const marker = join(f.agent, 'runtime', 'store-profile');
   const { format, registry, cutover, ...identity } = JSON.parse(await readFile(marker, 'utf8'));
   assert.equal(format, 2);
   const legacy = JSON.stringify({ ...identity, format: 1 }) + '\n';
   await writeFile(marker, legacy);
   await writeFile(join(f.agent, 'settings.json'), '{"allowLegacyStore":true}\n', { mode: 0o600 });
-  ok(await f.cli('service', 'install', '--backend', entry));
+  // Install adopts a Hush-managed standalone backend through the runtime stop
+  // handshake; the seed process exits cleanly rather than being signalled.
+  const adopted = await f.cli('service', 'install', '--backend', entry);
+  assert.equal(adopted.code, 0, JSON.stringify(adopted));
+  assert.equal(await stopped, 0);
+  // A second install while the service is installed is still refused.
+  const concurrent = await f.cli('service', 'install', '--backend', entry);
+  assert.notEqual(concurrent.code, 0);
+  assert.match(concurrent.stderr, /a Hush service already owns this profile/);
   const connected = await Promise.all(Array.from({ length: 6 }, () => f.cli('status', '--json')));
   const first = json(connected[0]);
   for (const result of connected) assert.equal(json(result).epoch, first.epoch);

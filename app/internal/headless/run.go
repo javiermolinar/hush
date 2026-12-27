@@ -12,6 +12,7 @@ import (
 	"os/exec"
 
 	"github.com/javiermolinar/hush/app/internal/backendstart"
+	"github.com/javiermolinar/hush/app/internal/setup"
 	"github.com/javiermolinar/hush/sdk"
 	"golang.org/x/term"
 )
@@ -46,6 +47,21 @@ func Run(ctx context.Context, args []string, in, out, stderr *os.File,
 			return report(backendstart.ServiceStatusJSON(ctx, out))
 		}
 		return report(backendstart.Service(ctx, o.serviceAction, o.bundle, out, stderr))
+	}
+	if o.command == localSetup {
+		err := error(nil)
+		if os.Getenv("HUSH_SOCKET") != "" {
+			err = setup.UnsetSocketError()
+		} else {
+			err = setup.Run(ctx, setup.Options{Action: o.setupAction, DryRun: o.setupDryRun, Bundle: o.bundle}, out, stderr)
+		}
+		if err != nil {
+			// The wizard parses one JSON error object with a stable code.
+			if setup.WriteError(out, err) {
+				return 1
+			}
+		}
+		return report(err)
 	}
 	if o.command == localAuth || o.command == localTrust || o.command == localStore {
 		var err error
