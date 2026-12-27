@@ -97,6 +97,7 @@ type Options struct {
 	ImageMode                 string // "auto" (default), "kitty", "blocks", or "none"
 	ReducedMotion             bool   // disable the brand wave animation and running spinners
 	NoSaveTheme               bool   // skip writing ~/.hush/state/ui.json (used in tests)
+	DetailedTools             *bool  // optional override for detailed tool output mode (default from ui.json)
 	WorkspaceTrust            *WorkspaceTrustOptions
 	ProviderLogin             *ProviderLoginOptions
 	ClientEnvironment         sdk.ClientEnvironment
@@ -154,6 +155,7 @@ type Model struct {
 	showHelp              bool
 	leaderPending         string // "", "ctrl+x", or "ctrl+x i"
 	detailsOverridden     bool   // true after explicit Ctrl+O so /config load does not reset it
+	detailedSaveSeq       uint64 // monotonic save token to ignore stale async save failures
 	useKittyImages        bool
 	nextKittyID           int
 	kittyResizeGen        uint64
@@ -278,6 +280,14 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 	if strings.EqualFold(strings.TrimSpace(opts.ImageMode), "none") {
 		m.threadView.SetHideImages(true)
 	}
+	detailedTools := false
+	if opts.DetailedTools != nil {
+		detailedTools = *opts.DetailedTools
+	} else if !opts.NoSaveTheme {
+		detailedTools = theme.ResolveSavedDetailedTools()
+	}
+	m.threadView.SetDetailedTools(detailedTools)
+	m.overlay.detailedTools = detailedTools
 	m.threadView.disableSpinner = opts.DisableSpinner
 	m.threadView.statusInComposerBorder = opts.StatusInComposerBorder
 	m.threadView.loginEnabled = m.providerLoginAvailable()
@@ -809,12 +819,20 @@ func (m *Model) syncDirectoryWatch() tea.Cmd {
 	)
 }
 
-func (m *Model) maybeLoadOlderHistory() tea.Cmd {
+func (m *Model) maybeLoadOlderHistory(scrollingUp bool, scrollDelta int) tea.Cmd {
 	if m.backend == nil || !m.store.ActiveThreadID.Valid() || m.store.HistoryComplete || m.store.HistoryLoading || m.store.OldestEntryID == nil {
 		return nil
 	}
-	if m.threadView.vp.AtBottom() || m.threadView.vp.hasAbove {
+	vp := &m.threadView.vp
+	reachingTop := scrollingUp && !vp.AtBottom() && vp.anchor.block == 0 && vp.anchor.row+vp.pendingScroll <= 0
+	if vp.hasAbove && !reachingTop {
 		return nil
+	}
+	if !scrollingUp && vp.AtBottom() {
+		return nil
+	}
+	if scrollingUp && scrollDelta < 0 && (vp.AtBottom() || !vp.hasAbove) {
+		m.threadView.QueueHistoryScroll(scrollDelta)
 	}
 	m.store.HistoryLoading = true
 	id := m.store.ActiveThreadID
@@ -1273,6 +1291,36 @@ func (m *Model) saveThemeCmd(chosen theme.NamedTheme, fills theme.FillMode) tea.
 	}
 }
 
+func (m *Model) saveDetailedToolsCmd(seq uint64, enabled bool) tea.Cmd {
+	ctx := m.ctx
+	return func() tea.Msg {
+		store, err := theme.ClientStore()
+		if err != nil {
+			return detailedToolsSavedMsg{seq: seq, enabled: enabled, err: err}
+		}
+		if err := store.SaveDetailedTools(ctx, enabled); err != nil {
+			return detailedToolsSavedMsg{seq: seq, enabled: enabled, err: err}
+		}
+		return detailedToolsSavedMsg{seq: seq, enabled: enabled}
+	}
+}
+
+func (m *Model) setDetailedTools(enabled bool) tea.Cmd {
+	m.threadView.SetDetailedTools(enabled)
+	m.overlay.detailedTools = enabled
+	if enabled {
+		m.store.Notice = "Detailed mode on — tool calls & output always expanded"
+	} else {
+		m.store.Notice = "Detailed mode off — click tool calls to expand"
+	}
+	m.store.NoticeRole = theme.RoleQuiet
+	if !m.opts.NoSaveTheme {
+		m.detailedSaveSeq++
+		return m.saveDetailedToolsCmd(m.detailedSaveSeq, enabled)
+	}
+	return nil
+}
+
 func (m *Model) loadDiffSummaryCmd(baseline string) tea.Cmd {
 	b := m.backend
 	ctx := m.ctx
@@ -1583,7 +1631,7 @@ func (m *Model) executeAction(id string) tea.Cmd {
 	case "details":
 		next := !m.threadView.ShowReasoning()
 		m.detailsOverridden = true
-		m.threadView.SetShowReasoning(next)
+		m.threadView.SetSessionDetails(next)
 		if next {
 			m.store.Notice = "Thinking & tool details expanded"
 		} else {
@@ -1591,6 +1639,8 @@ func (m *Model) executeAction(id string) tea.Cmd {
 		}
 		m.store.NoticeRole = theme.RoleQuiet
 		return nil
+	case "detailed":
+		return m.setDetailedTools(!m.threadView.DetailedTools())
 	case "copy":
 		return m.copyToClipboard(LastAnswer(m.store), "No assistant answer to copy", "✓ Copied last answer")
 	case "copy-code":
@@ -2186,9 +2236,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.err == nil {
 			m.store.ApplyHistory(msg.threadID, msg.page)
+			if len(msg.page.Entries) > 0 {
+				m.threadView.ApplyPendingHistoryScroll()
+			} else {
+				m.threadView.pendingHistoryScroll = 0
+			}
 			return m, m.fetchMissingImagesCmd()
 		} else {
 			m.store.HistoryLoading = false
+			m.threadView.pendingHistoryScroll = 0
 		}
 		return m, nil
 
@@ -2689,6 +2745,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case ApplyReasoningMsg:
 		return m, m.applyReasoningCmd(msg.Mode)
 
+	case ApplyDetailedToolsMsg:
+		return m, m.setDetailedTools(msg.Enabled)
+
+	case detailedToolsSavedMsg:
+		if msg.seq != m.detailedSaveSeq {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.store.Notice = "Detailed mode updated (save failed: " + text.OneLine(msg.err.Error()) + ")"
+			m.store.NoticeRole = theme.RoleWarning
+		}
+		return m, nil
+
 	case OpenDiffFileMsg:
 		return m, m.loadDiffPatchCmd(msg.Revision, msg.FileIndex)
 
@@ -2966,6 +3035,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.executeAction("login")
 		case "/details", "/reasoning":
 			return m, m.executeAction("details")
+		case "/detailed", "/detail":
+			return m, m.executeAction("detailed")
 		case "/copy":
 			return m, m.executeAction("copy")
 		case "/copy-code":
@@ -3040,7 +3111,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		var cmd tea.Cmd
 		m.threadView, cmd = m.threadView.Update(msg, m.store, m.focus == FocusComposer)
-		if hist := m.maybeLoadOlderHistory(); hist != nil {
+		wheelDelta := 0
+		if mouse.Button == tea.MouseWheelUp {
+			wheelDelta = -3
+		}
+		if hist := m.maybeLoadOlderHistory(mouse.Button == tea.MouseWheelUp, wheelDelta); hist != nil {
 			return m, tea.Batch(cmd, hist)
 		}
 		return m, cmd
@@ -3073,10 +3148,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		click := m.selection.from
 		clickRev := m.selection.frameRev
+		pendingToggle := m.selection.pendingToggle
 		m.selection = paneSelection{}
-		if m.mainMode == MainThread && !m.overlay.Active() && clickRev == m.threadView.TranscriptRev() {
-			if cmd := m.threadView.HandleClick(click.x, click.y, m.store); cmd != nil {
-				return m, cmd
+		if m.mainMode == MainThread && !m.overlay.Active() {
+			if clickRev == m.threadView.TranscriptRev() {
+				if cmd := m.threadView.HandleClick(click.x, click.y, m.store); cmd != nil {
+					return m, cmd
+				}
+			} else if pendingToggle.kind != toggleNone {
+				m.threadView.toggleTranscriptRow(pendingToggle)
 			}
 		}
 		return m, nil
@@ -3136,10 +3216,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		startDrag := func() {
 			if rect, ok := m.selectableRectAt(localX, bodyY); ok {
 				c := selCell{x: localX, y: bodyY}
+				var tok transcriptToggle
+				if m.mainMode == MainThread && !m.overlay.Active() {
+					tok = m.threadView.ToggleAt(localX, bodyY)
+				}
 				m.selection = paneSelection{
 					from: c, to: c, dragging: true,
-					rect:     rect,
-					frameRev: m.threadView.TranscriptRev(),
+					rect:          rect,
+					frameRev:      m.threadView.TranscriptRev(),
+					pendingToggle: tok,
 				}
 			}
 		}
@@ -3348,7 +3433,22 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if fileCmd := m.syncFilePicker(); fileCmd != nil {
 		extra = append(extra, fileCmd)
 	}
-	if hist := m.maybeLoadOlderHistory(); hist != nil {
+	scrollingUp := false
+	scrollDelta := 0
+	if k, ok := msg.(tea.KeyPressMsg); ok {
+		switch {
+		case key.Matches(k, m.cKeys.ScrollUp):
+			scrollingUp = true
+			scrollDelta = -max(1, m.threadView.vp.Height())
+		case key.Matches(k, m.cKeys.ScrollTop):
+			scrollingUp = true
+			scrollDelta = -max(1, m.threadView.vp.Height())
+		case m.threadView.ComposerEmpty() && key.Matches(k, m.cKeys.PrevTurn):
+			scrollingUp = true
+			scrollDelta = -3
+		}
+	}
+	if hist := m.maybeLoadOlderHistory(scrollingUp, scrollDelta); hist != nil {
 		extra = append(extra, hist)
 	}
 	if tCmd := m.ensureFastTick(); tCmd != nil {

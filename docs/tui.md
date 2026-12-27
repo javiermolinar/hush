@@ -55,6 +55,11 @@ sidebar; press `r` on any thread row to rename it inline (`Enter` saves via
 Spawned subagents render as cards in the conversation; click a spawned
 card or press `Alt+F` at an empty prompt to open its live log. Click a merged
 worker card to fold or expand the preview, or click **full report** to open it.
+Click any tool burst, individual tool row, or live `codemode`/`bash` row
+(`writing` or `running`) to expand or fold its code, command, and output inline.
+Use `/detailed` (`Ctrl+X I V`, or **Tool details** in `/config`) to keep tool
+calls and live output always expanded across sessions; `Ctrl+O` (`/details`)
+still toggles both reasoning and tool details for the session.
 
 ### Work views
 

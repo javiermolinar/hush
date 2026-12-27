@@ -14,8 +14,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
+
+var uiPrefsMu sync.Mutex
 
 const (
 	TerminalName   = "terminal"
@@ -27,8 +30,9 @@ const (
 )
 
 type uiPreferences struct {
-	Theme string   `json:"theme,omitempty"`
-	Fills FillMode `json:"fills,omitempty"`
+	Theme         string   `json:"theme,omitempty"`
+	Fills         FillMode `json:"fills,omitempty"`
+	DetailedTools bool     `json:"detailedTools,omitzero"`
 }
 
 type themeFile struct {
@@ -478,6 +482,40 @@ func (s Store) SaveFills(ctx context.Context, mode FillMode) error {
 	}, false, true)
 }
 
+// LoadDetailedTools reads ~/.hush/state/ui.json and returns whether tool
+// details should render expanded by default.
+func (s Store) LoadDetailedTools() (bool, error) {
+	agent, err := s.agent(false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("open ~/.hush: %w", err)
+	}
+	defer agent.Close()
+	prefs, ok, err := readUIPreferences(agent)
+	if err != nil || !ok {
+		return false, err
+	}
+	return prefs.DetailedTools, nil
+}
+
+// SaveDetailedTools persists the detailed tool output preference to
+// ~/.hush/state/ui.json atomically.
+func (s Store) SaveDetailedTools(ctx context.Context, enabled bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	agent, err := s.agent(true)
+	if err != nil {
+		return err
+	}
+	defer agent.Close()
+	return writeUIPreferences(ctx, agent, func(p *uiPreferences) {
+		p.DetailedTools = enabled
+	}, false, false)
+}
+
 func openStateDir(agent *os.Root, create bool) (*os.Root, error) {
 	if create {
 		if err := agent.Mkdir(stateDirName, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
@@ -577,7 +615,12 @@ func removeLegacyRegular(agent *os.Root, name string) {
 }
 
 func writeUIPreferences(ctx context.Context, agent *os.Root, update func(*uiPreferences), setTheme, setFills bool) error {
+	uiPrefsMu.Lock()
+	defer uiPrefsMu.Unlock()
 	var prefs uiPreferences
+	if existing, ok, err := readUIPreferences(agent); err == nil && ok {
+		prefs.DetailedTools = existing.DetailedTools
+	}
 	migratedTheme := setTheme
 	migratedFills := setFills
 	if !setTheme {
@@ -721,4 +764,43 @@ func SaveSelectionIn(dir, themeName string, fills FillMode) error {
 		p.Theme = themeName
 		p.Fills = fills
 	}, true, true)
+}
+
+// ResolveSavedDetailedTools reads ~/.hush/state/ui.json and returns whether
+// detailed tool output mode is saved as enabled.
+func ResolveSavedDetailedTools() bool {
+	store, err := ClientStore()
+	if err != nil {
+		return false
+	}
+	enabled, err := store.LoadDetailedTools()
+	if err != nil {
+		return false
+	}
+	return enabled
+}
+
+// SaveDetailedTools persists the detailed tool output preference to
+// ~/.hush/state/ui.json atomically using rooted opens.
+func SaveDetailedTools(enabled bool) error {
+	store, err := ClientStore()
+	if err != nil {
+		return err
+	}
+	return store.SaveDetailedTools(context.Background(), enabled)
+}
+
+// SaveDetailedToolsIn persists detailed tool output mode under dir/state/ui.json (testable seam).
+func SaveDetailedToolsIn(dir string, enabled bool) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return writeUIPreferences(context.Background(), root, func(p *uiPreferences) {
+		p.DetailedTools = enabled
+	}, false, false)
 }

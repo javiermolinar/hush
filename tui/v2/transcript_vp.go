@@ -48,7 +48,7 @@ type transcriptViewport struct {
 	yOffset       int
 
 	visibleLines       []string
-	visibleToggles     []bool
+	visibleToggles     []transcriptToggle
 	visibleCodeRows    []codeRowHit
 	visibleHasCodeRow  []bool
 	visibleCardToggle  []cardToggle
@@ -146,7 +146,7 @@ func (st *blockIndexState) appendEntries(blocks []transcriptBlock, entries []sdk
 		var spawns []subagentSpawnSpec
 		hideEntry := false
 
-		for _, msg := range e.Messages {
+		for mi, msg := range e.Messages {
 			if msg.Role != "toolResult" {
 				onlyToolResults = false
 			}
@@ -180,10 +180,10 @@ func (st *blockIndexState) appendEntries(blocks []transcriptBlock, entries []sdk
 						blocks = slices.Delete(blocks, st.pendingThoughtIdx, st.pendingThoughtIdx+1)
 					}
 					st.hasPendingThought = false
-				} else {
+				} else if ownedBurst == nil {
 					hideEntry = true
 				}
-				st.curBurst.add(msg, call.args, call.at)
+				st.curBurst.add(baseIdx+offset, mi, msg, call.args, call.at)
 			case "assistant":
 				if msg.StopReason == "aborted" || msg.Error != "" {
 					st.hasPendingThought = false
@@ -251,10 +251,28 @@ type codeRowHit struct {
 	runEnd   int
 }
 
+type toggleKind uint8
+
+const (
+	toggleNone toggleKind = iota
+	toggleThought
+	toggleBurst
+	toggleToolItem
+	toggleLiveTool
+)
+
+type transcriptToggle struct {
+	kind          toggleKind
+	entryID       sdk.ID
+	key           string
+	singleToolKey string // non-empty on a 1-item burst with expandable content
+	expanded      bool
+}
+
 type renderedRow struct {
 	line        string
 	anchor      blockAnchor
-	toggle      bool
+	toggle      transcriptToggle
 	hasCodeRow  bool
 	codeRow     codeRowHit
 	cardToggle  cardToggle
@@ -264,7 +282,7 @@ type renderedRow struct {
 func (v *transcriptViewport) setVisibleRows(rows []renderedRow, width, height int, hasAbove bool) {
 	if cap(v.visibleLines) < height {
 		v.visibleLines = make([]string, height)
-		v.visibleToggles = make([]bool, height)
+		v.visibleToggles = make([]transcriptToggle, height)
 		v.visibleCodeRows = make([]codeRowHit, height)
 		v.visibleHasCodeRow = make([]bool, height)
 		v.visibleCardToggle = make([]cardToggle, height)
@@ -288,7 +306,7 @@ func (v *transcriptViewport) setVisibleRows(rows []renderedRow, width, height in
 			v.visibleCardOpenLog[i] = rows[i].cardOpenLog
 		} else {
 			v.visibleLines[i] = blank
-			v.visibleToggles[i] = false
+			v.visibleToggles[i] = transcriptToggle{}
 			v.visibleCodeRows[i] = codeRowHit{}
 			v.visibleHasCodeRow[i] = false
 			v.visibleCardToggle[i] = cardToggle{}

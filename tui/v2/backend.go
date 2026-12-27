@@ -320,6 +320,12 @@ type ApplyThinkingMsg struct {
 	Default bool
 }
 type ApplyReasoningMsg struct{ Mode sdk.ReasoningMode }
+type ApplyDetailedToolsMsg struct{ Enabled bool }
+type detailedToolsSavedMsg struct {
+	seq     uint64
+	enabled bool
+	err     error
+}
 type OpenDiffFileMsg struct {
 	Revision  string
 	FileIndex int

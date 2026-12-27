@@ -51,7 +51,7 @@ var defaultPaletteActions = []paletteAction{
 	{id: "diff", slash: "/diff", title: "Review git diff", keys: "ctrl+x i d"},
 	{id: "model", slash: "/model", aliases: []string{"/models"}, title: "Select model", keys: "ctrl+l"},
 	{id: "thinking", slash: "/thinking", title: "Select thinking level", keys: "shift+tab"},
-	{id: "config", slash: "/config", aliases: []string{"/settings"}, title: "Settings (model, thinking, reasoning)", keys: "ctrl+x i o"},
+	{id: "config", slash: "/config", aliases: []string{"/settings"}, title: "Settings (model, thinking, reasoning, tools)", keys: "ctrl+x i o"},
 	{id: "theme", slash: "/theme", aliases: []string{"/themes"}, title: "Themes & surface fills", keys: "ctrl+x i h"},
 	{id: "agents", slash: "/agents", aliases: []string{"/subagents"}, title: "Toggle agents rail section", keys: "ctrl+x i g"},
 	{id: "usage", slash: "/usage", title: "Show token usage & spend", keys: "ctrl+x i u"},
@@ -59,6 +59,7 @@ var defaultPaletteActions = []paletteAction{
 	{id: "new", slash: "/new", title: "New thread in focused workspace", keys: "ctrl+n"},
 	{id: "archive", slash: "/archive", title: "Archive or unarchive current thread", keys: "ctrl+x v"},
 	{id: "details", slash: "/details", aliases: []string{"/reasoning"}, title: "Toggle thinking & tool details", keys: "ctrl+o"},
+	{id: "detailed", slash: "/detailed", aliases: []string{"/detail"}, title: "Toggle detailed mode (always expand tools)", keys: "ctrl+x i v"},
 	{id: "copy", slash: "/copy", title: "Copy last assistant answer", keys: "ctrl+x y"},
 	{id: "copy-code", slash: "/copy-code", title: "Copy last code block", keys: "ctrl+x c"},
 	{id: "help", slash: "/help", title: "Show all keyboard shortcuts", keys: "?"},
@@ -167,6 +168,7 @@ type OverlayModel struct {
 	settingsLoading bool
 	settingsErr     string
 	settingsDefault bool // false = Thread scope, true = Default scope
+	detailedTools   bool
 
 	// Diff viewer state
 	diffSummary       *sdk.GitDiffSummary
@@ -902,7 +904,7 @@ func (o OverlayModel) updateThinkingPicker(k tea.KeyPressMsg, _ *Store) (Overlay
 }
 
 func (o OverlayModel) updateSettings(k tea.KeyPressMsg, store *Store) (OverlayModel, tea.Cmd) {
-	// Rows: 0 = Model, 1 = Thinking, 2 = Reasoning display
+	// Rows: 0 = Model, 1 = Thinking, 2 = Reasoning display, 3 = Tool details
 	switch k.String() {
 	case "esc":
 		return o, func() tea.Msg { return CloseOverlayMsg{} }
@@ -915,7 +917,7 @@ func (o OverlayModel) updateSettings(k tea.KeyPressMsg, store *Store) (OverlayMo
 		}
 		return o, nil
 	case "down":
-		if o.cursor < 2 {
+		if o.cursor < 3 {
 			o.cursor++
 		}
 		return o, nil
@@ -938,6 +940,10 @@ func (o OverlayModel) updateSettings(k tea.KeyPressMsg, store *Store) (OverlayMo
 			}
 			return o, func() tea.Msg { return ApplyReasoningMsg{Mode: next} }
 		}
+		if o.cursor == 3 {
+			next := !o.detailedTools
+			return o, func() tea.Msg { return ApplyDetailedToolsMsg{Enabled: next} }
+		}
 	case "left", "right":
 		delta := 1
 		if k.String() == "left" {
@@ -955,6 +961,10 @@ func (o OverlayModel) updateSettings(k tea.KeyPressMsg, store *Store) (OverlayMo
 				next = sdk.ReasoningFolded
 			}
 			return o, func() tea.Msg { return ApplyReasoningMsg{Mode: next} }
+		}
+		if o.cursor == 3 {
+			next := !o.detailedTools
+			return o, func() tea.Msg { return ApplyDetailedToolsMsg{Enabled: next} }
 		}
 	}
 	return o, nil
@@ -1294,10 +1304,15 @@ func (o *OverlayModel) ViewLines(store *Store, pal *theme.Palette, width, height
 		if o.settings != nil && o.settings.Reasoning == sdk.ReasoningExpanded {
 			reasonVal = "expanded"
 		}
+		toolsVal := "folded"
+		if o.detailedTools {
+			toolsVal = "expanded"
+		}
 		rows := [][2]string{
 			{"Model", modelVal},
 			{"Thinking", thinkVal},
 			{"Reasoning display", reasonVal},
+			{"Tool details", toolsVal},
 		}
 		body = o.renderListBody(len(rows), max(1, bodyH), innerW, pal, func(i int) (string, string) {
 			return rows[i][0], pal.Ink(theme.RoleAccent, rows[i][1])

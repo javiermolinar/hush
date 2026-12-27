@@ -45,6 +45,7 @@ func (m *Model) leaderChoices(prefix string) []leaderChoice {
 			{key: "g", desc: "agents", action: "agents"},
 			{key: "u", desc: "usage", action: "usage"},
 			{key: "t", desc: "trust", action: "trust"},
+			{key: "v", desc: "detailed", action: "detailed"},
 		}
 		if m.providerLoginAvailable() {
 			choices = append(choices, leaderChoice{key: "l", desc: "login", action: "login"})

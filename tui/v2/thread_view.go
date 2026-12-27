@@ -25,6 +25,10 @@ import (
 const stopConfirmSpan = 2 * time.Second
 
 type entryCacheKey struct{ threadID, entryID sdk.ID }
+type toolStateKey struct {
+	threadID sdk.ID
+	key      string
+}
 
 // Keep one rendering per entry. Width, theme and detail mode apply to the
 // whole cache; these inputs can change independently for a single entry.
@@ -44,17 +48,19 @@ type hitRegion struct {
 }
 
 type cacheEnvKey struct {
-	width         int
-	themeRev      uint64
-	showReasoning bool
-	hideImages    bool
-	canRunInPane  bool
+	width          int
+	themeRev       uint64
+	showReasoning  bool
+	sessionDetails bool
+	detailedTools  bool
+	hideImages     bool
+	canRunInPane   bool
 }
 
 type cachedEntry struct {
 	lines         []string
-	toggleRelYs   []int              // offsets inside lines that are burst/thought toggle headers
-	codeRowYs     map[int]codeRowHit // offsets inside lines that are code-block header rules
+	toggleYs      map[int]transcriptToggle // offsets inside lines that toggle bursts, tools, or thoughts
+	codeRowYs     map[int]codeRowHit       // offsets inside lines that are code-block header rules
 	inputs        entryRenderInputs
 	cardToggleYs  map[int]cardToggle // offsets inside lines that toggle a subagent card
 	cardOpenLogYs map[int]sdk.ID     // offsets inside lines that open a subagent's full report
@@ -109,6 +115,7 @@ type statusCacheKey struct {
 	archived       bool
 	stagedSig      string
 	showReasoning  bool
+	detailedTools  bool
 	queuedCount    int
 	model          string
 	ctxKnown       bool
@@ -139,6 +146,9 @@ type mainPaneCacheKey struct {
 	imagesRev         uint64
 	cwd               string
 	showReasoning     bool
+	sessionDetails    bool
+	detailedTools     bool
+	toolStateRev      uint64
 	hideImages        bool
 	canRunInPane      bool
 	composerRev       uint64
@@ -235,6 +245,14 @@ type ThreadViewModel struct {
 	loginEnabled           bool
 	archiveDock            bool // suppress slash completions under the archive sheet
 	showReasoning          bool
+	sessionDetails         bool
+	detailedTools          bool
+	toolStateRev           uint64
+	pendingHistoryScroll   int
+	pinExpandedEntry       sdk.ID
+	burstExpanded          map[entryCacheKey]bool
+	thoughtExpanded        map[entryCacheKey]bool
+	toolExpanded           map[toolStateKey]bool
 	hideImages             bool
 	canRunInPane           bool
 	disableSpinner         bool
@@ -370,11 +388,95 @@ func (tv *ThreadViewModel) SyncTheme(pal *theme.Palette) {
 func (tv *ThreadViewModel) SetShowReasoning(v bool) {
 	if tv.showReasoning != v {
 		tv.showReasoning = v
+		clear(tv.burstExpanded)
+		clear(tv.thoughtExpanded)
+		clear(tv.toolExpanded)
+		tv.toolStateRev++
 		tv.lastRenderedSig = ""
+		tv.mainCacheValid = false
 	}
 }
 
 func (tv *ThreadViewModel) ShowReasoning() bool { return tv.showReasoning }
+
+// SetSessionDetails toggles the session-wide Ctrl+O /details mode (expanding
+// both reasoning and tool details without changing saved preferences).
+func (tv *ThreadViewModel) SetSessionDetails(v bool) {
+	if tv.showReasoning != v || tv.sessionDetails != v {
+		tv.showReasoning = v
+		tv.sessionDetails = v
+		clear(tv.burstExpanded)
+		clear(tv.thoughtExpanded)
+		clear(tv.toolExpanded)
+		tv.toolStateRev++
+		tv.lastRenderedSig = ""
+		tv.mainCacheValid = false
+	}
+}
+
+func (tv *ThreadViewModel) SetDetailedTools(v bool) {
+	if tv.detailedTools != v {
+		tv.detailedTools = v
+		clear(tv.burstExpanded)
+		clear(tv.toolExpanded)
+		tv.toolStateRev++
+		tv.lastRenderedSig = ""
+		tv.mainCacheValid = false
+	}
+}
+
+func (tv *ThreadViewModel) DetailedTools() bool { return tv.detailedTools }
+
+func (tv *ThreadViewModel) isBurstExpanded(threadID sdk.ID, b *collapsedBurst) bool {
+	if b == nil {
+		return false
+	}
+	if v, ok := tv.burstExpanded[entryCacheKey{threadID: threadID, entryID: b.ownerID}]; ok {
+		return v
+	}
+	if tv.detailedTools || tv.showReasoning || tv.sessionDetails {
+		return true
+	}
+	if len(tv.toolExpanded) > 0 {
+		for i, it := range b.items {
+			if tv.toolExpanded[toolStateKey{threadID: threadID, key: toolToggleKey(it.callID, b.ownerID, i)}] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (tv *ThreadViewModel) isToolExpanded(threadID sdk.ID, key string) bool {
+	if v, ok := tv.toolExpanded[toolStateKey{threadID: threadID, key: key}]; ok {
+		return v
+	}
+	return tv.detailedTools || tv.sessionDetails
+}
+
+func (tv *ThreadViewModel) isThoughtExpanded(threadID, entryID sdk.ID) bool {
+	if v, ok := tv.thoughtExpanded[entryCacheKey{threadID: threadID, entryID: entryID}]; ok {
+		return v
+	}
+	return tv.showReasoning
+}
+
+func (tv *ThreadViewModel) QueueHistoryScroll(delta int) {
+	if delta < 0 {
+		tv.pendingHistoryScroll = delta
+	}
+}
+
+func (tv *ThreadViewModel) ApplyPendingHistoryScroll() {
+	if tv.pendingHistoryScroll != 0 {
+		if !tv.vp.atBottom {
+			tv.vp.pendingScroll += tv.pendingHistoryScroll
+			tv.pendingHistoryScroll = 0
+		}
+		tv.lastRenderedSig = ""
+		tv.mainCacheValid = false
+	}
+}
 
 func (tv *ThreadViewModel) SetHideImages(v bool) {
 	if tv.hideImages != v {
@@ -1100,17 +1202,17 @@ func (tv *ThreadViewModel) SyncTranscript(store *Store, pal *theme.Palette, now 
 	}
 
 	entries := store.Entries()
-	sig := transcriptSignature(store, len(entries), tv.width, tv.vpHeight, pal.Revision, tv.showReasoning, tv.canRunInPane, &tv.vp, now)
+	sig := tv.transcriptSignature(store, len(entries), tv.width, tv.vpHeight, pal.Revision, &tv.vp, now)
 	if sig == tv.lastRenderedSig {
 		return
 	}
-	tv.lastRenderedSig = sig
 
 	tv.renderVisibleTranscript(store, entries, pal, now)
+	tv.lastRenderedSig = tv.transcriptSignature(store, len(entries), tv.width, tv.vpHeight, pal.Revision, &tv.vp, now)
 	tv.transcriptRev++
 }
 
-func transcriptSignature(store *Store, entryCount, width, vpHeight int, themeRev uint64, showReasoning, canRunInPane bool, vp *transcriptViewport, now time.Time) string {
+func (tv *ThreadViewModel) transcriptSignature(store *Store, entryCount, width, vpHeight int, themeRev uint64, vp *transcriptViewport, now time.Time) string {
 	var b strings.Builder
 	b.WriteString(string(store.ActiveThreadID))
 	b.WriteByte('|')
@@ -1155,10 +1257,20 @@ func transcriptSignature(store *Store, entryCount, width, vpHeight int, themeRev
 			}
 		}
 	}
-	if showReasoning {
+	if tv.showReasoning {
 		b.WriteString("|r1")
 	}
-	if canRunInPane {
+	if tv.sessionDetails {
+		b.WriteString("|sd1")
+	}
+	if tv.detailedTools {
+		b.WriteString("|d1")
+	}
+	if tv.toolStateRev > 0 {
+		b.WriteString("|tr:")
+		b.WriteString(strconv.FormatUint(tv.toolStateRev, 10))
+	}
+	if tv.canRunInPane {
 		b.WriteString("|run1")
 	}
 	if store.ImagesRev > 0 {
@@ -1170,23 +1282,49 @@ func transcriptSignature(store *Store, entryCount, width, vpHeight int, themeRev
 		b.WriteString(cwd)
 	}
 	if store.ActiveState != nil {
+		tid := store.ActiveThreadID
 		if st := store.ActiveState.Streaming; st != nil {
 			b.WriteString("|s:")
 			b.WriteString(strconv.FormatUint(st.Attempt, 10))
-			for _, blk := range st.Blocks {
+			for i, blk := range st.Blocks {
 				b.WriteByte(':')
 				b.WriteString(blk.Type)
 				b.WriteByte('=')
 				b.WriteString(strconv.Itoa(len(blk.Text)))
+				if blk.Type == "toolCall" {
+					key := toolToggleKey(blk.ID, "stream", i)
+					if tv.isToolExpanded(tid, key) {
+						b.WriteByte(',')
+						b.WriteString(strconv.Itoa(len(blk.Arguments)))
+						if n := len(blk.Arguments); n > 0 {
+							b.WriteByte(':')
+							b.Write(blk.Arguments[max(0, n-16):])
+						}
+					} else {
+						// Folded live tool rows only show a short preview prefix.
+						prefixLen := min(len(blk.Arguments), 160)
+						b.WriteByte(',')
+						b.WriteString(strconv.Itoa(prefixLen))
+					}
+				}
 				b.WriteString(blk.Name)
 			}
 		}
 		if len(store.ActiveState.Tools) > 0 {
 			b.WriteString("|t:")
-			for _, tl := range store.ActiveState.Tools {
+			for i, tl := range store.ActiveState.Tools {
 				b.WriteString(tl.CallID)
 				b.WriteByte('=')
 				b.WriteString(tl.Status)
+				if tl.Output != nil && tv.isToolExpanded(tid, toolToggleKey(tl.CallID, "tool", i)) {
+					out := *tl.Output
+					b.WriteByte(',')
+					b.WriteString(strconv.Itoa(len(out)))
+					if n := len(out); n > 0 {
+						b.WriteByte(':')
+						b.WriteString(out[max(0, n-16):])
+					}
+				}
 			}
 		}
 		if store.ActiveState.Failure != nil {
@@ -1200,54 +1338,49 @@ func transcriptSignature(store *Store, entryCount, width, vpHeight int, themeRev
 }
 
 type burstToolItem struct {
-	name    string
-	rawArgs string
-	failed  bool
+	callID    string
+	name      string
+	rawArgs   string
+	entryIdx  int
+	msgIdx    int
+	hasResult bool
+	failed    bool
 }
 
 type collapsedBurst struct {
-	ownerID  sdk.ID
-	reads    int
-	edits    map[string]struct{}
-	commands int
-	other    int
-	failures int
-	startMS  uint64
-	endMS    uint64
-	count    int
-	items    []burstToolItem
+	ownerID   sdk.ID
+	reads     int
+	edits     map[string]struct{}
+	commands  int
+	codemodes int
+	other     int
+	failures  int
+	startMS   uint64
+	endMS     uint64
+	count     int
+	items     []burstToolItem
 }
 
-func extractToolTarget(name, rawArgs string) string {
-	if rawArgs == "" {
-		return ""
-	}
-	var args map[string]any
-	if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
-		return ""
-	}
-	for _, k := range []string{"path", "command", "query", "planId", "threadId", "prompt"} {
-		if s, ok := args[k].(string); ok && strings.TrimSpace(s) != "" {
-			return text.OneLine(strings.TrimSpace(s))
-		}
-	}
-	return ""
-}
-
-func (b *collapsedBurst) add(msg sdk.Message, callArgs string, callAt uint64) {
+func (b *collapsedBurst) add(entryIdx, msgIdx int, msg sdk.Message, callArgs string, callAt uint64) {
 	b.count++
 	failed := msg.IsError != nil && *msg.IsError
 	if failed {
 		b.failures++
 	}
 	b.items = append(b.items, burstToolItem{
-		name:    msg.Name,
-		rawArgs: callArgs,
-		failed:  failed,
+		callID:    msg.CallID,
+		name:      msg.Name,
+		rawArgs:   callArgs,
+		entryIdx:  entryIdx,
+		msgIdx:    msgIdx,
+		hasResult: messageHasText(msg),
+		failed:    failed,
 	})
 	switch msg.Name {
 	case "bash":
 		b.commands++
+	case "codemode":
+		b.codemodes++
 	case "read", "thread_read", "hush_plan_read_file":
 		b.reads++
 	case "edit", "write":
@@ -1277,7 +1410,7 @@ func (b *collapsedBurst) add(msg sdk.Message, callArgs string, callAt uint64) {
 	}
 }
 
-func (b *collapsedBurst) renderLines(pal *theme.Palette, bodyWidth int, expanded bool) []string {
+func (b *collapsedBurst) summaryHeader(pal *theme.Palette, bodyWidth int, expanded bool) string {
 	var parts []string
 	if len(b.edits) == 1 {
 		parts = append(parts, "edited 1 file")
@@ -1291,6 +1424,11 @@ func (b *collapsedBurst) renderLines(pal *theme.Palette, bodyWidth int, expanded
 		parts = append(parts, "ran 1 cmd")
 	} else if b.commands > 1 {
 		parts = append(parts, fmt.Sprintf("ran %d cmds", b.commands))
+	}
+	if b.codemodes == 1 {
+		parts = append(parts, "1 codemode")
+	} else if b.codemodes > 1 {
+		parts = append(parts, fmt.Sprintf("%d codemode", b.codemodes))
 	}
 	if b.other == 1 {
 		parts = append(parts, "1 tool")
@@ -1309,6 +1447,21 @@ func (b *collapsedBurst) renderLines(pal *theme.Palette, bodyWidth int, expanded
 		arrow = "▾ "
 	}
 	left := pal.Ink(theme.RoleSecondary, arrow+strings.Join(parts, " · "))
+	if !expanded && len(b.items) == 1 && (b.items[0].name == "codemode" || b.items[0].name == "bash") {
+		if target := extractToolTarget(b.items[0].name, b.items[0].rawArgs); target != "" {
+			leftW := text.Width(left)
+			reserve := 10
+			if b.failures > 0 {
+				reserve += 12
+			}
+			if b.startMS > 0 && b.endMS > b.startMS {
+				reserve += 10
+			}
+			if avail := bodyWidth - leftW - reserve; avail >= 10 {
+				left += pal.Ink(theme.RoleQuiet, " · "+text.Truncate(target, avail))
+			}
+		}
+	}
 	if b.failures > 0 {
 		left += pal.Ink(theme.RoleQuiet, " · ") + pal.Ink(theme.RoleError, fmt.Sprintf("%d failed", b.failures))
 	}
@@ -1319,22 +1472,70 @@ func (b *collapsedBurst) renderLines(pal *theme.Palette, bodyWidth int, expanded
 	if b.startMS > 0 {
 		stamp = pal.Ink(theme.RoleQuiet, time.UnixMilli(int64(b.startMS)).Local().Format("15:04"))
 	}
-	out := []string{joinLeftRight(left, stamp, bodyWidth)}
-	if expanded {
-		for _, it := range b.items {
-			line := "→ " + text.OneLine(it.name)
-			if target := extractToolTarget(it.name, it.rawArgs); target != "" {
-				line += " " + target
-			}
-			line = text.Truncate(line, max(8, bodyWidth-2))
-			if it.failed {
-				out = append(out, "  "+pal.Ink(theme.RoleError, line+" · failed"))
+	return joinLeftRight(left, stamp, bodyWidth)
+}
+
+func (b *collapsedBurst) renderLines(pal *theme.Palette, bodyWidth int, expanded bool) []string {
+	lines, _ := b.renderDetailedLines(nil, markdown.Renderer{Palette: pal}, pal, bodyWidth, expanded, nil)
+	return lines
+}
+
+func (b *collapsedBurst) renderDetailedLines(entries []sdk.Entry, md markdown.Renderer, pal *theme.Palette, bodyWidth int, expanded bool, itemExpanded func(string) bool) ([]string, map[int]transcriptToggle) {
+	toggles := make(map[int]transcriptToggle)
+	headerToggle := transcriptToggle{kind: toggleBurst, entryID: b.ownerID, expanded: expanded}
+	if len(b.items) == 1 && hasExpandableToolContent(b.items[0].name, b.items[0].rawArgs, b.items[0].hasResult) {
+		headerToggle.singleToolKey = toolToggleKey(b.items[0].callID, b.ownerID, 0)
+	}
+	toggles[0] = headerToggle
+	out := []string{b.summaryHeader(pal, bodyWidth, expanded)}
+	if !expanded {
+		return out, toggles
+	}
+	for i, it := range b.items {
+		key := toolToggleKey(it.callID, b.ownerID, i)
+		expandable := hasExpandableToolContent(it.name, it.rawArgs, it.hasResult)
+		itemOpen := expandable && itemExpanded != nil && itemExpanded(key)
+		line := "→ " + text.OneLine(it.name)
+		if target := extractToolTarget(it.name, it.rawArgs); target != "" {
+			line += " " + target
+		}
+		suffix := ""
+		if it.failed {
+			suffix = " · failed"
+		}
+		indicator := ""
+		if expandable {
+			if itemOpen {
+				indicator = " ▾"
 			} else {
-				out = append(out, "  "+pal.Ink(theme.RoleSecondary, line))
+				indicator = " ▸"
+			}
+		}
+		maxLineW := max(8, bodyWidth-2-text.Width(suffix)-text.Width(indicator))
+		line = text.Truncate(line, maxLineW)
+		var rendered string
+		if it.failed {
+			rendered = "  " + pal.Ink(theme.RoleError, line+suffix)
+		} else {
+			rendered = "  " + pal.Ink(theme.RoleSecondary, line)
+		}
+		if indicator != "" {
+			rendered += pal.Ink(theme.RoleQuiet, indicator)
+			toggles[len(out)] = transcriptToggle{kind: toggleToolItem, entryID: b.ownerID, key: key, expanded: itemOpen}
+		}
+		out = append(out, rendered)
+		if itemOpen {
+			resultText := ""
+			if it.hasResult && it.entryIdx >= 0 && it.entryIdx < len(entries) && it.msgIdx >= 0 && it.msgIdx < len(entries[it.entryIdx].Messages) {
+				resultText = extractToolResultText(entries[it.entryIdx].Messages[it.msgIdx])
+			}
+			detailLines := renderToolDetailLines(md, pal, max(10, bodyWidth-2), it.name, it.rawArgs, resultText, it.failed, false)
+			for _, dl := range detailLines {
+				out = append(out, "  "+dl)
 			}
 		}
 	}
-	return out
+	return out, toggles
 }
 
 func entryHasImage(e sdk.Entry) bool {
@@ -1353,11 +1554,13 @@ func (tv *ThreadViewModel) renderVisibleTranscript(store *Store, entries []sdk.E
 	bodyW := max(10, tv.width-3) // 2-cell left margin + 1 right margin
 	cwd := store.ActiveThreadCWD()
 	env := cacheEnvKey{
-		width:         bodyW,
-		themeRev:      pal.Revision,
-		showReasoning: tv.showReasoning,
-		hideImages:    tv.hideImages,
-		canRunInPane:  tv.canRunInPane,
+		width:          bodyW,
+		themeRev:       pal.Revision,
+		showReasoning:  tv.showReasoning,
+		sessionDetails: tv.sessionDetails,
+		detailedTools:  tv.detailedTools,
+		hideImages:     tv.hideImages,
+		canRunInPane:   tv.canRunInPane,
 	}
 	if tv.lastCacheEnv != env {
 		// Evict stale entries whenever width, theme, details, image mode, or pane run state changes.
@@ -1422,8 +1625,41 @@ func (tv *ThreadViewModel) renderVisibleTranscript(store *Store, entries []sdk.E
 			// Append-only growth: scan only the newly committed entries.
 			tv.blocks = tv.blockState.appendEntries(tv.blocks, entries[tv.lastBlockKey.entryCount:], tv.lastBlockKey.entryCount, tv.showReasoning)
 		} else {
+			wasLiveAnchor := !tv.vp.atBottom && tv.vp.anchor.block >= len(tv.blocks)
+			prevAnchorEntry := sdk.ID("")
+			if !tv.vp.atBottom && tv.vp.anchor.block >= 0 && tv.vp.anchor.block < len(tv.blocks) {
+				prevAnchorEntry = tv.blocks[tv.vp.anchor.block].entryID
+			}
 			tv.blockState = blockIndexState{}
 			tv.blocks = tv.blockState.appendEntries(tv.blocks[:0], entries, 0, tv.showReasoning)
+			if wasLiveAnchor {
+				tv.vp.atBottom = true
+				tv.atBottom = true
+				tv.vp.pendingScroll = 0
+			} else if prevAnchorEntry.Valid() {
+				matched := false
+				fallback := -1
+				for i, tb := range tv.blocks {
+					if tb.entryID == prevAnchorEntry {
+						tv.vp.anchor.block = i
+						matched = true
+						break
+					}
+					if fallback < 0 && cmpIDAsc(tb.entryID, prevAnchorEntry) > 0 {
+						fallback = i
+					}
+				}
+				if !matched {
+					if fallback >= 0 {
+						tv.vp.anchor = blockAnchor{block: fallback, row: 0}
+					} else if len(tv.blocks) > 0 {
+						tv.vp.anchor = blockAnchor{block: len(tv.blocks) - 1, row: 0}
+					} else {
+						tv.vp.atBottom = true
+						tv.atBottom = true
+					}
+				}
+			}
 		}
 		tv.lastBlockKey = bKey
 	}
@@ -1439,8 +1675,8 @@ func (tv *ThreadViewModel) renderVisibleTranscript(store *Store, entries []sdk.E
 		}
 		liveMD := md
 		liveMD.CanRun = false
-		if liveRows := tv.renderLiveTail(store.ActiveState, lastEntryAborted(entries), stoppedAtMS, liveMD, pal, bodyW); len(liveRows) > 0 {
-			liveEntry = cachedEntry{lines: liveRows}
+		if liveRows, liveToggles := tv.renderLiveTail(store.ActiveThreadID, store.ActiveState, entries, lastEntryAborted(entries), stoppedAtMS, liveMD, pal, bodyW); len(liveRows) > 0 {
+			liveEntry = cachedEntry{lines: liveRows, toggleYs: liveToggles}
 		}
 	} else {
 		tv.liveProseStream = markdown.Stream{}
@@ -1482,7 +1718,8 @@ func (tv *ThreadViewModel) renderVisibleTranscript(store *Store, entries []sdk.E
 		case hasSpawns && tb.burst == nil && entryOnlyToolResults(entries[tb.entryIdx]):
 			ce = renderSubagentSpawnEntry(store, tb.spawns, pal, bodyW, tv.width)
 		default:
-			ce = renderEntry(store, entries[tb.entryIdx], tb.burst, tb.spawns, md, pal, bodyW, tv.width, tv.showReasoning, tv.hideImages)
+			tid := store.ActiveThreadID
+			ce = renderEntry(store, entries, entries[tb.entryIdx], tb.burst, tb.spawns, md, pal, bodyW, tv.width, tv.isThoughtExpanded(tid, tb.entryID), tv.isBurstExpanded(tid, tb.burst), func(k string) bool { return tv.isToolExpanded(tid, k) }, tv.hideImages)
 		}
 		ce.inputs = inputs
 		tv.cache[ck] = ce
@@ -1499,8 +1736,10 @@ func (tv *ThreadViewModel) renderVisibleTranscript(store *Store, entries []sdk.E
 			line:   line,
 			anchor: blockAnchor{block: idx, row: relY},
 		}
-		if len(ce.toggleRelYs) > 0 && slices.Contains(ce.toggleRelYs, relY) {
-			r.toggle = true
+		if len(ce.toggleYs) > 0 {
+			if tok, ok := ce.toggleYs[relY]; ok {
+				r.toggle = tok
+			}
 		}
 		if len(ce.codeRowYs) > 0 {
 			if hit, ok := ce.codeRowYs[relY]; ok {
@@ -1551,6 +1790,50 @@ func (tv *ThreadViewModel) renderVisibleTranscript(store *Store, entries []sdk.E
 		slices.Reverse(rev)
 		return rev, hasAbove
 	}
+
+	if tv.vp.atBottom {
+		rows, hasAbove := collectTail()
+		if pin := tv.pinExpandedEntry; pin.Valid() {
+			tv.pinExpandedEntry = ""
+			pinBlock := -1
+			for i, tb := range tv.blocks {
+				if tb.entryID == pin {
+					pinBlock = i
+					break
+				}
+			}
+			if pinBlock >= 0 && len(rows) > 0 {
+				headerVisible := false
+				for _, r := range rows {
+					if r.anchor.block == pinBlock && r.anchor.row == 0 {
+						headerVisible = true
+						break
+					}
+				}
+				if !headerVisible {
+					tv.vp.atBottom = false
+					tv.atBottom = false
+					tv.vp.anchor = blockAnchor{block: pinBlock, row: 0}
+					tv.vp.pendingScroll = 0
+					goto renderAnchored
+				}
+			}
+		}
+		if tv.pendingHistoryScroll < 0 && hasAbove && len(rows) > 0 {
+			tv.vp.atBottom = false
+			tv.atBottom = false
+			tv.vp.anchor = rows[0].anchor
+			tv.vp.pendingScroll += tv.pendingHistoryScroll
+			tv.pendingHistoryScroll = 0
+		} else {
+			tv.pendingHistoryScroll = 0
+			tv.atBottom = true
+			tv.vp.setVisibleRows(rows, tv.width, vpH, hasAbove)
+			tv.evictOffscreenCache(store.ActiveThreadID, rows)
+			return
+		}
+	}
+renderAnchored:
 
 	// Resolve any pending scroll delta lazily across blocks.
 	if !tv.vp.atBottom && tv.vp.pendingScroll != 0 {
@@ -1837,13 +2120,23 @@ func entryOnlyToolResults(e sdk.Entry) bool {
 	return true
 }
 
-func renderEntry(store *Store, e sdk.Entry, burst *collapsedBurst, spawns []subagentSpawnSpec, md markdown.Renderer, pal *theme.Palette, bodyW, paneW int, showReasoning bool, hideImages bool) cachedEntry {
+func renderEntry(store *Store, entries []sdk.Entry, e sdk.Entry, burst *collapsedBurst, spawns []subagentSpawnSpec, md markdown.Renderer, pal *theme.Palette, bodyW, paneW int, showThought, burstOpen bool, itemOpen func(string) bool, hideImages bool) cachedEntry {
 	var out []string
-	var toggles []int
+	var toggles map[int]transcriptToggle
+	addToggle := func(relY int, tok transcriptToggle) {
+		if toggles == nil {
+			toggles = make(map[int]transcriptToggle)
+		}
+		toggles[relY] = tok
+	}
 	var codeHits map[int]codeRowHit
 	if burst != nil {
-		toggles = append(toggles, len(out))
-		for _, line := range burst.renderLines(pal, bodyW, showReasoning) {
+		base := len(out)
+		lines, burstToggles := burst.renderDetailedLines(entries, md, pal, bodyW, burstOpen, itemOpen)
+		for relY, tok := range burstToggles {
+			addToggle(base+relY, tok)
+		}
+		for _, line := range lines {
 			out = append(out, "  "+line)
 		}
 	}
@@ -1896,8 +2189,8 @@ func renderEntry(store *Store, e sdk.Entry, burst *collapsedBurst, spawns []suba
 				}
 			}
 			if len(thoughtParts) > 0 {
-				if showReasoning {
-					toggles = append(toggles, len(out))
+				if showThought {
+					addToggle(len(out), transcriptToggle{kind: toggleThought, entryID: e.ID, expanded: true})
 					out = append(out, "  "+pal.Ink(theme.RoleQuiet, "▾ Thought"))
 					thoughtW := max(6, bodyW-4) // account for 4-space indent so lines never overflow horizontally
 					rendered := md.Render(strings.Join(thoughtParts, "\n\n"), thoughtW, true)
@@ -1905,11 +2198,10 @@ func renderEntry(store *Store, e sdk.Entry, burst *collapsedBurst, spawns []suba
 						out = append(out, "    "+pal.Ink(theme.RoleQuiet, text.Cut(line, thoughtW)))
 					}
 				} else if len(textParts) == 0 {
-					toggles = append(toggles, len(out))
+					addToggle(len(out), transcriptToggle{kind: toggleThought, entryID: e.ID, expanded: false})
 					out = append(out, "  "+pal.Ink(theme.RoleQuiet, "▸ Thought"))
 				}
-			} else if redactedThoughts > 0 && showReasoning {
-				toggles = append(toggles, len(out))
+			} else if redactedThoughts > 0 && showThought {
 				out = append(out, "  "+pal.Ink(theme.RoleQuiet, "▸ Thought (redacted)"))
 			}
 			if len(textParts) > 0 {
@@ -1953,7 +2245,7 @@ func renderEntry(store *Store, e sdk.Entry, burst *collapsedBurst, spawns []suba
 	for i, line := range out {
 		out[i] = text.Fit(line, paneW)
 	}
-	ce := cachedEntry{lines: out, toggleRelYs: toggles, codeRowYs: codeHits}
+	ce := cachedEntry{lines: out, toggleYs: toggles, codeRowYs: codeHits}
 	if len(spawns) > 0 {
 		appendSubagentSpawnCards(&ce, store, spawns, pal, bodyW, paneW)
 	}
@@ -2012,11 +2304,86 @@ func LastCodeBlock(store *Store) string {
 	return last
 }
 
-func (tv *ThreadViewModel) renderLiveTail(st *sdk.State, alreadyAborted bool, stoppedAtMS uint64, md markdown.Renderer, pal *theme.Palette, bodyW int) []string {
+func (tv *ThreadViewModel) lookupToolCallArgs(callID, name string, st *sdk.State, entries []sdk.Entry) string {
+	if callID != "" && tv.blockState.pending != nil {
+		if p, ok := tv.blockState.pending[callID]; ok && p.args != "" {
+			return p.args
+		}
+	}
+	if st != nil && st.Streaming != nil {
+		for _, blk := range st.Streaming.Blocks {
+			if blk.Type == "toolCall" && ((callID != "" && blk.ID == callID) || (callID == "" && blk.Name == name)) {
+				return string(blk.Arguments)
+			}
+		}
+	}
+	for i := len(entries) - 1; i >= 0 && i >= len(entries)-8; i-- {
+		for _, msg := range entries[i].Messages {
+			for _, blk := range msg.Blocks {
+				if blk.Type != "toolCall" || blk.Name != name {
+					continue
+				}
+				if callID == "" || blk.ID == callID {
+					return string(blk.Arguments)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (tv *ThreadViewModel) renderLiveTail(threadID sdk.ID, st *sdk.State, entries []sdk.Entry, alreadyAborted bool, stoppedAtMS uint64, md markdown.Renderer, pal *theme.Palette, bodyW int) ([]string, map[int]transcriptToggle) {
 	var out []string
+	var toggles map[int]transcriptToggle
+	addToggle := func(relY int, tok transcriptToggle) {
+		if toggles == nil {
+			toggles = make(map[int]transcriptToggle)
+		}
+		toggles[relY] = tok
+	}
+
+	var activeToolIDs map[string]bool
+	for _, tl := range st.Tools {
+		if (tl.Status == "running" || tl.Status == "pending") && tl.CallID != "" {
+			if activeToolIDs == nil {
+				activeToolIDs = make(map[string]bool, len(st.Tools))
+			}
+			activeToolIDs[tl.CallID] = true
+		}
+	}
+
+	renderLiveTool := func(key, name, status, rawArgs, output string) {
+		expanded := tv.isToolExpanded(threadID, key)
+		arrow := "▸ "
+		if expanded {
+			arrow = "▾ "
+		}
+		header := arrow + text.OneLine(name)
+		if !expanded {
+			if target := extractToolTarget(name, rawArgs); target != "" {
+				header += " " + target
+			}
+		}
+		suffix := " · " + status
+		maxHeaderW := max(8, bodyW-text.Width(suffix))
+		header = text.Truncate(header, maxHeaderW) + suffix
+		addToggle(len(out), transcriptToggle{kind: toggleLiveTool, key: key, expanded: expanded})
+		out = append(out, "  "+pal.Ink(theme.RoleLive, header))
+		if expanded {
+			detailLines := renderToolDetailLines(md, pal, bodyW, name, rawArgs, output, false, true)
+			for _, dl := range detailLines {
+				out = append(out, "  "+dl)
+			}
+		}
+	}
+
 	if st.Streaming != nil {
 		var thinking, prose []string
-		for _, blk := range st.Streaming.Blocks {
+		var streamTools []struct {
+			idx int
+			blk sdk.Block
+		}
+		for i, blk := range st.Streaming.Blocks {
 			switch blk.Type {
 			case "thinking":
 				if strings.TrimSpace(blk.Text) != "" {
@@ -2025,6 +2392,13 @@ func (tv *ThreadViewModel) renderLiveTail(st *sdk.State, alreadyAborted bool, st
 			case "text":
 				if strings.TrimSpace(blk.Text) != "" {
 					prose = append(prose, blk.Text)
+				}
+			case "toolCall":
+				if blk.ID == "" || !activeToolIDs[blk.ID] {
+					streamTools = append(streamTools, struct {
+						idx int
+						blk sdk.Block
+					}{idx: i, blk: blk})
 				}
 			}
 		}
@@ -2035,7 +2409,7 @@ func (tv *ThreadViewModel) renderLiveTail(st *sdk.State, alreadyAborted bool, st
 				for _, line := range tv.liveThinkStream.Render(md, strings.Join(thinking, "\n\n"), thoughtW, true) {
 					out = append(out, "    "+pal.Ink(theme.RoleQuiet, text.Cut(line, thoughtW)))
 				}
-			} else if len(prose) == 0 {
+			} else if len(prose) == 0 && len(streamTools) == 0 {
 				preview := text.Truncate(markdown.PlainSummary(thinking[len(thinking)-1]), max(4, bodyW-12))
 				out = append(out, mainContentPad+pal.Ink(theme.RoleQuiet, "▸ Thinking: "+preview))
 			}
@@ -2050,13 +2424,23 @@ func (tv *ThreadViewModel) renderLiveTail(st *sdk.State, alreadyAborted bool, st
 		} else {
 			tv.liveProseStream = markdown.Stream{}
 		}
+		for _, item := range streamTools {
+			key := toolToggleKey(item.blk.ID, "stream", item.idx)
+			renderLiveTool(key, item.blk.Name, "writing", string(item.blk.Arguments), "")
+		}
 	} else {
 		tv.liveProseStream = markdown.Stream{}
 		tv.liveThinkStream = markdown.Stream{}
 	}
-	for _, tl := range st.Tools {
+	for i, tl := range st.Tools {
 		if tl.Status == "running" || tl.Status == "pending" {
-			out = append(out, "  "+pal.Ink(theme.RoleLive, "▸ "+text.OneLine(tl.Name)+" · "+tl.Status))
+			key := toolToggleKey(tl.CallID, "tool", i)
+			rawArgs := tv.lookupToolCallArgs(tl.CallID, tl.Name, st, entries)
+			output := ""
+			if tl.Output != nil {
+				output = *tl.Output
+			}
+			renderLiveTool(key, tl.Name, tl.Status, rawArgs, output)
 		}
 	}
 	if st.Failure != nil && st.Run == nil {
@@ -2077,7 +2461,7 @@ func (tv *ThreadViewModel) renderLiveTail(st *sdk.State, alreadyAborted bool, st
 			}
 		}
 	}
-	return out
+	return out, toggles
 }
 
 func fnvMix(h uint64, s string) uint64 {
@@ -2131,8 +2515,9 @@ func (tv *ThreadViewModel) buildMainCacheKey(store *Store, pal *theme.Palette, f
 		if st.Streaming != nil {
 			streamAttempt = st.Streaming.Attempt
 			streamBlocks = len(st.Streaming.Blocks)
+			tid := store.ActiveThreadID
 			h := uint64(14695981039346656037)
-			for _, blk := range st.Streaming.Blocks {
+			for i, blk := range st.Streaming.Blocks {
 				h = fnvMix(h, blk.Type)
 				h = fnvMix(h, blk.Name)
 				h ^= uint64(len(blk.Text))
@@ -2141,15 +2526,37 @@ func (tv *ThreadViewModel) buildMainCacheKey(store *Store, pal *theme.Palette, f
 					tail := blk.Text[max(0, n-16):]
 					h = fnvMix(h, tail)
 				}
+				if blk.Type == "toolCall" {
+					if tv.isToolExpanded(tid, toolToggleKey(blk.ID, "stream", i)) {
+						h ^= uint64(len(blk.Arguments))
+						h *= 1099511628211
+						if n := len(blk.Arguments); n > 0 {
+							tail := string(blk.Arguments[max(0, n-16):])
+							h = fnvMix(h, tail)
+						}
+					} else {
+						h ^= uint64(min(len(blk.Arguments), 160))
+						h *= 1099511628211
+					}
+				}
 			}
 			streamSig = h
 		}
 		if len(st.Tools) > 0 {
+			tid := store.ActiveThreadID
 			h := uint64(14695981039346656037)
-			for _, tl := range st.Tools {
+			for i, tl := range st.Tools {
 				h = fnvMix(h, tl.CallID)
 				h = fnvMix(h, tl.Name)
 				h = fnvMix(h, tl.Status)
+				if tl.Output != nil && tv.isToolExpanded(tid, toolToggleKey(tl.CallID, "tool", i)) {
+					out := *tl.Output
+					h ^= uint64(len(out))
+					h *= 1099511628211
+					if n := len(out); n > 0 {
+						h = fnvMix(h, out[max(0, n-16):])
+					}
+				}
 			}
 			toolsSig = h
 		}
@@ -2180,6 +2587,9 @@ func (tv *ThreadViewModel) buildMainCacheKey(store *Store, pal *theme.Palette, f
 		imagesRev:         store.ImagesRev,
 		cwd:               store.ActiveThreadCWD(),
 		showReasoning:     tv.showReasoning,
+		sessionDetails:    tv.sessionDetails,
+		detailedTools:     tv.detailedTools,
+		toolStateRev:      tv.toolStateRev,
 		hideImages:        tv.hideImages,
 		canRunInPane:      tv.canRunInPane,
 		composerRev:       tv.composer.rev,
@@ -2516,11 +2926,103 @@ func (tv *ThreadViewModel) HandleClick(localX, y int, store *Store) tea.Cmd {
 				return CopyCodeBlockMsg{EntryID: hit.entryID, MsgIdx: hit.msgIdx, Index: hit.index}
 			}
 		}
-		if row >= 0 && row < len(tv.vp.visibleToggles) && tv.vp.visibleToggles[row] {
-			return func() tea.Msg { return RunPaletteActionMsg{ActionID: "details"} }
+		if row >= 0 && row < len(tv.vp.visibleToggles) && tv.vp.visibleToggles[row].kind != toggleNone {
+			tv.toggleTranscriptRow(tv.vp.visibleToggles[row])
+			return nil
 		}
 	}
 	return nil
+}
+
+// ToggleAt returns the collapsible transcript toggle rendered at body-relative
+// coordinate (localX, y), if any, so clicks can be captured at mouse-down time
+// without being dropped by live streaming re-renders before mouse-up.
+func (tv *ThreadViewModel) ToggleAt(localX, y int) transcriptToggle {
+	if localX < 0 || y < tv.vpStartY || y >= tv.vpStartY+tv.vpHeight {
+		return transcriptToggle{}
+	}
+	if y >= len(tv.renderedLines) || linkAt(tv.renderedLines[y], localX) != "" {
+		return transcriptToggle{}
+	}
+	row := y - tv.vpStartY
+	if row < 0 || row >= len(tv.vp.visibleToggles) {
+		return transcriptToggle{}
+	}
+	if row < len(tv.vp.visibleCardOpenLog) && tv.vp.visibleCardOpenLog[row].Valid() {
+		return transcriptToggle{}
+	}
+	if row < len(tv.vp.visibleCardToggle) && tv.vp.visibleCardToggle[row].id.worker.Valid() {
+		return transcriptToggle{}
+	}
+	if row < len(tv.vp.visibleHasCodeRow) && tv.vp.visibleHasCodeRow[row] {
+		return transcriptToggle{}
+	}
+	return tv.vp.visibleToggles[row]
+}
+
+func (tv *ThreadViewModel) toggleTranscriptRow(hit transcriptToggle) {
+	next := !hit.expanded
+	tid := tv.cacheThreadID
+	switch hit.kind {
+	case toggleBurst:
+		if tv.burstExpanded == nil {
+			tv.burstExpanded = make(map[entryCacheKey]bool)
+		} else if len(tv.burstExpanded) >= maxToggleEntries {
+			clear(tv.burstExpanded)
+			clear(tv.cache)
+		}
+		tv.burstExpanded[entryCacheKey{threadID: tid, entryID: hit.entryID}] = next
+		if next && hit.singleToolKey != "" {
+			if tv.toolExpanded == nil {
+				tv.toolExpanded = make(map[toolStateKey]bool)
+			} else if len(tv.toolExpanded) >= maxToggleEntries {
+				clear(tv.toolExpanded)
+				clear(tv.cache)
+			}
+			tv.toolExpanded[toolStateKey{threadID: tid, key: hit.singleToolKey}] = true
+		}
+		delete(tv.cache, entryCacheKey{threadID: tid, entryID: hit.entryID})
+	case toggleToolItem:
+		if tv.toolExpanded == nil {
+			tv.toolExpanded = make(map[toolStateKey]bool)
+		} else if len(tv.toolExpanded) >= maxToggleEntries {
+			clear(tv.toolExpanded)
+			clear(tv.cache)
+		}
+		tv.toolExpanded[toolStateKey{threadID: tid, key: hit.key}] = next
+		delete(tv.cache, entryCacheKey{threadID: tid, entryID: hit.entryID})
+	case toggleLiveTool:
+		if tv.toolExpanded == nil {
+			tv.toolExpanded = make(map[toolStateKey]bool)
+		} else if len(tv.toolExpanded) >= maxToggleEntries {
+			clear(tv.toolExpanded)
+			clear(tv.cache)
+		}
+		tv.toolExpanded[toolStateKey{threadID: tid, key: hit.key}] = next
+	case toggleThought:
+		if tv.thoughtExpanded == nil {
+			tv.thoughtExpanded = make(map[entryCacheKey]bool)
+		} else if len(tv.thoughtExpanded) >= maxToggleEntries {
+			clear(tv.thoughtExpanded)
+			clear(tv.cache)
+		}
+		tv.thoughtExpanded[entryCacheKey{threadID: tid, entryID: hit.entryID}] = next
+		delete(tv.cache, entryCacheKey{threadID: tid, entryID: hit.entryID})
+	default:
+		return
+	}
+	// When expanding a committed item while pinned to the bottom, if its
+	// expanded body would push its own header above the viewport, anchor on its
+	// header so the user sees the top of the expanded code/output (small items
+	// that fit stay pinned to the bottom so both header and children are visible).
+	if next && hit.kind != toggleLiveTool && tv.vp.atBottom && hit.entryID.Valid() {
+		tv.pinExpandedEntry = hit.entryID
+	} else {
+		tv.pinExpandedEntry = ""
+	}
+	tv.toolStateRev++
+	tv.lastRenderedSig = ""
+	tv.mainCacheValid = false
 }
 
 func (tv *ThreadViewModel) toggleSubagentCard(hit cardToggle) {
@@ -2983,6 +3485,7 @@ func (tv *ThreadViewModel) renderStatusRule(store *Store, pal *theme.Palette, no
 		archived:       store.ActiveThreadArchived(),
 		stagedSig:      stagedSig,
 		showReasoning:  tv.showReasoning,
+		detailedTools:  tv.detailedTools,
 		queuedCount:    queuedCount,
 		model:          store.ActiveModelLabel(),
 		ctxKnown:       ctx.Known,
@@ -3072,6 +3575,8 @@ func (tv *ThreadViewModel) renderStatusRule(store *Store, pal *theme.Palette, no
 	}
 	if sk.showReasoning {
 		inlineSegs = append(inlineSegs, barSegment{text: pal.Ink(theme.RoleAccent, "details"), action: "details"})
+	} else if sk.detailedTools {
+		inlineSegs = append(inlineSegs, barSegment{text: pal.Ink(theme.RoleAccent, "detailed"), action: "detailed"})
 	}
 	if queuedCount > 0 {
 		inlineSegs = append(inlineSegs, barSegment{text: pal.Ink(theme.RoleQuiet, fmt.Sprintf("+%d queued", queuedCount))})

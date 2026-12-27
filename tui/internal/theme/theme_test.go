@@ -124,6 +124,51 @@ func TestFillPreferenceIsNotTerminalSpecific(t *testing.T) {
 	}
 }
 
+func TestDetailedToolsPreferencePersistence(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	agentDir := filepath.Join(home, ".hush")
+
+	if ResolveSavedDetailedTools() {
+		t.Fatal("expected detailed tools false by default")
+	}
+	if err := SaveSelectionIn(agentDir, "aurora", FillOn); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveDetailedToolsIn(agentDir, true); err != nil {
+		t.Fatal(err)
+	}
+	if !ResolveSavedDetailedTools() {
+		t.Fatal("expected detailed tools true after save")
+	}
+	// Saving theme/fills must preserve detailedTools.
+	if err := SaveSelectionIn(agentDir, "panther", FillOff); err != nil {
+		t.Fatal(err)
+	}
+	if !ResolveSavedDetailedTools() {
+		t.Fatal("expected SaveSelectionIn to preserve detailedTools=true")
+	}
+	if got := ResolveNamed("").Name; got != "panther" {
+		t.Fatalf("expected preserved theme panther, got %q", got)
+	}
+	if got := ResolveSavedFills(""); got != FillOff {
+		t.Fatalf("expected preserved fills off, got %q", got)
+	}
+	if err := SaveDetailedToolsIn(agentDir, false); err != nil {
+		t.Fatal(err)
+	}
+	if ResolveSavedDetailedTools() {
+		t.Fatal("expected detailed tools false after disabling")
+	}
+	raw, err := os.ReadFile(filepath.Join(agentDir, "state", "ui.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "detailedTools") {
+		t.Fatalf("expected false detailedTools omitted from ui.json, got %s", raw)
+	}
+}
+
 func TestTerminalColorOrderAndSurfaces(t *testing.T) {
 	for _, preset := range Presets {
 		for _, light := range []bool{false, true} {

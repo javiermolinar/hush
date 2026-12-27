@@ -25,6 +25,7 @@ type paneSelection struct {
 	dragging, selected bool
 	rect               selRect
 	frameRev           uint64
+	pendingToggle      transcriptToggle
 }
 
 func (s paneSelection) active() bool {
