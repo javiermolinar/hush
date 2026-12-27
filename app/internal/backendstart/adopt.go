@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"time"
 
 	"github.com/javiermolinar/hush/sdk"
@@ -21,6 +22,13 @@ var adoptTimeout = 30 * time.Second
 // Explicit sockets are never considered: adoption is scoped to the default
 // profile that a login service would own.
 func standaloneAt(ctx context.Context, socket string) (bool, error) {
+	if info, err := os.Lstat(socket); err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return false, fmt.Errorf("backend path is not a Unix socket: %s", socket)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
 	t := target{socket: socket}
 	probe, cancel := context.WithTimeout(ctx, helloTimeout)
 	defer cancel()
