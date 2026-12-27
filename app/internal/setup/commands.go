@@ -43,11 +43,11 @@ func Run(ctx context.Context, opts Options, out, stderr io.Writer) error {
 	if opts.DryRun && opts.Action != ActionPath && opts.Action != ActionCLI && opts.Action != ActionAll {
 		return failure(CodeBadArguments, "--dry-run applies to setup path, cli, or all")
 	}
-	if runtime.GOOS != "darwin" {
-		return failure(CodeUnsupportedPlatform, "hush setup supports macOS only")
-	}
 	if opts.Bundle != "" && opts.Action != ActionService && opts.Action != ActionAll {
 		return failure(CodeBadArguments, "--backend applies only to setup service or setup all")
+	}
+	if runtime.GOOS != "darwin" {
+		return failure(CodeUnsupportedPlatform, "hush setup supports macOS only")
 	}
 	if !opts.DryRun && (opts.Action == ActionCLI || opts.Action == ActionService || opts.Action == ActionAll) {
 		if err := checkAppLocation(appStatus()); err != nil {

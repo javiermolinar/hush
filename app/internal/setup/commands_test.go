@@ -267,6 +267,9 @@ func TestCheckAppLocation(t *testing.T) {
 }
 
 func TestRunRejectsCLIMutationOutsideApplications(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Applications locations are macOS-only")
+	}
 	home, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
