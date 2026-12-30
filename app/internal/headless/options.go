@@ -22,6 +22,9 @@ const usage = `Usage:
   hush --no-wait [--json] [--thread ID] [--request-id KEY] [PROMPT...]
   hush --no-session [--backend BUNDLE] [PROMPT...]
   hush status [--thread ID] [--json]
+  hush version [--json]
+  hush upgrade [check|status] [--json]
+  hush upgrade [--to vX.Y.Z] [--no-restart] [--json]
   hush acp [--backend BUNDLE | --socket PATH]
   hush service install [--backend BUNDLE]
   hush service status [--json]
@@ -92,6 +95,8 @@ const (
 	acpCommand
 	localService
 	localSetup
+	localVersion
+	localUpgrade
 )
 
 // InteractiveOptions are passed to the terminal frontend only after routing.
@@ -122,6 +127,12 @@ type options struct {
 	serviceAction           string
 	setupAction             string
 	setupDryRun             bool
+	upgradeAction           string
+	upgradeTo               string
+	upgradeNoRestart        bool
+	upgradeQuitPID          int
+	upgradeRelaunchApp      bool
+	showVersion             bool
 	schedule                scheduleOptions
 	checkpoint              checkpointOptions
 	metrics                 metricsOptions
@@ -170,7 +181,14 @@ func parse(args []string) (options, error) {
 	f.StringVar(&submission, "submission-id", "", "")
 	f.StringVar(&o.key, "request-id", "", "")
 	f.BoolVar(&o.json, "json", false, "")
+	f.BoolVar(&o.showVersion, "version", false, "")
 	f.BoolVar(&o.setupDryRun, "dry-run", false, "")
+	f.StringVar(&o.upgradeTo, "to", "", "")
+	f.BoolVar(&o.upgradeNoRestart, "no-restart", false, "")
+	f.IntVar(&o.upgradeQuitPID, "quit-pid", 0, "")
+	_ = f.MarkHidden("quit-pid")
+	f.BoolVar(&o.upgradeRelaunchApp, "relaunch-app", false, "")
+	_ = f.MarkHidden("relaunch-app")
 	f.BoolVarP(&o.quiet, "quiet", "q", false, "")
 	f.BoolVar(&o.restartOpen, "open", false, "")
 	f.BoolVar(&o.noWait, "no-wait", false, "")
@@ -182,6 +200,17 @@ func parse(args []string) (options, error) {
 		return o, err
 	}
 	if o.help {
+		return o, nil
+	}
+	if o.showVersion {
+		var invalid bool
+		f.Visit(func(v *pflag.Flag) {
+			invalid = invalid || v.Name != "version" && v.Name != "json"
+		})
+		if invalid || len(f.Args()) != 0 {
+			return o, errors.New("--version accepts only --json")
+		}
+		o.command = localVersion
 		return o, nil
 	}
 	if !f.Changed("profile") {
@@ -289,6 +318,55 @@ func parse(args []string) (options, error) {
 		}
 		o.command, o.setupAction, o.setupDryRun = localSetup, action, f.Changed("dry-run")
 		return o, nil
+	}
+	if len(rest) != 0 && rest[0] == "version" && !o.forcePrint && !o.textMode && f.ArgsLenAtDash() != 0 {
+		if len(rest) != 1 {
+			return o, errors.New("version takes no positional arguments")
+		}
+		var invalid bool
+		f.Visit(func(v *pflag.Flag) {
+			invalid = invalid || v.Name != "json"
+		})
+		if invalid {
+			return o, errors.New("version accepts only --json")
+		}
+		o.command = localVersion
+		return o, nil
+	}
+	if len(rest) != 0 && rest[0] == "upgrade" && !o.forcePrint && !o.textMode && f.ArgsLenAtDash() != 0 {
+		action := "install"
+		if len(rest) == 2 && (rest[1] == "check" || rest[1] == "status") {
+			action = rest[1]
+		} else if len(rest) > 1 {
+			return o, errors.New("use upgrade, upgrade check, or upgrade status")
+		}
+		var invalid bool
+		f.Visit(func(v *pflag.Flag) {
+			allowed := v.Name == "json" || v.Name == "profile"
+			if action == "install" {
+				allowed = allowed || slices.Contains([]string{"to", "no-restart", "quit-pid", "relaunch-app"}, v.Name)
+			}
+			if !allowed {
+				invalid = true
+			}
+		})
+		if invalid {
+			if action == "install" {
+				return o, errors.New("upgrade accepts only --to, --no-restart, and --json")
+			}
+			return o, fmt.Errorf("upgrade %s accepts only --json", action)
+		}
+		if f.Changed("to") && strings.TrimSpace(o.upgradeTo) == "" {
+			return o, errors.New("--to must not be empty")
+		}
+		if f.Changed("quit-pid") && o.upgradeQuitPID <= 1 {
+			return o, errors.New("--quit-pid must be greater than 1")
+		}
+		o.command, o.upgradeAction = localUpgrade, action
+		return o, nil
+	}
+	if f.Changed("to") || f.Changed("no-restart") || f.Changed("quit-pid") || f.Changed("relaunch-app") {
+		return o, errors.New("--to and --no-restart are for upgrade")
 	}
 	if len(rest) != 0 && rest[0] == "store" && f.ArgsLenAtDash() != 0 {
 		if len(rest) != 2 || !slices.Contains([]string{"inspect", "prepare", "activate", "rollback"}, rest[1]) {

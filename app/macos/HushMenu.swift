@@ -37,6 +37,24 @@ struct ThreadPage: Decodable {
     let threads: [ThreadRow]
 }
 
+struct UpgradeStatus: Decodable {
+    let currentVersion: String
+    let latestVersion: String?
+    let updateAvailable: Bool
+    let releaseUrl: String?
+    let installMode: String
+    let target: String?
+    let canUpgrade: Bool
+    let reason: String?
+    let stale: Bool
+}
+
+struct DeferredUpgradeResult: Decodable {
+    let ok: Bool
+    let version: String?
+    let message: String?
+}
+
 final class HushMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let menu = NSMenu()
@@ -46,6 +64,10 @@ final class HushMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var topWorkspaces7d: [MetricsBreakdownRow] = []
     private var metricsWindow: MetricsWindowController?
     private var setupWindow: SetupWizardController?
+    private var upgradeStatus: UpgradeStatus?
+    private var upgradeStatusGen = 0
+    private var checkingUpdate = false
+    private var updatingToVersion: String?
     private var loading = false
 
     private var cli: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/hush") }
@@ -64,27 +86,49 @@ final class HushMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = menu
         rebuild()
         offerSetupOnce()
+        reportDeferredUpgradeResult()
     }
 
     func menuWillOpen(_ menu: NSMenu) { refresh() }
 
     // Runs the bundled CLI off the main thread and returns its stdout.
     private func run(_ args: [String]) -> Data? {
+        let (status, out, _) = runCapture(args)
+        return status == 0 ? out : nil
+    }
+
+    private func runCapture(_ args: [String]) -> (Int32, Data, String) {
         let process = Process()
         process.executableURL = cli
         process.arguments = args
         let out = Pipe()
+        let err = Pipe()
         process.standardOutput = out
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return nil }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
+        process.standardError = err
+        do { try process.run() } catch { return (-1, Data(), error.localizedDescription) }
+        var outData = Data()
+        var errData = Data()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outData = out.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errData = err.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.wait()
         process.waitUntilExit()
-        return process.terminationStatus == 0 ? data : nil
+        let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (process.terminationStatus, outData, errText)
     }
 
     private func refresh() {
         guard !loading else { return }
         loading = true
+        let startUpgradeGen = upgradeStatusGen
         let cliURL = self.cli
         let hasSocketEnv = ProcessInfo.processInfo.environment["HUSH_SOCKET"]?.isEmpty == false
         DispatchQueue.global(qos: .userInitiated).async {
@@ -95,6 +139,16 @@ final class HushMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
             var active: [ThreadRow] = []
             var summary7d: MetricsSummary?
             var workspaces7d: [MetricsBreakdownRow] = []
+            var upgrade: UpgradeStatus?
+
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                if let data = self.run(["upgrade", "status", "--json"]),
+                   let decoded = try? JSONDecoder().decode(UpgradeStatus.self, from: data) {
+                    lock.lock(); upgrade = decoded; lock.unlock()
+                }
+                group.leave()
+            }
 
             if status?.state == "running", (status?.sessions?.running ?? 0) > 0 {
                 group.enter()
@@ -129,8 +183,12 @@ final class HushMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.active = active
                 self.metricsSummary7d = summary7d
                 self.topWorkspaces7d = workspaces7d
+                if let upgrade, self.upgradeStatusGen == startUpgradeGen {
+                    self.upgradeStatus = upgrade
+                }
                 self.loading = false
                 self.rebuild()
+                self.refreshUpdateCacheIfStale()
             }
         }
     }
@@ -189,6 +247,15 @@ final class HushMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
             row.isEnabled = false
             menu.addItem(row)
         }
+        if let updating = updatingToVersion {
+            menu.addItem(detailRow("Updating to \(updating)…"))
+        } else if let u = upgradeStatus, u.updateAvailable, let latest = u.latestVersion {
+            if u.canUpgrade {
+                menu.addItem(action("Update to \(latest)…", #selector(installUpdate)))
+            } else if u.releaseUrl != nil {
+                menu.addItem(action("Update Available (\(latest))…", #selector(openReleasePage)))
+            }
+        }
         let attention = (s?.attention ?? []).filter { $0.threadId != nil }
         if !attention.isEmpty {
             menu.addItem(.separator())
@@ -217,12 +284,15 @@ final class HushMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(action("Open Hush", #selector(openHush), key: "o"))
         menu.addItem(action("Metrics…", #selector(openMetrics), key: "m"))
-        switch s?.state {
-        case "running", "unavailable": menu.addItem(action("Restart Backend", #selector(restart)))
-        case "paused": menu.addItem(action("Resume Backend", #selector(resume)))
-        default: break
+        if updatingToVersion == nil {
+            switch s?.state {
+            case "running", "unavailable": menu.addItem(action("Restart Backend", #selector(restart)))
+            case "paused": menu.addItem(action("Resume Backend", #selector(resume)))
+            default: break
+            }
+            menu.addItem(action("Set Up Hush…", #selector(openSetup)))
+            menu.addItem(action(checkingUpdate ? "Checking for Updates…" : "Check for Updates…", #selector(checkForUpdates)))
         }
-        menu.addItem(action("Set Up Hush…", #selector(openSetup)))
         if s?.log != nil { menu.addItem(action("Show Service Log", #selector(showLog))) }
         menu.addItem(.separator())
         let openIn = NSMenuItem(title: "Open In", action: nil, keyEquivalent: "")
@@ -366,6 +436,188 @@ final class HushMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// required service. The wizard blocks those steps from a mounted image or
     /// App Translocation; PATH edits always remain explicit.
     @objc private func openSetup() { openSetupWindow() }
+
+    private func safeGitHubURL(_ raw: String?) -> URL? {
+        guard let raw, let url = URL(string: raw),
+              url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "github.com" else {
+            return nil
+        }
+        return url
+    }
+
+    private func reportDeferredUpgradeResult() {
+        let fm = FileManager.default
+        let resultURL = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent(".hush/state/upgrade-result-v1.json")
+        guard let data = try? Data(contentsOf: resultURL) else { return }
+        try? fm.removeItem(at: resultURL)
+        guard let result = try? JSONDecoder().decode(DeferredUpgradeResult.self, from: data), !result.ok else { return }
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = result.version.map { "Could not update Hush to \($0)" } ?? "Could not update Hush"
+            alert.informativeText = result.message ?? "The previous version was restored."
+            alert.runModal()
+        }
+    }
+
+    private func refreshUpdateCacheIfStale() {
+        guard !checkingUpdate, updatingToVersion == nil else { return }
+        guard let u = upgradeStatus, u.stale, u.canUpgrade else { return }
+        checkingUpdate = true
+        DispatchQueue.global(qos: .utility).async {
+            let (code, data, _) = self.runCapture(["upgrade", "check", "--json"])
+            let decoded = code == 0 ? (try? JSONDecoder().decode(UpgradeStatus.self, from: data)) : nil
+            DispatchQueue.main.async {
+                self.checkingUpdate = false
+                if let decoded {
+                    self.upgradeStatusGen += 1
+                    self.upgradeStatus = decoded
+                    self.rebuild()
+                }
+            }
+        }
+    }
+
+    @objc private func checkForUpdates() {
+        guard !checkingUpdate, updatingToVersion == nil else { return }
+        checkingUpdate = true
+        rebuild()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (code, data, errText) = self.runCapture(["upgrade", "check", "--json"])
+            let decoded = code == 0 ? (try? JSONDecoder().decode(UpgradeStatus.self, from: data)) : nil
+            DispatchQueue.main.async {
+                self.checkingUpdate = false
+                if let decoded {
+                    self.upgradeStatusGen += 1
+                    self.upgradeStatus = decoded
+                }
+                self.rebuild()
+                NSApp.activate(ignoringOtherApps: true)
+                guard let st = decoded else {
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = "Could not check for updates"
+                    alert.informativeText = errText.isEmpty ? "GitHub Releases could not be reached." : errText
+                    alert.runModal()
+                    return
+                }
+                let releaseURL = self.safeGitHubURL(st.releaseUrl)
+                if st.updateAvailable, let latest = st.latestVersion {
+                    let alert = NSAlert()
+                    alert.alertStyle = .informational
+                    alert.messageText = "Hush \(latest) is available"
+                    if st.canUpgrade {
+                        alert.informativeText = "You are running \(st.currentVersion). Hush will download the release, pause the background service while replacing Hush.app, and reopen automatically."
+                        alert.addButton(withTitle: "Update Now")
+                        if releaseURL != nil { alert.addButton(withTitle: "Release Notes") }
+                        alert.addButton(withTitle: "Later")
+                        let response = alert.runModal()
+                        if response == .alertFirstButtonReturn {
+                            self.startUpgrade(to: latest)
+                        } else if response == .alertSecondButtonReturn, let url = releaseURL {
+                            NSWorkspace.shared.open(url)
+                        }
+                    } else {
+                        alert.informativeText = st.reason ?? "Automatic upgrade is not available for this build."
+                        if releaseURL != nil { alert.addButton(withTitle: "Open Release Page") }
+                        alert.addButton(withTitle: "OK")
+                        if alert.runModal() == .alertFirstButtonReturn, let url = releaseURL {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                    return
+                }
+                let alert = NSAlert()
+                alert.alertStyle = .informational
+                alert.messageText = "Hush is up to date"
+                alert.informativeText = "You are running \(st.currentVersion)."
+                alert.runModal()
+            }
+        }
+    }
+
+    @objc private func openReleasePage() {
+        if let url = safeGitHubURL(upgradeStatus?.releaseUrl) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func installUpdate() {
+        guard updatingToVersion == nil, let latest = upgradeStatus?.latestVersion else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Update Hush to \(latest)?"
+        alert.informativeText = "Hush will download the new release, pause the background service while replacing Hush.app, and reopen automatically. Active agent runs must finish first."
+        alert.addButton(withTitle: "Update")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            startUpgrade(to: latest)
+        }
+    }
+
+    private func startUpgrade(to version: String) {
+        guard updatingToVersion == nil else { return }
+        let fm = FileManager.default
+        let logURL = fm.temporaryDirectory.appendingPathComponent("hush-upgrade-\(UUID().uuidString).log")
+        _ = fm.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+
+        updatingToVersion = version
+        rebuild()
+
+        // Run the bundled CLI directly so ServiceState sees the pinned
+        // Hush.app executable path; once launched, its open inode stays valid
+        // across the atomic bundle rename.
+        let cliURL = self.cli
+        let myPID = getpid()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let logHandle = try? FileHandle(forWritingTo: logURL)
+            let process = Process()
+            process.executableURL = cliURL
+            process.arguments = [
+                "upgrade",
+                "--to", version,
+                "--quit-pid", "\(myPID)",
+                "--relaunch-app",
+            ]
+            process.standardOutput = logHandle ?? FileHandle.nullDevice
+            process.standardError = logHandle ?? FileHandle.nullDevice
+            var launchError: Error?
+            do {
+                try process.run()
+                process.waitUntilExit()
+            } catch {
+                launchError = error
+            }
+            try? logHandle?.close()
+
+            let output = (try? String(contentsOf: logURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            try? fm.removeItem(at: logURL)
+
+            // If the upgrade reached the swap phase, this HushMenu process was
+            // terminated and any post-swap error is reported via
+            // ~/.hush/state/upgrade-result-v1.json on relaunch. Reaching here
+            // means upgrade exited before killing HushMenu.
+            DispatchQueue.main.async {
+                self.updatingToVersion = nil
+                self.rebuild()
+                if let launchError {
+                    NSApp.activate(ignoringOtherApps: true)
+                    NSAlert(error: launchError).runModal()
+                } else if process.terminationStatus != 0 {
+                    NSApp.activate(ignoringOtherApps: true)
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = "Could not update Hush"
+                    alert.informativeText = output.isEmpty ? "The updater exited with status \(process.terminationStatus)." : output
+                    alert.runModal()
+                }
+            }
+        }
+    }
 
     /// Opens the wizard by itself the first time Hush runs with a step still
     /// missing, so a fresh install sees it without opening the menu. The offer

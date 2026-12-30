@@ -51,6 +51,7 @@ jobs:
           HUSH_PERF_MODE: report
         run: |
           test -z "$(git status --porcelain --untracked-files=all)"
+          if [[ $GITHUB_REF_TYPE == tag ]]; then export HUSH_RELEASE_VERSION="${GITHUB_REF_NAME#v}"; fi
           mise run release
           test -s "dist/release/$TARGET/hush-$TARGET.tar.gz"
       - name: Package the verified CLI with the pinned Node runtime

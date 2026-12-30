@@ -993,3 +993,116 @@ func TestSetupRejectsHushSocketWithStableJSON(t *testing.T) {
 		t.Fatalf("setup error JSON = %v", parsed)
 	}
 }
+
+func TestVersionAndUpgradeParsing(t *testing.T) {
+	for _, tc := range []struct {
+		args   []string
+		cmd    command
+		action string
+		json   bool
+	}{
+		{[]string{"version"}, localVersion, "", false},
+		{[]string{"version", "--json"}, localVersion, "", true},
+		{[]string{"--version"}, localVersion, "", false},
+		{[]string{"--version", "--json"}, localVersion, "", true},
+		{[]string{"upgrade"}, localUpgrade, "install", false},
+		{[]string{"upgrade", "--json"}, localUpgrade, "install", true},
+		{[]string{"upgrade", "--to", "v0.2.0", "--no-restart"}, localUpgrade, "install", false},
+		{[]string{"upgrade", "check"}, localUpgrade, "check", false},
+		{[]string{"upgrade", "check", "--json"}, localUpgrade, "check", true},
+		{[]string{"upgrade", "status", "--json"}, localUpgrade, "status", true},
+	} {
+		o, err := parse(tc.args)
+		if err != nil || o.command != tc.cmd || o.upgradeAction != tc.action || o.json != tc.json {
+			t.Errorf("parse(%v) = (cmd=%v action=%q json=%v err=%v), want (cmd=%v action=%q json=%v)",
+				tc.args, o.command, o.upgradeAction, o.json, err, tc.cmd, tc.action, tc.json)
+		}
+	}
+
+	for _, bad := range [][]string{
+		{"version", "extra"},
+		{"--version", "extra"},
+		{"--version", "--socket", "/tmp/s"},
+		{"upgrade", "bogus"},
+		{"upgrade", "check", "--to", "v0.2.0"},
+		{"upgrade", "status", "--no-restart"},
+		{"upgrade", "--to", ""},
+		{"upgrade", "--socket", "/tmp/s"},
+		{"status", "--no-restart"},
+		{"status", "--to", "v0.2.0"},
+	} {
+		if _, err := parse(bad); err == nil {
+			t.Errorf("parse(%v) unexpectedly succeeded", bad)
+		}
+	}
+
+	// Escaped prompts starting with reserved subcommand names still route as prompts.
+	for _, args := range [][]string{
+		{"--", "upgrade", "the", "deps"},
+		{"--print", "version", "check"},
+	} {
+		o, err := parse(args)
+		if err != nil || o.command != printAnswer || len(o.prompt) < 2 {
+			t.Errorf("parse(%v) = (cmd=%v prompt=%v err=%v), want literal prompt", args, o.command, o.prompt, err)
+		}
+	}
+}
+
+func TestVersionAndUpgradeStatusRun(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	inFile, err := os.CreateTemp(root, "in-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inFile.Close()
+	outFile, err := os.CreateTemp(root, "out-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outFile.Close()
+	errFile, err := os.CreateTemp(root, "err-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer errFile.Close()
+
+	code := Run(t.Context(), []string{"version", "--json"}, inFile, outFile, errFile,
+		func(context.Context, InteractiveOptions) error {
+			t.Fatal("version must not open UI")
+			return nil
+		})
+	if code != 0 {
+		t.Fatalf("version --json exit = %d", code)
+	}
+	raw, _ := os.ReadFile(outFile.Name())
+	var ver map[string]any
+	if err := json.Unmarshal(raw, &ver); err != nil {
+		t.Fatalf("version JSON decode failed: %q (%v)", raw, err)
+	}
+	if ver["version"] == "" || ver["os"] == "" || ver["arch"] == "" {
+		t.Fatalf("unexpected version JSON: %v", ver)
+	}
+
+	out2, err := os.CreateTemp(root, "out2-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out2.Close()
+	code = Run(t.Context(), []string{"upgrade", "status", "--json"}, inFile, out2, errFile,
+		func(context.Context, InteractiveOptions) error {
+			t.Fatal("upgrade status must not open UI")
+			return nil
+		})
+	if code != 0 {
+		t.Fatalf("upgrade status --json exit = %d", code)
+	}
+	raw2, _ := os.ReadFile(out2.Name())
+	var st map[string]any
+	if err := json.Unmarshal(raw2, &st); err != nil {
+		t.Fatalf("upgrade status JSON decode failed: %q (%v)", raw2, err)
+	}
+	if st["cached"] != true || st["stale"] != true {
+		t.Fatalf("unexpected upgrade status JSON: %v", st)
+	}
+}

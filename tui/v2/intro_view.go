@@ -256,6 +256,11 @@ func (tv *ThreadViewModel) renderStartupIntro(store *Store, pal *theme.Palette, 
 		addKV("context", ctxLine)
 	}
 
+	// Optional update hint from local cache (never blocks startup).
+	if tv.updateNotice != "" {
+		addKV("update", pal.Ink(theme.RoleAccent, text.Truncate(text.OneLine(tv.updateNotice), valueW)))
+	}
+
 	// Bottom hint when vertical room permits.
 	if len(rows)+2 <= vpH {
 		addBlank()

@@ -257,6 +257,7 @@ type ThreadViewModel struct {
 	canRunInPane           bool
 	disableSpinner         bool
 	statusInComposerBorder bool
+	updateNotice           string
 	cardExpanded           map[cardID]bool
 	slashCursor            int
 	slashDismissed         bool

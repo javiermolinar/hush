@@ -12,7 +12,9 @@ import (
 	"os/exec"
 
 	"github.com/javiermolinar/hush/app/internal/backendstart"
+	"github.com/javiermolinar/hush/app/internal/buildinfo"
 	"github.com/javiermolinar/hush/app/internal/setup"
+	"github.com/javiermolinar/hush/app/internal/upgrade"
 	"github.com/javiermolinar/hush/sdk"
 	"golang.org/x/term"
 )
@@ -62,6 +64,52 @@ func Run(ctx context.Context, args []string, in, out, stderr *os.File,
 			}
 		}
 		return report(err)
+	}
+	if o.command == localVersion {
+		info := buildinfo.Current()
+		line := "hush " + info.Version
+		if info.Commit != "" {
+			line += " (" + info.Commit + ")"
+		}
+		return report(writeValue(out, o.json, info, line))
+	}
+	if o.command == localUpgrade {
+		mgr := upgrade.DefaultManager()
+		switch o.upgradeAction {
+		case "status":
+			st := mgr.Status()
+			if o.json {
+				return report(json.NewEncoder(out).Encode(st))
+			}
+			_, err := io.WriteString(out, upgrade.FormatStatus(st))
+			return report(err)
+		case "check":
+			st, err := mgr.Check(ctx)
+			if err != nil {
+				return report(err)
+			}
+			if o.json {
+				return report(json.NewEncoder(out).Encode(st))
+			}
+			_, err = io.WriteString(out, upgrade.FormatStatus(st))
+			return report(err)
+		default:
+			res, err := mgr.Upgrade(ctx, upgrade.Options{
+				TargetVersion: o.upgradeTo,
+				NoRestart:     o.upgradeNoRestart,
+				QuitPID:       o.upgradeQuitPID,
+				RelaunchApp:   o.upgradeRelaunchApp,
+				JSON:          o.json,
+			}, stderr)
+			if err != nil {
+				return report(err)
+			}
+			if o.json {
+				return report(json.NewEncoder(out).Encode(res))
+			}
+			_, err = io.WriteString(out, upgrade.FormatResult(res))
+			return report(err)
+		}
 	}
 	if o.command == localAuth || o.command == localTrust || o.command == localStore {
 		var err error

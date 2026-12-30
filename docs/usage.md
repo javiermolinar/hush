@@ -150,9 +150,32 @@ the menu icon separately. Before removing the app, run `hush service uninstall`
 if installed and remove the CLI link if it points to this app.
 
 The menu shows service status, active threads and threads that need attention.
-Choose a thread to open it. It also opens Hush, restarts or resumes the backend, and
-shows the service log. **Open In** picks Rex, Terminal, iTerm, Ghostty or the
-default app for `.command` files. The menu reads state only when you open it.
+Choose a thread to open it. It also opens Hush, restarts or resumes the backend,
+checks for updates, and shows the service log. **Open In** picks Rex, Terminal,
+iTerm, Ghostty or the default app for `.command` files. The menu reads state only
+when you open it.
+
+## Upgrade Hush
+
+Release builds embed the backend inside `hush` (and on macOS `Hush.app` also
+bundles `HushMenu` and Node.js), so upgrading replaces the CLI and server
+together.
+
+- Run `hush version` (or `hush --version`, optional `--json`) to see the installed version.
+- Run `hush upgrade check` to query GitHub Releases (or `hush upgrade status --json`
+  for the cached result without network I/O).
+- Run `hush upgrade` (optional `--to vX.Y.Z`, `--json`, or `--no-restart` for
+  standalone backends) or choose **Check for Updates…** / **Update to vX.Y.Z…**
+  in the macOS menu bar app to download the release asset and `.sha256` sidecar,
+  verify the checksum, confirm no agent runs are active, pause the user service
+  (or restart a standalone backend), swap in the new installation, and resume
+  the server. If resuming fails, the previous installation is rolled back.
+  To send a prompt starting with `upgrade` or `version`, use `hush -- upgrade …`.
+
+Interactive release TUI sessions check the local cache (`~/.hush/state/update-check-v1.json`)
+once every 24 hours in the background and show a one-line notice in the V2
+startup view when a newer stable release is available. Background checks are
+disabled automatically when `CI` is set or with `HUSH_NO_UPDATE_CHECK=1`.
 
 ### Development builds
 

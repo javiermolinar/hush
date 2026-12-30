@@ -13,6 +13,7 @@ import (
 	"github.com/javiermolinar/hush/app/internal/backendstart"
 	"github.com/javiermolinar/hush/app/internal/headless"
 	"github.com/javiermolinar/hush/app/internal/pane"
+	"github.com/javiermolinar/hush/app/internal/upgrade"
 	"github.com/javiermolinar/hush/sdk"
 	"github.com/javiermolinar/hush/tui"
 	"github.com/javiermolinar/hush/tui/examples/inbox"
@@ -123,6 +124,14 @@ func runInteractive(ctx context.Context, o headless.InteractiveOptions) error {
 		}
 	}
 	views := newPaneWorkflows(adapter, client, executable)
+	var updateNotice string
+	if o.Socket == "" && os.Getenv("HUSH_SOCKET") == "" {
+		var stale bool
+		updateNotice, stale = upgrade.CachedNotice()
+		if stale {
+			upgrade.RefreshCacheBackground(ctx)
+		}
+	}
 	if o.V2 {
 		v2Options := tuiv2.Options{
 			ThreadID:              o.Thread,
@@ -138,6 +147,7 @@ func runInteractive(ctx context.Context, o headless.InteractiveOptions) error {
 			PaneCommands:          adapter != nil,
 			PaneCommandsAvailable: client.PaneCommandsAvailable,
 			ThreadTabs:            v2Tabs,
+			UpdateNotice:          updateNotice,
 		}
 		if views != nil {
 			v2Options.RunInPane = func(ctx context.Context, thread sdk.ID, command, lang string) error {

@@ -108,6 +108,7 @@ type Options struct {
 	CopyText                  func(string) error
 	OpenURL                   func(context.Context, string) error
 	OpenFile                  func(context.Context, string, int) error
+	UpdateNotice              string // optional local one-line update hint shown in the startup intro
 }
 
 // Model is the root Bubble Tea v2 model owning terminal size, layout mode,
@@ -290,6 +291,7 @@ func New(ctx context.Context, backend Backend, opts Options) *Model {
 	m.overlay.detailedTools = detailedTools
 	m.threadView.disableSpinner = opts.DisableSpinner
 	m.threadView.statusInComposerBorder = opts.StatusInComposerBorder
+	m.threadView.updateNotice = strings.TrimSpace(opts.UpdateNotice)
 	m.threadView.loginEnabled = m.providerLoginAvailable()
 	m.overlay.loginEnabled = m.providerLoginAvailable()
 	m.applySize()

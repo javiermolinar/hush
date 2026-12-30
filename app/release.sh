@@ -37,7 +37,27 @@ printf '%s\n' "$bundle_sha" > "$assets/hush-backend.mjs.sha256"
 output="dist/release/$os-$arch"
 mkdir -p "$output"
 stage=$(mktemp -d "$output/.build-XXXXXXXX")
-CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -tags hush_release -o "$stage/hush" ./app/cmd/hush
+commit=$(git rev-parse --short=12 HEAD 2>/dev/null || true)
+version=${HUSH_RELEASE_VERSION:-}
+if [ -z "$version" ]; then
+  tag=$(git describe --tags --exact-match 2>/dev/null || true)
+  if printf '%s\n' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+    version=$tag
+  fi
+fi
+ldflags=
+if [ -n "$version" ]; then
+  version=${version#v}
+  if ! printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+    echo "invalid HUSH_RELEASE_VERSION: $version (expected MAJOR.MINOR.PATCH)" >&2
+    exit 1
+  fi
+  ldflags="$ldflags -X github.com/javiermolinar/hush/app/internal/buildinfo.Version=v$version"
+fi
+if [ -n "$commit" ]; then
+  ldflags="$ldflags -X github.com/javiermolinar/hush/app/internal/buildinfo.Commit=$commit"
+fi
+CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -tags hush_release -ldflags "$ldflags" -o "$stage/hush" ./app/cmd/hush
 artifact_sha=$(sha256 "$stage/hush")
 if [ "${1:-verify}" = verify ]; then
   evidence="$stage/evidence"

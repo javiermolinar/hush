@@ -452,3 +452,20 @@ func TestBrandWaveAnimationLifecycle(t *testing.T) {
 		t.Fatalf("expected static wave glyph indicator under ReducedMotion, got %q", rmTop)
 	}
 }
+
+func TestIntroRendersUpdateNoticeWhenPresent(t *testing.T) {
+	fb := newFakeBackend()
+	m := New(context.Background(), fb, Options{
+		CWD:          "/work/waypoint",
+		NoSaveTheme:  true,
+		UpdateNotice: "v0.2.0 available · run 'hush upgrade'",
+	})
+	defer m.Close()
+
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+	m.Update(helloMsg{hello: sdk.Hello{Version: 1, Epoch: "e1"}})
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "update") || !strings.Contains(view, "v0.2.0 available") {
+		t.Fatalf("expected update notice in startup intro, got:\n%s", view)
+	}
+}
