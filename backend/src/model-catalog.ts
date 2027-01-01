@@ -1,11 +1,28 @@
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import type { Models } from "@earendil-works/pi-ai";
+import type { TelemetryContext } from "@earendil-works/pi-telemetry";
 import { AgentDoc, type ConversationId, type Harness } from "@earendil-works/pi-durable";
 import type { NativeHost } from "../../server/src/index.js";
 import { modelCatalogLimit, modelKey, publicCatalogText, type Catalog, type CatalogRow, type ModelCatalogHost,
   type CatalogReason, type ModelRef } from "../../server/src/model-catalog.js";
 import { WireError } from "../../server/src/wire.js";
+import {
+  normalizeThinkingLevel,
+  recordRequestRejected,
+  type HushAdmissionOperation,
+  type HushRejectionReason,
+  type HushRejectionStage,
+  type HushRequestRole,
+} from "./telemetry.js";
+
+export interface SelectionTelemetryOptions {
+  readonly telemetry?: TelemetryContext | (() => TelemetryContext | undefined);
+  readonly role?: HushRequestRole;
+  readonly stage?: HushRejectionStage;
+  readonly conversationId?: ConversationId;
+  readonly operation?: HushAdmissionOperation;
+}
 
 const projectRef = ({ provider, modelId }: ModelRef): ModelRef => ({ provider, modelId });
 const publicRef = (ref: ModelRef) => publicCatalogText(ref.provider) && publicCatalogText(ref.modelId);
@@ -88,9 +105,30 @@ export function nativeModelCatalog(h: Harness, runtime: Models,
     draft: (query, signal) => list(undefined, signal, query) };
 }
 
-export function requireInstalledSelection(runtime: Models, ref: ModelRef | undefined, level: string) {
+export function requireInstalledSelection(
+  runtime: Models,
+  ref: ModelRef | undefined,
+  level: string,
+  options?: SelectionTelemetryOptions,
+) {
   const model = ref && runtime.getModel(ref.provider, ref.modelId);
   if (!model || !getSupportedThinkingLevels(model).some(tier => tier === level)) {
+    const telemetry = typeof options?.telemetry === "function" ? options.telemetry() : options?.telemetry;
+    if (telemetry) {
+      const reason: HushRejectionReason = model ? "unsupported_thinking_level" : "missing_model";
+      const knownProvider = ref?.provider && runtime.getProvider(ref.provider) ? ref.provider : undefined;
+      const boundedLevel = model ? normalizeThinkingLevel(level) : undefined;
+      void recordRequestRejected(telemetry, {
+        role: options?.role ?? "turn",
+        reason,
+        stage: options?.stage ?? "selection",
+        ...(knownProvider !== undefined ? { provider: knownProvider } : {}),
+        ...(model ? { model: model.id } : {}),
+        ...(boundedLevel !== undefined ? { "thinking.level": boundedLevel } : {}),
+        ...(options?.conversationId !== undefined ? { "conversation.id": options.conversationId } : {}),
+        ...(options?.operation !== undefined ? { operation: options.operation } : {}),
+      }).catch(() => {});
+    }
     const error = new WireError("invalid_request");
     error.message = model ? "Thinking level is not supported by the selected model. Reopen /thinking or /model." :
       "Selected model is not installed. Select an available model with /model.";
@@ -98,10 +136,13 @@ export function requireInstalledSelection(runtime: Models, ref: ModelRef | undef
   }
 }
 
-export function nativeSelectionValidator(runtime: Models, requireModel: NativeHost["requireModel"]):
-    NonNullable<NativeHost["validateSelection"]> {
+export function nativeSelectionValidator(
+  runtime: Models,
+  requireModel: NativeHost["requireModel"],
+  options?: SelectionTelemetryOptions,
+): NonNullable<NativeHost["validateSelection"]> {
   return async (ref, level) => {
-    requireInstalledSelection(runtime, ref, level);
+    requireInstalledSelection(runtime, ref, level, options);
     await requireModel?.(ref);
   };
 }

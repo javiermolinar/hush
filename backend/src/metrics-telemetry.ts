@@ -24,14 +24,15 @@ import {
   type SubmissionRecord,
   type TaskId,
 } from "@earendil-works/pi-durable";
-import type {
-  SpanAttributes,
-  SpanOptions,
-  SpanStatus,
-  TelemetryCarrier,
-  TelemetryContext,
-  TelemetryPropagation,
-  TelemetrySpan,
+import {
+  NOOP_TELEMETRY_CONTEXT,
+  type SpanAttributes,
+  type SpanOptions,
+  type SpanStatus,
+  type TelemetryCarrier,
+  type TelemetryContext,
+  type TelemetryPropagation,
+  type TelemetrySpan,
 } from "@earendil-works/pi-telemetry";
 import {
   resolveWorkspaceSnapshot,
@@ -42,6 +43,7 @@ import {
   type RunSource,
   type WorkspaceSnapshot,
 } from "./metrics-store.js";
+import { markNonObservingTelemetry, startHushSpan } from "./telemetry.js";
 
 const RATE_LIMIT_PATTERN = /\b429\b|\b529\b|rate[\s_-]?limit|too many requests|overloaded|quota exceeded|resource_exhausted/i;
 const MAX_WORKSPACE_CACHE = 512;
@@ -194,6 +196,8 @@ export interface MetricsCollectorOptions {
   store: MetricsStore;
   defaultCwd?: string;
   onError?: (label: string, error?: unknown) => void;
+  /** Optional external TelemetryContext for observing collector overhead (must not be collector.telemetry). */
+  telemetry?: TelemetryContext;
 }
 
 function asString(value: unknown): string | undefined {
@@ -262,6 +266,7 @@ export class MetricsCollector {
   readonly #store: MetricsStore;
   readonly #defaultCwd?: string;
   readonly #onError: (label: string, error?: unknown) => void;
+  readonly #observerTelemetry?: TelemetryContext;
   readonly #contextMeta = new WeakMap<TelemetryContext, SpanMeta>();
   readonly #propagation: TelemetryPropagation;
   readonly telemetry: TelemetryContext;
@@ -299,6 +304,9 @@ export class MetricsCollector {
     this.#store = options.store;
     this.#defaultCwd = options.defaultCwd;
     this.#onError = options.onError ?? (() => {});
+    this.#observerTelemetry = options.telemetry && options.telemetry !== NOOP_TELEMETRY_CONTEXT
+      ? options.telemetry
+      : undefined;
 
     this.#propagation = {
       inject: (ctx: TelemetryContext): TelemetryCarrier | undefined => {
@@ -476,7 +484,7 @@ export class MetricsCollector {
         this.#startSpan(meta, parentSpan, options, callback),
     };
     this.#contextMeta.set(ctx, meta);
-    return ctx;
+    return markNonObservingTelemetry(ctx);
   }
 
   #makeSpanContext(meta: SpanMeta, parentSpan?: ActiveSpanState): TelemetrySpan {
@@ -490,7 +498,7 @@ export class MetricsCollector {
       setStatus: () => {},
     };
     this.#contextMeta.set(span, meta);
-    return span;
+    return markNonObservingTelemetry(span);
   }
 
   async #startSpan<T>(
@@ -571,6 +579,7 @@ export class MetricsCollector {
       },
     };
     this.#contextMeta.set(span, meta);
+    markNonObservingTelemetry(span);
 
     try {
       return await callback(span);
@@ -1096,6 +1105,40 @@ export class MetricsCollector {
   async #drainDirtyConversations(): Promise<void> {
     if (!this.#session || !this.#storage) return;
     if (!this.#pendingConversations.size && !this.#pendingSourceUpdates.size) return;
+    const observer = this.#observerTelemetry;
+    if (!observer || observer === NOOP_TELEMETRY_CONTEXT || this.#contextMeta.has(observer)) {
+      await this.#runDirtyDrain();
+      return;
+    }
+    const pendingConversations = this.#pendingConversations.size;
+    const sourceUpdates = this.#pendingSourceUpdates.size;
+    await startHushSpan(
+      observer,
+      "hush.metrics.drain",
+      {
+        pending_conversations: pendingConversations,
+        source_updates: sourceUpdates,
+      },
+      async (ctx) => {
+        try {
+          const stats = await this.#runDirtyDrain();
+          ctx.telemetry.setAttributes({
+            projected_conversations: stats.projected,
+            forced_full_reprojects: stats.forcedFull,
+            aborted: stats.aborted,
+          });
+        } catch (error) {
+          ctx.telemetry.setStatus({
+            status: "error",
+            error: { name: "Error", message: "metrics_drain_error" },
+          });
+          throw error;
+        }
+      },
+    );
+  }
+
+  async #runDirtyDrain(): Promise<{ projected: number; forcedFull: number; aborted: boolean }> {
     // Consume each update only after SQLite acknowledges it. On failure the
     // next drain must still see this submission and the rest of the batch.
     for (const [subId, { source, threadId }] of this.#pendingSourceUpdates) {
@@ -1109,13 +1152,19 @@ export class MetricsCollector {
     }
     const batch = [...this.#pendingConversations];
     this.#pendingConversations.clear();
+    let projected = 0;
+    let forcedFull = 0;
     for (let i = 0; i < batch.length; i++) {
       const id = batch[i]!;
-      if (this.#closed || this.#life.signal.aborted) return;
+      if (this.#closed || this.#life.signal.aborted) {
+        return { projected, forcedFull, aborted: true };
+      }
       const forceFull = this.#forceFullReproject.delete(id);
+      if (forceFull) forcedFull++;
       try {
         const high = await this.#projectConversation(id, { forceFull });
         if (high > this.#maxObservedWatermark) this.#maxObservedWatermark = high;
+        projected++;
       } catch (error) {
         this.#hadProjectionError = true;
         if (forceFull) this.#forceFullReproject.add(id);
@@ -1126,6 +1175,7 @@ export class MetricsCollector {
       }
     }
     this.#maybeAdvanceWatermark();
+    return { projected, forcedFull, aborted: false };
   }
 
   #maybeAdvanceWatermark(): void {

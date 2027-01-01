@@ -2,6 +2,7 @@ import { basename } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import type { AssistantMessage, Models } from "@earendil-works/pi-ai";
+import { NOOP_TELEMETRY_CONTEXT, type TelemetryContext } from "@earendil-works/pi-telemetry";
 import {
   AgentDoc,
   LiveDoc,
@@ -19,6 +20,7 @@ import type { NativeHost } from "../../../server/src/durable.js";
 import type { ImageBytes, ImagesHost } from "../../../server/src/images.js";
 import { threadStartNoticeKind } from "../../../server/src/pane-control.js";
 import { WireError, object } from "../../../server/src/wire.js";
+import { startHushSpan } from "../telemetry.js";
 import {
   ThreadPresentationDoc,
   actionableFailure,
@@ -133,6 +135,7 @@ export interface ChannelRouterOptions {
   readonly faux?: boolean;
   readonly onWarn?: (code: string) => void;
   readonly now?: () => number;
+  readonly telemetry?: TelemetryContext;
 }
 
 interface ActiveResponse {
@@ -145,6 +148,7 @@ interface ActiveResponse {
 
 export class ChannelRouter {
   readonly #opts: ChannelRouterOptions;
+  readonly #telemetry: TelemetryContext;
   readonly #adapters = new Map<ChannelPlatform, ChannelAdapter>();
   readonly #threadLanes = new Map<string, Promise<void>>();
   readonly #workspaceLocks = new Map<string, Promise<void>>();
@@ -167,6 +171,7 @@ export class ChannelRouter {
 
   constructor(options: ChannelRouterOptions) {
     this.#opts = options;
+    this.#telemetry = options.telemetry ?? NOOP_TELEMETRY_CONTEXT;
     if (options.images) {
       this.#imageFitter = new QueuedImageFitter(options.images);
     }
@@ -396,37 +401,57 @@ export class ChannelRouter {
     if (!adapter) return "permanent";
     if (!this.#isAuthorized(event.platform, event.author.id, event.author.isBot)) return "permanent";
 
-    // This boundary precedes conversation lookup/creation, commands, Git, downloads,
-    // and submission admission. Slack applies its normal verified-container TTL here.
-    try {
-      await adapter.authorizeContainer?.(event.containerId, this.#life.signal);
-    } catch (error) {
-      if (!this.#life.signal.aborted) this.#warn("channel_container_unauthorized");
-      return failureOutcome(error);
-    }
+    const platform = event.platform === "slack" || event.platform === "telegram" ? event.platform : "other";
+    return startHushSpan(
+      this.#telemetry,
+      "hush.channel.event",
+      { platform, kind: event.kind },
+      async (ctx) => {
+        let outcome: ChannelEventOutcome = "permanent";
+        try {
+          // This boundary precedes conversation lookup/creation, commands, Git, downloads,
+          // and submission admission. Slack applies its normal verified-container TTL here.
+          try {
+            await adapter.authorizeContainer?.(event.containerId, this.#life.signal);
+          } catch (error) {
+            if (!this.#life.signal.aborted) this.#warn("channel_container_unauthorized");
+            outcome = failureOutcome(error);
+            return outcome;
+          }
 
-    if (event.kind === "command") {
-      // Commands (!stop, !status) execute immediately outside per-thread delivery lanes.
-      return (await this.#handleCommand(adapter, event)) ?? "permanent";
-    }
+          if (event.kind === "command") {
+            // Commands (!stop, !status) execute immediately outside per-thread delivery lanes.
+            outcome = (await this.#handleCommand(adapter, event, ctx)) ?? "permanent";
+            return outcome;
+          }
 
-    const threadKey = event.threadId ?? event.messageId;
-    const laneKey = `${event.platform}:${event.containerId}:${threadKey}`;
-    let outcome: ChannelEventOutcome = "permanent";
-    await this.#withMutex(this.#threadLanes, laneKey, async () => {
-      outcome = await this.#handleMessage(adapter, event);
-    });
-    return outcome;
+          const threadKey = event.threadId ?? event.messageId;
+          const laneKey = `${event.platform}:${event.containerId}:${threadKey}`;
+          await this.#withMutex(this.#threadLanes, laneKey, async () => {
+            outcome = await this.#handleMessage(adapter, event, ctx);
+          });
+          return outcome;
+        } catch (error) {
+          ctx.telemetry.setStatus({
+            status: "error",
+            error: { name: "Error", message: "channel_event_error" },
+          });
+          throw error;
+        } finally {
+          ctx.telemetry.setAttributes({ outcome });
+        }
+      },
+      this.#ctx(),
+    );
   }
 
-  async #handleCommand(adapter: ChannelAdapter, event: InboundCommandEvent): Promise<ChannelEventOutcome | void> {
+  async #handleCommand(adapter: ChannelAdapter, event: InboundCommandEvent, ctx: Context): Promise<ChannelEventOutcome | void> {
     const target: ReplyTarget = {
       platform: event.platform,
       containerId: event.containerId,
       threadId: event.threadId ?? event.messageId,
       messageId: event.messageId,
     };
-    const ctx = this.#ctx();
     let admitted = false;
     let mutated = false;
     try {
@@ -781,8 +806,7 @@ export class ChannelRouter {
     return { workspaceName: basename(cwd), defaultCwd: cwd };
   }
 
-  async #handleMessage(adapter: ChannelAdapter, event: InboundMessageEvent): Promise<ChannelEventOutcome> {
-    const ctx = this.#ctx();
+  async #handleMessage(adapter: ChannelAdapter, event: InboundMessageEvent, ctx: Context): Promise<ChannelEventOutcome> {
     const target: ReplyTarget = {
       platform: event.platform,
       containerId: event.containerId,

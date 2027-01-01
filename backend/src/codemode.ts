@@ -2,11 +2,13 @@ import { readScopedText, workspaceFileErrorFor } from "./workspace-file.js";
 import { grepWorkspaceFiles, listWorkspaceFiles, workspaceSearchError } from "./workspace-search.js";
 import { indexWorkspaceFile } from "./tree-sitter-index.js";
 import { LocalEnvironment } from "./resources.js";
-import { CodemodeSandbox, type CodemodeRunOptions } from "@earendil-works/pi-codemode";
+import { CodemodeSandbox, type CodemodeRunOptions, type CodemodeSandboxOptions } from "@earendil-works/pi-codemode";
 import { parseCodemodeSource } from "@earendil-works/pi-codemode/source";
 import { defineTool, type Agent, type Extension, type ToolRegistration } from "@earendil-works/pi-durable";
 import { CODEMODE_TOOL_NAME, createCodemodeExtension, type CodemodeToolInput } from "@earendil-works/pi-durable/codemode";
+import { type TelemetryContext, type TelemetrySpan } from "@earendil-works/pi-telemetry";
 
+import { isObservingTelemetry, isTelemetrySpan, type HushCodemodeDenialReason } from "./telemetry.js";
 import type { WasmAssets } from "./wasm-assets.js";
 
 const maxScriptBytes = 32 * 1024;
@@ -132,15 +134,55 @@ function createIndexFileTool(wasm: WasmAssets | undefined) {
 
 const allowedTools = new Set(["inspect_file", "list_files", "grep_files", "index_file"]);
 const discovery = new Set(["api", "searchTools", "describeTool", "describeNamespace"]);
+const scriptTooLargeError = "Codemode source exceeds 32 KiB";
+const workerLimitError = "Codemode worker limit reached";
+const callNotAllowedError = "Call is not allowed in Hush Codemode";
+const callLimitError = `Codemode permits at most ${maxCalls} calls per script`;
+const callArgsTooLargeError = "Codemode call arguments are too large";
+
+function recordCodemodeDenial(
+  telemetry: TelemetryContext | undefined,
+  reason: HushCodemodeDenialReason,
+): void {
+  if (!isObservingTelemetry(telemetry)) return;
+  if (isTelemetrySpan(telemetry)) {
+    telemetry.setAttributes({
+      "hush.codemode.denied": true,
+      "hush.codemode.denial_reason": reason,
+    });
+    telemetry.addEvent("hush.codemode.denied", { reason });
+  }
+}
+
+interface WorkspaceSandboxOptions extends CodemodeSandboxOptions {
+  readonly onDenial?: (reason: HushCodemodeDenialReason) => void;
+}
+
 class WorkspaceSandbox extends CodemodeSandbox {
+  readonly #onDenial?: (reason: HushCodemodeDenialReason) => void;
+
+  constructor(options: WorkspaceSandboxOptions) {
+    super(options);
+    this.#onDenial = options.onDenial;
+  }
+
   override start(code: string, options: CodemodeRunOptions) {
+    const onDenial = this.#onDenial;
     const run = super.start(code, { ...options, onCall(call) {
       // Enforce the capability at the bridge, including during replay: the
       // persisted tool discovery list from an earlier attempt is not authority.
-      if (call.target === "tool" ? !allowedTools.has(call.name) : !discovery.has(call.name))
-        throw new Error("Call is not allowed in Hush Codemode");
-      if (call.id > maxCalls) throw new Error(`Codemode permits at most ${maxCalls} calls per script`);
-      if (Buffer.byteLength(JSON.stringify(call.args) ?? "") > 4096) throw new Error("Codemode call arguments are too large");
+      if (call.target === "tool" ? !allowedTools.has(call.name) : !discovery.has(call.name)) {
+        onDenial?.("call_not_allowed");
+        throw new Error(callNotAllowedError);
+      }
+      if (call.id > maxCalls) {
+        onDenial?.("call_limit");
+        throw new Error(callLimitError);
+      }
+      if (Buffer.byteLength(JSON.stringify(call.args) ?? "") > 4096) {
+        onDenial?.("args_too_large");
+        throw new Error(callArgsTooLargeError);
+      }
       options.onCall(call);
     } });
     return {
@@ -156,10 +198,23 @@ function scriptAgent(agent: Agent): Agent {
   return { ...agent, callable: agent.callable.filter(tool => allowedTools.has(tool.name)), extensions: [] };
 }
 
-export function workspaceCodemode(assets: WasmAssets | undefined) {
+export function workspaceCodemode(
+  assets: WasmAssets | undefined,
+  telemetry?: TelemetryContext | (() => TelemetryContext | undefined),
+) {
   let wasm: Promise<WebAssembly.Module> | undefined;
   let workerUrl: URL | undefined;
   let workers = 0;
+  const activeBoundedSpans = new Set<TelemetrySpan>();
+  const recordSandboxDenial = (reason: HushCodemodeDenialReason) => {
+    if (activeBoundedSpans.size === 1) {
+      const [activeSpan] = activeBoundedSpans;
+      recordCodemodeDenial(activeSpan, reason);
+      return;
+    }
+    const target = typeof telemetry === "function" ? telemetry() : telemetry;
+    recordCodemodeDenial(target, reason);
+  };
   const sandbox = new WorkspaceSandbox({
     // The worker launcher awaits this getter before reading workerUrl on the
     // first execution, not when Durable registers the tool. Deduplicate concurrent calls.
@@ -178,10 +233,14 @@ export function workspaceCodemode(assets: WasmAssets | undefined) {
     get workerUrl() { return workerUrl; },
     memoryLimitBytes: 32 * 1024 * 1024,
     acquireWorker() {
-      if (workers >= maxWorkers) throw new Error("Codemode worker limit reached");
+      if (workers >= maxWorkers) {
+        recordSandboxDenial("worker_limit");
+        throw new Error(workerLimitError);
+      }
       workers++;
       return () => { workers--; };
     },
+    onDenial: recordSandboxDenial,
   });
   const indexFile = createIndexFileTool(assets);
   const upstream = createCodemodeExtension({ sandbox, models: false, inlineBudget: declarationBudget });
@@ -196,20 +255,62 @@ export function workspaceCodemode(assets: WasmAssets | undefined) {
     outputLimits: { maxBytes: maxOutputBytes, maxLines: maxOutputLines },
     async execute(args, api, ctx) {
       const { code: source } = args as CodemodeToolInput;
-      if (Buffer.byteLength(source) > maxScriptBytes)
-        return { output: [{ type: "text", text: "Codemode source exceeds 32 KiB" }], isError: true };
+      if (Buffer.byteLength(source) > maxScriptBytes) {
+        recordCodemodeDenial(ctx.telemetry, "script_too_large");
+        return { output: [{ type: "text", text: scriptTooLargeError }], isError: true };
+      }
       const { code, options } = parseCodemodeSource(source);
+      const timeoutClamped = options.timeoutMs !== undefined && options.timeoutMs > maxTimeMs;
+      const outputTokensClamped = options.maxOutputTokens !== undefined && options.maxOutputTokens > maxOutputTokens;
+      const limitsClamped = timeoutClamped || outputTokensClamped;
       const limits = {
         timeout_ms: Math.min(options.timeoutMs ?? maxTimeMs, maxTimeMs),
         max_output_tokens: Math.min(options.maxOutputTokens ?? maxOutputTokens, maxOutputTokens),
       };
-      // Supply a deadline even if the model omits one; Durable saves it in
-      // the replay journal. Hide env from Codemode itself so it cannot spill
-      // output to disk. Nested tools get their own unmodified execution API.
-      return tool.execute({ code: `// @options: ${JSON.stringify(limits)}\n${code}` }, {
-        ...api, env: undefined,
-        agent: async context => scriptAgent(await api.agent(context)),
-      }, ctx);
+      const hasSpan = isTelemetrySpan(ctx.telemetry);
+      if (hasSpan) {
+        ctx.telemetry.setAttributes({
+          "hush.codemode.limits_clamped": limitsClamped,
+          "hush.codemode.timeout_clamped": timeoutClamped,
+          "hush.codemode.output_tokens_clamped": outputTokensClamped,
+        });
+      }
+      let nestedCalls = 0;
+      const executeTool = ((name, toolArgs, toolCtx, opts) => {
+        nestedCalls++;
+        return opts?.wait === false
+          ? api.executeTool(name, toolArgs, toolCtx, opts)
+          : api.executeTool(name, toolArgs, toolCtx, opts);
+      }) as typeof api.executeTool;
+      if (hasSpan) activeBoundedSpans.add(ctx.telemetry);
+      try {
+        // Supply a deadline even if the model omits one; Durable saves it in
+        // the replay journal. Hide env from Codemode itself so it cannot spill
+        // output to disk. Nested tools get their own unmodified execution API.
+        const result = await tool.execute({ code: `// @options: ${JSON.stringify(limits)}\n${code}` }, {
+          ...api, env: undefined,
+          agent: async context => scriptAgent(await api.agent(context)),
+          executeTool,
+        }, ctx);
+        const isPark = "kind" in result;
+        if (hasSpan && !isPark) {
+          if (limitsClamped) {
+            ctx.telemetry.addEvent("hush.codemode.limits_clamped", {
+              timeout_clamped: timeoutClamped,
+              output_tokens_clamped: outputTokensClamped,
+            });
+          }
+          ctx.telemetry.setAttributes({ "hush.codemode.nested_calls": nestedCalls });
+        }
+        return result;
+      } catch (err) {
+        if (hasSpan) {
+          ctx.telemetry.setAttributes({ "hush.codemode.nested_calls": nestedCalls });
+        }
+        throw err;
+      } finally {
+        if (hasSpan) activeBoundedSpans.delete(ctx.telemetry);
+      }
     },
   };
   const extension: Extension = {

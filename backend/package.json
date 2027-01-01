@@ -11,6 +11,7 @@
     "@earendil-works/pi-durable": "1.11.0",
     "@earendil-works/pi-mcp": "1.11.0",
     "@earendil-works/pi-schema": "1.11.0",
+    "@earendil-works/pi-telemetry": "1.11.0",
     "@hush/server": "0.0.0",
     "proper-lockfile": "4.1.2",
     "web-tree-sitter": "^0.25.10",

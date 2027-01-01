@@ -18,6 +18,7 @@ import { isParentWriter, liveWriter, writerBusy } from "./subagent-writers.js";
 import { isMcpTool, matchesMcpOffer } from "./mcp-tools.js";
 import { modelSearchName } from "./model-search.js";
 import { loadSkillName } from "./workspace-skills.js";
+import { isObservingTelemetry, traceHushIn, type HushToolPolicyReason, type HushToolProfile } from "./telemetry.js";
 import type { WorkspaceTrust } from "./workspace-trust.js";
 
 export const assignedToolPolicyKind = "hush.assigned-tool-policy";
@@ -31,6 +32,19 @@ export type AssignedProfile = { kind: "read-only"; workspace: ExecutionWorkspace
 
 type Profile = AssignedProfile | { kind: "default"; workspace: ExecutionWorkspace | null } | { kind: "disabled" };
 const disabled = { kind: "disabled" } as const;
+
+function telemetryProfileKind(profile: Profile): HushToolProfile {
+  switch (profile.kind) {
+    case "default":
+    case "read-only":
+    case "subagent-write":
+    case "worker":
+    case "disabled":
+      return profile.kind;
+    default:
+      return "disabled";
+  }
+}
 
 const Assigned = defineDoc<{ pin?: { owner: ConversationId; parent: ConversationId; task: TaskId; profile: AssignedProfile } }>({
   kind: assignedToolPolicyKind, version: 1, scope: "conversation", history: "latest", fork: "initial",
@@ -239,20 +253,23 @@ export class ToolPolicy {
         return pinned(pin);
       }, ctx);
     }
-    if (!allowsTool(profile, name, decision.nested)) return { denied: denial } as const;
+    const profileKind = telemetryProfileKind(profile);
+    if (!allowsTool(profile, name, decision.nested))
+      return { denied: denial, profileKind, nested: decision.nested, reason: "profile_denied" } as const;
     if ("workspace" in profile) {
       try {
-        if (!profile.workspace) return { denied: workspaceChanged } as const;
+        if (!profile.workspace)
+          return { denied: workspaceChanged, profileKind, nested: decision.nested, reason: "workspace_untrusted" } as const;
         const root = profile.kind === "subagent-write" && profile.pwd ? join(profile.workspace.root, profile.pwd) : profile.workspace.root;
         if ((profile.kind === "default" || profile.kind === "subagent-write") && api.env?.cwd !== root)
-          return { denied: workspaceChanged } as const;
+          return { denied: workspaceChanged, profileKind, nested: decision.nested, reason: "workspace_changed" } as const;
         await requireExecutionWorkspace(this.trust, profile.workspace, ctx.abortSignal);
       } catch {
         ctx.abortSignal?.throwIfAborted();
-        return { denied: workspaceChanged } as const;
+        return { denied: workspaceChanged, profileKind, nested: decision.nested, reason: "workspace_changed" } as const;
       }
     }
-    return { profile } as const;
+    return { profile, profileKind, nested: decision.nested } as const;
   }
 
   async threadStartWorkspace(api: ToolExecutionApi, ctx: Context) {
@@ -322,19 +339,44 @@ export class ToolPolicy {
       sameExecutionWorkspace(value.profile.workspace, expected);
   }
 
+  async #recordPolicy(
+    api: ToolExecutionApi,
+    ctx: Context,
+    name: string,
+    nested: boolean,
+    profile: HushToolProfile,
+    allowed: boolean,
+    reason: HushToolPolicyReason,
+  ) {
+    if (!isObservingTelemetry(ctx.telemetry)) return;
+    await traceHushIn("hush.tool.policy", {
+      "conversation.id": api.conversationId,
+      "tool.name": name,
+      nested,
+    }, (policyCtx) => {
+      policyCtx.telemetry.setAttributes({ profile, allowed, reason });
+    }, ctx);
+  }
+
   #protect(tool: ToolRegistration): ToolRegistration {
     const { name } = tool;
     return { ...tool, execute: async (args, api, ctx) => {
       const decision = await this.#authorize(name, api, ctx);
-      if (decision.denied !== undefined) return failure(decision.denied);
-      const { profile } = decision;
+      if (decision.denied !== undefined) {
+        await this.#recordPolicy(api, ctx, name, decision.nested, decision.profileKind, false, decision.reason);
+        return failure(decision.denied);
+      }
+      const { profile, profileKind, nested } = decision;
       if ((name === "read" || name === "inspect_file") && profile.kind !== "default" && profile.kind !== "subagent-write" && "workspace" in profile) {
         const { offset, limit } = args as { path: string; offset?: number; limit?: number };
         const w = profile.workspace!, path = "pwd" in profile && profile.pwd ? delegatePath(profile.pwd, (args as { path: unknown }).path) : (args as { path: unknown }).path;
         // Direct read retains line slicing, but restricted profiles do not
         // use the general coding read's path resolution or image ingestion.
-        if (!allowedExecutionPath(w.root, path, this.protectedDirs, this.checkouts) || "paths" in profile && !profile.paths.includes(path))
+        if (!allowedExecutionPath(w.root, path, this.protectedDirs, this.checkouts) || "paths" in profile && !profile.paths.includes(path)) {
+          await this.#recordPolicy(api, ctx, name, nested, profileKind, false, "path_denied");
           return failure(workspaceFileError);
+        }
+        await this.#recordPolicy(api, ctx, name, nested, profileKind, true, "allowed");
         try {
           const { text } = await readExecutionText(this.trust, w, path, ctx.abortSignal);
           if (name === "inspect_file") return { output: [], structuredOutput: text };
@@ -354,18 +396,25 @@ export class ToolPolicy {
         const root = profile.workspace.root;
         const blocked = await api.commit(async tx => {
           if (isMcpTool(name) && !await matchesMcpOffer(tx, api.taskId, tool))
-            return "MCP declaration changed or unavailable. Use mcp_search to reload before calling it.";
+            return { message: "MCP declaration changed or unavailable. Use mcp_search to reload before calling it.", reason: "mcp_stale" as const };
           const writer = await liveWriter(tx, api.conversationId, root);
-          if (writer !== undefined) return writerBusy(writer);
+          if (writer !== undefined) return { message: writerBusy(writer), reason: "writer_busy" as const };
         }, ctx);
-        if (blocked) return failure(blocked);
+        if (blocked) {
+          await this.#recordPolicy(api, ctx, name, nested, profileKind, false, blocked.reason);
+          return failure(blocked.message);
+        }
       }
+      await this.#recordPolicy(api, ctx, name, nested, profileKind, true, "allowed");
       const output = await tool.execute(args, api, ctx);
       if (name === "codemode" || isMcpTool(name)) {
         // Recheck before releasing external results or replayed Codemode
         // results that did not need to dispatch an inner tool again.
         const current = await this.#authorize(name, api, ctx);
-        if (current.denied !== undefined) return failure(current.denied);
+        if (current.denied !== undefined) {
+          await this.#recordPolicy(api, ctx, name, current.nested, current.profileKind, false, "post_check_denied");
+          return failure(current.denied);
+        }
       }
       return output;
     } };

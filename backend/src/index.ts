@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
 import { createModels, InMemoryCredentialStore, type Models } from "@earendil-works/pi-ai";
+import { NOOP_TELEMETRY_CONTEXT, type TelemetryContext } from "@earendil-works/pi-telemetry";
 import {
   AgentDoc, createRegistry, Harness, hook, LiveDoc, MemoryStorage, ROOT_CONVERSATION_ID, ToolTask, type AgentChange, type Conversation,
   type ConversationId, type Extension, type HarnessSettings,
@@ -68,9 +69,12 @@ import { threadRead } from "./thread-read.js";
 import { openMetricsStore, type MetricsStore } from "./metrics-store.js";
 import { MetricsCollector } from "./metrics-telemetry.js";
 import { MetricsQueryService } from "./metrics-query.js";
+import { composeTelemetry, recordRequestRejected, type HushRejectionReason, type HushRequestRole } from "./telemetry.js";
 import { startChannelRuntime, type ChannelAdapter, type ChannelRuntime } from "./channels/index.js";
 import { customizeCodingTools } from "./coding-tools.js";
 import { createIndexExtension } from "./tree-sitter-index.js";
+import { compactionTelemetryHook, requestTelemetryHook } from "./request-telemetry.js";
+import { toolTelemetryHook } from "./tool-telemetry.js";
 import { permanentErrorGuard } from "./retry-guard.js";
 
 const coding: Extension = customizeCodingTools(CodingTools);
@@ -84,7 +88,7 @@ const hushSettings: HarnessSettings = {
   steeringMode: "one-at-a-time", followUpMode: "one-at-a-time",
 };
 
-export async function loadModels(config: BackendConfig) {
+export async function loadModels(config: BackendConfig, getTelemetry?: () => TelemetryContext | undefined) {
   registerBundledOAuthFlows();
   await privateDirectory(config.agentDir, !config.ephemeral, config.ephemeral);
   const writes = new ProfileWrites();
@@ -96,7 +100,7 @@ export async function loadModels(config: BackendConfig) {
     { legacyPath: join(config.agentDir, "openrouter-models.json") },
   );
   const secretVars = new Set<string>();
-  const runtime = await createHushModels(credentials, join(config.agentDir, "models.json"), openRouterStore, secretVars);
+  const runtime = await createHushModels(credentials, join(config.agentDir, "models.json"), openRouterStore, secretVars, getTelemetry);
   if (config.faux) runtime.setProvider(makeFaux(config.ephemeral));
   return { runtime, writes, secretVars };
 }
@@ -115,6 +119,7 @@ export interface RunningBackend {
 
 export interface StartBackendOptions {
   readonly channelAdapters?: readonly ChannelAdapter[];
+  readonly telemetry?: TelemetryContext;
 }
 
 export async function startBackend(config: BackendConfig, options?: StartBackendOptions): Promise<RunningBackend> {
@@ -226,8 +231,13 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
     if (config.dataDir) wasm = await WasmAssets.open(import.meta.url);
     if (manifest?.format !== 1) await checkSocket(config.socket, config.ephemeral ? "refuse" : "clean");
     compatibleStore = manifest?.format !== 1;
+    const externalTelemetry = options?.telemetry ?? NOOP_TELEMETRY_CONTEXT;
+    const secondaryTelemetryError = (label: string) => log(label);
+    let telemetry: TelemetryContext = externalTelemetry !== NOOP_TELEMETRY_CONTEXT
+      ? composeTelemetry(NOOP_TELEMETRY_CONTEXT, externalTelemetry, { onSecondaryError: secondaryTelemetryError })
+      : NOOP_TELEMETRY_CONTEXT;
     let modelIssue: ModelOverlayError | undefined;
-    const runtime = await loadModels(config).then(models => (hushModels = models).runtime).catch(error => {
+    const runtime = await loadModels(config, () => telemetry).then(models => (hushModels = models).runtime).catch(error => {
       if (!(error instanceof ModelOverlayError)) throw error;
       if (!manifest) {
         log(error.message); // bounded and redacted by the overlay loader
@@ -259,7 +269,16 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
       managedCheckouts(protectedDirs[1]!)) : undefined;
     const paneRouting = policy && !modelIssue ? new PaneRouting(new PaneRoutes()) : undefined;
     const rawPrompt = resources.extension(() => h, !!trust);
-    const prompt: Extension = { ...rawPrompt, hooks: [...rawPrompt.hooks ?? [], permanentErrorGuard()] };
+    const prompt: Extension = {
+      ...rawPrompt,
+      hooks: [
+        ...rawPrompt.hooks ?? [],
+        requestTelemetryHook(() => h),
+        compactionTelemetryHook(),
+        toolTelemetryHook(),
+        permanentErrorGuard(),
+      ],
+    };
     // Keep the prompt extension name so persisted threads get the same
     // request policy and the new loader without changing their selection.
     const withWorkspaceChanges: Extension = trust ? {
@@ -282,7 +301,7 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
       ],
     } : prompt;
     if (config.dataDir && localSettings.codemode === true) {
-      codemode = (await import("./codemode.js")).workspaceCodemode(wasm);
+      codemode = (await import("./codemode.js")).workspaceCodemode(wasm, () => telemetry);
     }
     const indexTool = config.dataDir && (localSettings.indexTool === true || process.env.HUSH_INDEX_TOOL === "1")
       ? createIndexExtension(wasm) : undefined;
@@ -316,7 +335,7 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
     const subagentGit = policy && trust && !config.faux && !modelIssue ? delegateGit(trust, policy) : undefined;
     const subagents = policy && trust && subagentGit
       ? new Subagents(() => h!, trust, policy, withWorkspaceChanges, codingTools, subagentGit,
-        () => runtime, (model, level) => validateSelection(model, level)) : undefined;
+        () => runtime, (model, level) => validateSubagentSelection(model, level)) : undefined;
     // The tool calls ToolPolicy directly so it can carry the authorized pin.
     if (subagents) base.push(subagents.extension);
     // Registered after subagents so pending workers merge before unreported
@@ -348,16 +367,37 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
       ...selection, cwd: resources.directory(cwd), ...defaultModel(),
       compaction: config.faux ? { enabled: false } : hushSettings.compaction,
     });
-    const requireModel: NativeHost["requireModel"] = refuseWork ? async () => refuseWork() : !config.faux ? async model => {
+    const makeRequireModel = (role: HushRequestRole): NativeHost["requireModel"] => refuseWork ? async model => {
+      const knownProvider = model?.provider && runtime.getProvider(model.provider) ? model.provider : undefined;
+      const installed = !!(model && runtime.getModel(model.provider, model.modelId));
+      await recordRequestRejected(telemetry, {
+        role,
+        reason: "read_only",
+        stage: "require_model",
+        ...(knownProvider !== undefined ? { provider: knownProvider } : {}),
+        ...(installed && model ? { model: model.modelId } : {}),
+      });
+      refuseWork();
+    } : !config.faux ? async model => {
       // Pi AI reads and resolves auth at each provider request.
-      let installed = false, diagnostic: string | undefined;
+      let installed = false, diagnostic: string | undefined, authThrew = false;
       try {
         installed = !!(model && runtime.getModel(model.provider, model.modelId));
         if (installed && model && await runtime.checkAuth(model.provider, { signal: AbortSignal.timeout(5_000) })) return;
       } catch (error) {
+        authThrew = true;
         // Only Hush's fixed diagnostic strings may cross the socket.
         diagnostic = credentialAdvice(error);
       }
+      const reason: HushRejectionReason = !installed ? "missing_model" : authThrew ? "credential_error" : "missing_credentials";
+      const knownProvider = model?.provider && runtime.getProvider(model.provider) ? model.provider : undefined;
+      await recordRequestRejected(telemetry, {
+        role,
+        reason,
+        stage: "require_model",
+        ...(knownProvider !== undefined ? { provider: knownProvider } : {}),
+        ...(installed && model ? { model: model.modelId } : {}),
+      });
       const error = new WireError("invalid_request");
       error.message = diagnostic ?? (!installed ? "Selected model unavailable. Restore the model on the backend host or choose another with /model."
         : model?.provider === "openai-codex" ?
@@ -366,9 +406,36 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
         : "Selected model unavailable. Configure provider credentials on the backend host or choose another with /model.");
       throw error;
     } : undefined;
-    const validateSelection = nativeSelectionValidator(runtime, requireModel);
-    const checkAdmission: NativeHost["checkAdmission"] = config.faux || modelIssue ? planAdmission : async (tx, id, operation) => {
-      await planAdmission?.(tx, id, operation);
+    const requireModel = makeRequireModel("turn");
+    const validateSelection = nativeSelectionValidator(runtime, requireModel, { telemetry: () => telemetry, role: "turn" });
+    const validateSubagentSelection = nativeSelectionValidator(runtime, makeRequireModel("subagent"), { telemetry: () => telemetry, role: "subagent" });
+    const admissionRole = async (
+      tx: Parameters<NonNullable<NativeHost["checkAdmission"]>>[0],
+      id: ConversationId,
+      operation: Parameters<NonNullable<NativeHost["checkAdmission"]>>[2],
+    ): Promise<HushRequestRole> => {
+      if (operation === "compact") return "compaction";
+      try {
+        if ((await tx.conversation(id))?.owner) return "subagent";
+      } catch { /* fall back to turn */ }
+      return "turn";
+    };
+    const checkAdmission: NativeHost["checkAdmission"] = async (tx, id, operation) => {
+      if (planAdmission) {
+        try {
+          await planAdmission(tx, id, operation);
+        } catch (error) {
+          await recordRequestRejected(telemetry, {
+            role: await admissionRole(tx, id, operation),
+            reason: "admission_blocked",
+            stage: "admission",
+            "conversation.id": id,
+            operation,
+          });
+          throw error;
+        }
+      }
+      if (config.faux || modelIssue) return;
       if (operation === "configure" || operation === "reset") return;
       const agent = await tx.doc(AgentDoc, id);
       const { model, thinkingLevel, modelTools } = agent;
@@ -379,12 +446,35 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
       }
       // A cached selection can disappear while history and settings remain usable.
       // Guard the effective selection in the same commit, without resolving auth.
-      if (model?.provider === "openrouter") requireInstalledSelection(runtime, model, thinkingLevel ?? "off");
+      if (model?.provider === "openrouter") {
+        try {
+          requireInstalledSelection(runtime, model, thinkingLevel ?? "off");
+        } catch {
+          requireInstalledSelection(runtime, model, thinkingLevel ?? "off", {
+            telemetry,
+            role: await admissionRole(tx, id, operation),
+            stage: "admission",
+            conversationId: id,
+            operation,
+          });
+        }
+      }
     };
     const acpAdmission = new AcpAdmissionControl();
     const guardedAdmission: NativeHost["checkAdmission"] = async (tx, id, operation) => {
-      acpAdmission.check(id, operation);
-      await checkAdmission?.(tx, id, operation);
+      try {
+        acpAdmission.check(id, operation);
+      } catch (error) {
+        await recordRequestRejected(telemetry, {
+          role: await admissionRole(tx, id, operation),
+          reason: "admission_blocked",
+          stage: "admission",
+          "conversation.id": id,
+          operation,
+        });
+        throw error;
+      }
+      await checkAdmission(tx, id, operation);
     };
     const host: NativeHost = {
       defaults, requireModel, checkAdmission: guardedAdmission, validateSelection,
@@ -420,6 +510,9 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
       },
     };
     const worktrees = config.dataDir && trust ? new ThreadWorktrees(config.dataDir, trust) : undefined;
+    const metricsObserverTelemetry = externalTelemetry !== NOOP_TELEMETRY_CONTEXT
+      ? composeTelemetry(NOOP_TELEMETRY_CONTEXT, externalTelemetry, { onSecondaryError: secondaryTelemetryError })
+      : undefined;
     if (modernStore) {
       try {
         metricsStore = await openMetricsStore({
@@ -428,16 +521,36 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
           storeId: storeIdentity.storeId,
         });
         if (metricsStore) {
-          metrics = new MetricsCollector({ store: metricsStore, defaultCwd: config.cwd, onError: label => log(label) });
+          metrics = new MetricsCollector({
+            store: metricsStore,
+            defaultCwd: config.cwd,
+            onError: label => log(label),
+            telemetry: metricsObserverTelemetry,
+          });
         }
       } catch {
         log("metrics_open_failed");
       }
     }
+    telemetry = composeTelemetry(
+      metrics?.telemetry ?? NOOP_TELEMETRY_CONTEXT,
+      externalTelemetry,
+      { onSecondaryError: secondaryTelemetryError },
+    );
+    const titleTelemetry = (hint?: { conversationId?: number; cwd?: string }) => composeTelemetry(
+      metrics?.titleTelemetry(hint) ?? NOOP_TELEMETRY_CONTEXT,
+      externalTelemetry,
+      { onSecondaryError: secondaryTelemetryError },
+    );
+    const routerTelemetry = (hint?: { conversationId?: number; cwd?: string }) => composeTelemetry(
+      metrics?.routerTelemetry(hint) ?? NOOP_TELEMETRY_CONTEXT,
+      externalTelemetry,
+      { onSecondaryError: secondaryTelemetryError },
+    );
     const plans = modernStore && !modelIssue && trust && authorizeWork && worktrees
       ? new Plans(() => h!, () => store, cwd => resources.directory(cwd), { authorize: authorizeWork, requireModel, agent: selection, trust },
         { checkout: worktrees, defaults, validateSelection,
-          name: (ref, title, steps, signal, cwd) => generatePlanWorktreeName(runtime, ref, title, steps, signal, metrics?.titleTelemetry({ cwd: cwd ?? config.cwd })) }) : undefined;
+          name: (ref, title, steps, signal, cwd) => generatePlanWorktreeName(runtime, ref, title, steps, signal, titleTelemetry({ cwd: cwd ?? config.cwd })) }) : undefined;
     if (plans) registry.install(plans.extension);
     const store = config.dataDir ? await openNodeSqliteStorage(join(config.dataDir, "history.sqlite")) : new MemoryStorage();
     const settings = { ...hushSettings, extensions: base,
@@ -445,7 +558,7 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
     };
     const harness = h = await Harness.open(metrics?.retainHistory(store) ?? store, {
       models: runtime, registry, settings, readOnly: !!modelIssue,
-      telemetry: metrics?.telemetry,
+      telemetry,
       env: async ({ cwd, conversationId, read }, ctx) => {
         const deniedEnv = hushModels?.secretVars;
         const assigned = await policy?.assignedEnvironment(conversationId, cwd, read, ctx);
@@ -465,7 +578,7 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
       : await h.root(context, { agent: await defaults(config.cwd, context) });
     if (!root) throw modelIssue; // A store without a root has no history to serve.
     // A failed run's workers end with it; see Subagents.watchFailures.
-    if (subagents && !modelIssue) stopSubagentWatch = subagents.watchFailures();
+    if (subagents && !modelIssue) stopSubagentWatch = subagents.watchFailures(telemetry);
     let connected = false;
     let quiescentSince: number | undefined;
     const check = () => {
@@ -503,7 +616,7 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
     }
     if (worktrees) {
       const title = !modelIssue && config.threadTitleModel
-        ? threadTitleGenerator(runtime, config.threadTitleModel, meta => metrics?.titleTelemetry({ conversationId: meta?.conversationId, cwd: meta?.cwd ?? config.cwd })) : undefined;
+        ? threadTitleGenerator(runtime, config.threadTitleModel, meta => titleTelemetry({ conversationId: meta?.conversationId, cwd: meta?.cwd ?? config.cwd })) : undefined;
       threadDirectory = new ThreadDirectory(harness, config.cwd, defaults, worktrees, title, readOnlyReason);
       images = new ImageFitter(runtime, wasm);
     }
@@ -514,7 +627,7 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
       gitDiff?.invalidate();
       workspaceFiles?.grantsChanged();
     });
-    const loadedContext = trust && config.dataDir ? new LoadedContext(harness, resources, trust) : undefined;
+    const loadedContext = trust && config.dataDir ? new LoadedContext(harness, resources, trust, () => telemetry) : undefined;
     const settingsHost = config.dataDir && useStoredDefaults
       ? new StandaloneSettingsHost(config.agentDir, runtime, localSettings, settings => { localSettings = settings; }) : undefined;
     const metricsQuery = metricsStore && metrics
@@ -545,6 +658,7 @@ export async function startBackend(config: BackendConfig, options?: StartBackend
         resolveDirectory: cwd => resources.directory(cwd),
         onWarn: label => log(label),
         adapters: options?.channelAdapters,
+        telemetry: routerTelemetry({ cwd: config.cwd }),
       });
     }
     if (!closing && !config.ephemeral && !config.faux && !modelIssue) {

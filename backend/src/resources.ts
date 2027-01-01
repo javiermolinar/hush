@@ -4,8 +4,10 @@ import type { Context } from "@earendil-works/chord/context";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import type { ShellExecOptions } from "@earendil-works/pi-durable/env";
 import { defineExtension, section, type Harness, type Extension, type PromptSection } from "@earendil-works/pi-durable";
+import { NOOP_TELEMETRY_CONTEXT, type TelemetryContext } from "@earendil-works/pi-telemetry";
 import type { InstructionSource } from "../../server/src/loaded-context.js";
 import { environmentPrompt } from "./client-environment.js";
+import { isObservingTelemetry, startHushSpan, traceHushIn, type HushShellExecOutcome } from "./telemetry.js";
 import { readScopedText } from "./workspace-file.js";
 import { workspaceAncestors } from "./workspace-ancestors.js";
 import { loadSkillName, type StandaloneSkills } from "./workspace-skills.js";
@@ -167,7 +169,99 @@ export class LocalEnvironment extends NodeExecutionEnv {
   constructor(cwd: string, readonly requestedCwd = cwd, private readonly deniedEnv?: ReadonlySet<string>) { super({ cwd }); }
 
   override exec(command: string | readonly string[], options: ShellExecOptions | undefined, ctx: Context) {
-    return super.exec(command, { ...options, inheritEnv: false, env: { ...buildToolEnv(this.deniedEnv), ...options?.env } }, ctx);
+    const env = { ...buildToolEnv(this.deniedEnv), ...options?.env };
+    if (!isObservingTelemetry(ctx?.telemetry)) {
+      return super.exec(command, { ...options, inheritEnv: false, env }, ctx);
+    }
+    const startedAtMs = Date.now();
+    const startMono = performance.now();
+    return traceHushIn(
+      "hush.shell.exec",
+      {
+        is_argv: Array.isArray(command),
+        has_timeout: options?.timeout !== undefined,
+        ...(options?.timeout !== undefined ? { timeout_sec: options.timeout } : {}),
+        has_spill: options?.spill !== undefined,
+        started_at_ms: startedAtMs,
+      },
+      async (execCtx) => {
+        execCtx.telemetry.addEvent("hush.shell.start", { started_at_ms: startedAtMs });
+        let firstOutputAtMs: number | undefined;
+        let lastOutputAtMs: number | undefined;
+        let firstOutputMono: number | undefined;
+        let lastOutputMono: number | undefined;
+        let longestSilenceMs = 0;
+        let stdoutBytes = 0;
+        let stderrBytes = 0;
+        let outputChunks = 0;
+
+        const callerOnOutput = options?.onOutput;
+        const observedOnOutput: NonNullable<ShellExecOptions["onOutput"]> = (text, callbackCtx, info) => {
+          const nowMono = performance.now();
+          const nowWall = Date.now();
+          const chunkBytes = Buffer.byteLength(text, "utf8") + (info.skipped?.bytes ?? 0);
+          if (info.stream === "stderr") stderrBytes += chunkBytes;
+          else stdoutBytes += chunkBytes;
+          outputChunks += 1;
+          if (firstOutputMono === undefined) {
+            firstOutputMono = nowMono;
+            firstOutputAtMs = nowWall;
+          } else if (lastOutputMono !== undefined) {
+            const gap = Math.max(0, nowMono - lastOutputMono);
+            if (gap > longestSilenceMs) longestSilenceMs = gap;
+          }
+          lastOutputMono = nowMono;
+          lastOutputAtMs = nowWall;
+          callerOnOutput?.(text, callbackCtx, info);
+        };
+
+        let result: Awaited<ReturnType<NodeExecutionEnv["exec"]>>;
+        try {
+          result = await super.exec(
+            command,
+            { ...options, inheritEnv: false, env, onOutput: observedOnOutput },
+            execCtx,
+          );
+        } catch (error) {
+          execCtx.telemetry.setStatus({
+            status: "error",
+            error: { name: "Error", message: "shell_exec_error" },
+          });
+          throw error;
+        }
+        const endMono = performance.now();
+        const durationMs = Math.max(0, endMono - startMono);
+        const outcome: HushShellExecOutcome = result.ok ? "exit" : result.error.code;
+        const spilled = result.ok
+          ? result.value.spillPath !== undefined
+          : result.error.spillPath !== undefined;
+
+        execCtx.telemetry.setAttributes({
+          outcome,
+          duration_ms: durationMs,
+          stdout_bytes: stdoutBytes,
+          stderr_bytes: stderrBytes,
+          output_bytes: stdoutBytes + stderrBytes,
+          output_chunks: outputChunks,
+          longest_silence_ms: longestSilenceMs,
+          spilled,
+          ...(result.ok ? { exit_code: result.value.exitCode } : {}),
+          ...(firstOutputAtMs !== undefined ? { first_output_at_ms: firstOutputAtMs } : {}),
+          ...(lastOutputAtMs !== undefined ? { last_output_at_ms: lastOutputAtMs } : {}),
+          ...(firstOutputMono !== undefined ? { first_output_ms: Math.max(0, firstOutputMono - startMono) } : {}),
+          ...(lastOutputMono !== undefined ? { last_output_ms: Math.max(0, lastOutputMono - startMono) } : {}),
+          ...(lastOutputMono !== undefined ? { exit_after_last_output_ms: Math.max(0, endMono - lastOutputMono) } : {}),
+        });
+        if (!result.ok) {
+          execCtx.telemetry.setStatus({
+            status: "error",
+            error: { name: "ExecutionError", message: result.error.code },
+          });
+        }
+        return result;
+      },
+      ctx,
+    );
   }
 }
 
@@ -184,9 +278,47 @@ export class StandaloneResources {
   }
 
   async promptSections(cwd: string, includeWorkspace = true, signal?: AbortSignal,
-      { workspaceAuthorized = false, includeSkills = false } = {}) {
-    const physical = includeWorkspace && !workspaceAuthorized ? await realpath(cwd).catch(() => undefined) : cwd;
-    return standalonePromptSections(this.agentDir, cwd, includeWorkspace ? physical : undefined, signal, includeSkills ? this.catalog : undefined);
+      { workspaceAuthorized = false, includeSkills = false, telemetry }: {
+        workspaceAuthorized?: boolean;
+        includeSkills?: boolean;
+        telemetry?: TelemetryContext;
+      } = {}) {
+    const assemble = async () => {
+      const physical = includeWorkspace && !workspaceAuthorized ? await realpath(cwd).catch(() => undefined) : cwd;
+      return standalonePromptSections(this.agentDir, cwd, includeWorkspace ? physical : undefined, signal, includeSkills ? this.catalog : undefined);
+    };
+    if (!isObservingTelemetry(telemetry)) return assemble();
+    return startHushSpan(
+      telemetry,
+      "hush.resources.prompt_sections",
+      {
+        include_workspace: includeWorkspace,
+        workspace_authorized: workspaceAuthorized,
+        include_skills: includeSkills,
+      },
+      async (ctx) => {
+        try {
+          const sections = await assemble();
+          ctx.telemetry.setAttributes({
+            section_count: Object.keys(sections).length,
+            has_addendum: sections.addendum !== undefined,
+            has_project_context: sections.project_context !== undefined,
+            has_skills: sections.skills !== undefined,
+          });
+          return sections;
+        } catch (error) {
+          const aborted = signal?.aborted || (error instanceof Error && error.name === "AbortError");
+          ctx.telemetry.setStatus({
+            status: "error",
+            error: {
+              name: aborted ? "AbortError" : (error instanceof Error ? (error.name || "Error") : "Error"),
+              message: aborted ? "aborted" : "prompt_sections_error",
+            },
+          });
+          throw error;
+        }
+      },
+    );
   }
 
   extension(getHarness: () => Harness | undefined, requireWorkspaceEnv = false) {
@@ -199,6 +331,7 @@ export class StandaloneResources {
       return this.promptSections(cwd, !requireWorkspaceEnv || !!input.env, ctx.abortSignal, {
         workspaceAuthorized: requireWorkspaceEnv,
         includeSkills: !!input.env && input.agent.tools.some(tool => tool.name === loadSkillName),
+        telemetry: ctx.telemetry,
       });
     };
     return defineExtension({

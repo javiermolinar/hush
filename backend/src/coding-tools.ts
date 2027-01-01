@@ -2,6 +2,13 @@ import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import type { JsonValue } from "@earendil-works/chord/delta";
 import type { Extension, ToolExecutionResult, ToolRegistration } from "@earendil-works/pi-durable";
+import {
+  isObservingTelemetry,
+  traceHushIn,
+  type HushBashTerminationSource,
+  type HushEditOutcome,
+  type HushSpan,
+} from "./telemetry.js";
 
 export const defaultBashTimeoutSec = 300;
 
@@ -337,6 +344,40 @@ function enrichExit124Diagnostics(
   );
 }
 
+function outputTextBytes(output: ToolExecutionResult["output"]): number {
+  if (!output?.length) return 0;
+  let bytes = 0;
+  for (const part of output) {
+    if (part?.type === "text" && typeof part.text === "string") {
+      bytes += Buffer.byteLength(part.text, "utf8");
+    }
+  }
+  return bytes;
+}
+
+function recordBashTelemetry(
+  span: HushSpan<"hush.tool.bash"> | undefined,
+  defaultedTimeout: boolean,
+  outcome: {
+    termination_source: HushBashTerminationSource;
+    delivered_bytes: number;
+    truncated: boolean;
+    spilled: boolean;
+    exit_code?: number;
+    is_error: boolean;
+  },
+): void {
+  if (!span) return;
+  span.setAttributes({
+    termination_source: outcome.termination_source,
+    delivered_bytes: outcome.delivered_bytes,
+    truncated: outcome.truncated,
+    spilled: outcome.spilled,
+    ...(outcome.exit_code !== undefined ? { exit_code: outcome.exit_code } : {}),
+    is_error: outcome.is_error,
+  });
+}
+
 function wrapBash(tool: ToolRegistration): ToolRegistration {
   return {
     ...tool,
@@ -344,90 +385,185 @@ function wrapBash(tool: ToolRegistration): ToolRegistration {
     parameters: withTimeoutDefault(tool.parameters),
     execute: async (args, api, ctx) => {
       const input = args && typeof args === "object" ? args as { command: string; timeout?: number } : undefined;
+      const requestedTimeout = typeof input?.timeout === "number" && Number.isFinite(input.timeout) ? input.timeout : undefined;
+      const defaultedTimeout = input?.timeout === undefined;
       const effectiveTimeout = input?.timeout ?? defaultBashTimeoutSec;
+      const effectiveTimeoutAttr = typeof effectiveTimeout === "number" && Number.isFinite(effectiveTimeout)
+        ? effectiveTimeout
+        : defaultBashTimeoutSec;
       const effectiveArgs = input && input.timeout === undefined ? { ...input, timeout: effectiveTimeout } : args;
-      let spillPath: string | undefined;
-      const trackedApi = api && typeof api === "object" && typeof api.diagnostic === "function"
-        ? new Proxy(api, {
-          get(target, prop, receiver) {
-            if (prop === "diagnostic") {
-              return (diagnostic: Parameters<typeof target.diagnostic>[0]) => {
-                if (diagnostic?.code === "full_output" && typeof diagnostic.message === "string") {
-                  const match = /^Full output:\s*(.+)$/.exec(diagnostic.message);
-                  if (match) spillPath = match[1];
-                }
-                return target.diagnostic(diagnostic);
-              };
-            }
-            const value = Reflect.get(target, prop, receiver);
-            return typeof value === "function" ? value.bind(target) : value;
-          },
-        })
-        : api;
-      let res: ToolExecutionResult;
-      try {
-        res = await tool.execute(effectiveArgs, trackedApi, ctx) as ToolExecutionResult;
-      } catch (error) {
-        if (ctx?.abortSignal?.aborted || !(error instanceof Error)) throw error;
-        const timeoutMatch = bashTimeoutError.exec(error.message);
-        const isAbort = error.message === "Command aborted";
-        if (!timeoutMatch && !isAbort) throw error;
-        const retained = typeof api?.retainedOutput === "function" ? api.retainedOutput() : undefined;
-        const rawText = retained?.text ?? "";
-        const truncated = retained?.truncated === true;
-        const formatted = retained ? await formatBashText(rawText, truncated, spillPath) : undefined;
-        const hasOutput = (formatted ?? rawText).length > 0;
-        const suffix = hasOutput ? " Partial output captured before termination is shown above." : " No output was captured before termination.";
-        const diagnostic = timeoutMatch
-          ? {
-            severity: "error" as const,
-            code: "timeout",
-            message: `Command timed out after ${timeoutMatch[1]}s (harness timeout; process terminated).${suffix}`,
+
+      const run = async (runCtx: typeof ctx, span?: HushSpan<"hush.tool.bash">): Promise<ToolExecutionResult> => {
+        let spillPath: string | undefined;
+        const trackedApi = api && typeof api === "object" && typeof api.diagnostic === "function"
+          ? new Proxy(api, {
+            get(target, prop, receiver) {
+              if (prop === "diagnostic") {
+                return (diagnostic: Parameters<typeof target.diagnostic>[0]) => {
+                  if (diagnostic?.code === "full_output" && typeof diagnostic.message === "string") {
+                    const match = /^Full output:\s*(.+)$/.exec(diagnostic.message);
+                    if (match) spillPath = match[1];
+                  }
+                  return target.diagnostic(diagnostic);
+                };
+              }
+              const value = Reflect.get(target, prop, receiver);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          })
+          : api;
+        let res: ToolExecutionResult;
+        try {
+          res = await tool.execute(effectiveArgs, trackedApi, runCtx) as ToolExecutionResult;
+        } catch (error) {
+          if (runCtx?.abortSignal?.aborted) {
+            const retained = typeof api?.retainedOutput === "function" ? api.retainedOutput() : undefined;
+            recordBashTelemetry(span, defaultedTimeout, {
+              termination_source: "aborted",
+              delivered_bytes: 0,
+              truncated: retained?.truncated === true,
+              spilled: spillPath !== undefined,
+              is_error: true,
+            });
+            span?.setStatus({ status: "error", error: { name: "AbortError", message: "aborted" } });
+            throw error;
           }
-          : {
-            severity: "error" as const,
-            code: "aborted",
-            message: `Command aborted before exit.${suffix}`,
+          if (!(error instanceof Error)) {
+            span?.setStatus({ status: "error", error: { name: "Error", message: "bash_error" } });
+            throw error;
+          }
+          const timeoutMatch = bashTimeoutError.exec(error.message);
+          const isAbort = error.message === "Command aborted";
+          if (!timeoutMatch && !isAbort) {
+            span?.setStatus({ status: "error", error: { name: "Error", message: "bash_error" } });
+            throw error;
+          }
+          const retained = typeof api?.retainedOutput === "function" ? api.retainedOutput() : undefined;
+          const rawText = retained?.text ?? "";
+          const truncated = retained?.truncated === true;
+          const formatted = retained ? await formatBashText(rawText, truncated, spillPath) : undefined;
+          const deliveredText = formatted ?? rawText;
+          const hasOutput = deliveredText.length > 0;
+          const suffix = hasOutput ? " Partial output captured before termination is shown above." : " No output was captured before termination.";
+          const diagnostic = timeoutMatch
+            ? {
+              severity: "error" as const,
+              code: "timeout",
+              message: `Command timed out after ${timeoutMatch[1]}s (harness timeout; process terminated).${suffix}`,
+            }
+            : {
+              severity: "error" as const,
+              code: "aborted",
+              message: `Command aborted before exit.${suffix}`,
+            };
+          // Keep output undefined when truncated without a readable spill file so
+          // the harness attaches its retained tail and truncation diagnostic.
+          const output = formatted !== undefined
+            ? (formatted ? [{ type: "text" as const, text: formatted }] : [])
+            : (retained && !truncated ? (rawText ? [{ type: "text" as const, text: rawText }] : []) : undefined);
+          recordBashTelemetry(span, defaultedTimeout, {
+            termination_source: timeoutMatch ? "harness_timeout" : "aborted",
+            delivered_bytes: Buffer.byteLength(deliveredText, "utf8"),
+            truncated,
+            spilled: spillPath !== undefined,
+            is_error: true,
+          });
+          return {
+            ...(output === undefined ? {} : { output }),
+            isError: true,
+            diagnostics: [diagnostic],
           };
-        // Keep output undefined when truncated without a readable spill file so
-        // the harness attaches its retained tail and truncation diagnostic.
-        const output = formatted !== undefined
-          ? (formatted ? [{ type: "text" as const, text: formatted }] : [])
-          : (retained && !truncated ? (rawText ? [{ type: "text" as const, text: rawText }] : []) : undefined);
-        return {
-          ...(output === undefined ? {} : { output }),
-          isError: true,
-          diagnostics: [diagnostic],
-        };
+        }
+        const so = res.structuredOutput && typeof res.structuredOutput === "object" && !Array.isArray(res.structuredOutput)
+          ? res.structuredOutput as Record<string, JsonValue>
+          : undefined;
+        if (!so || typeof so.output !== "string") {
+          recordBashTelemetry(span, defaultedTimeout, {
+            termination_source: "exit",
+            delivered_bytes: outputTextBytes(res.output),
+            truncated: false,
+            spilled: spillPath !== undefined,
+            is_error: res.isError === true,
+          });
+          return res;
+        }
+        const text = await formatBashText(
+          so.output,
+          so.truncated === true,
+          typeof so.fullOutputPath === "string" ? so.fullOutputPath : spillPath,
+        );
+        const note = process.env.HUSH_FILE_TOOL_NOTE === "1" && input?.command ? fileToolNote(input.command) : undefined;
+        let finalText = text;
+        if (note) {
+          const baseText = text ?? so.output;
+          finalText = baseText ? `${baseText.replace(/\n$/, "")}\n\n${note}` : note;
+        }
+        const exitCode = typeof so.exitCode === "number" ? so.exitCode : undefined;
+        const diagnostics = exitCode === 124 ? enrichExit124Diagnostics(res.diagnostics, effectiveTimeout) : res.diagnostics;
+        const deliveredText = finalText !== undefined && finalText !== so.output ? finalText : so.output;
+        recordBashTelemetry(span, defaultedTimeout, {
+          termination_source: exitCode === 124 ? "exit_124" : "exit",
+          delivered_bytes: Buffer.byteLength(deliveredText, "utf8"),
+          truncated: so.truncated === true,
+          spilled: typeof so.fullOutputPath === "string" || spillPath !== undefined,
+          ...(exitCode !== undefined ? { exit_code: exitCode } : {}),
+          is_error: res.isError === true,
+        });
+        if (finalText !== undefined && finalText !== so.output) {
+          return {
+            ...res,
+            output: finalText ? [{ type: "text", text: finalText }] : [],
+            structuredOutput: { ...so, output: finalText },
+            ...(diagnostics === res.diagnostics ? {} : { diagnostics }),
+          };
+        }
+        if (diagnostics !== res.diagnostics) return { ...res, diagnostics };
+        return res;
+      };
+
+      if (!isObservingTelemetry(ctx?.telemetry)) {
+        return run(ctx);
       }
-      const so = res.structuredOutput && typeof res.structuredOutput === "object" && !Array.isArray(res.structuredOutput)
-        ? res.structuredOutput as Record<string, JsonValue>
-        : undefined;
-      if (!so || typeof so.output !== "string") return res;
-      const text = await formatBashText(
-        so.output,
-        so.truncated === true,
-        typeof so.fullOutputPath === "string" ? so.fullOutputPath : spillPath,
+      return traceHushIn(
+        "hush.tool.bash",
+        {
+          ...(requestedTimeout !== undefined ? { requested_timeout_sec: requestedTimeout } : {}),
+          effective_timeout_sec: effectiveTimeoutAttr,
+          defaulted_timeout: defaultedTimeout,
+        },
+        async (bashCtx) => {
+          try {
+            return await run(bashCtx, bashCtx.telemetry);
+          } catch (error) {
+            // Ensure no raw error message (which could include command text or
+            // spill paths) is auto-recorded if an unexpected throw occurs.
+            bashCtx.telemetry.setStatus({
+              status: "error",
+              error: {
+                name: bashCtx.abortSignal?.aborted ? "AbortError" : "Error",
+                message: bashCtx.abortSignal?.aborted ? "aborted" : "bash_error",
+              },
+            });
+            throw error;
+          }
+        },
+        ctx,
       );
-      const note = process.env.HUSH_FILE_TOOL_NOTE === "1" && input?.command ? fileToolNote(input.command) : undefined;
-      let finalText = text;
-      if (note) {
-        const baseText = text ?? so.output;
-        finalText = baseText ? `${baseText.replace(/\n$/, "")}\n\n${note}` : note;
-      }
-      const diagnostics = so.exitCode === 124 ? enrichExit124Diagnostics(res.diagnostics, effectiveTimeout) : res.diagnostics;
-      if (finalText !== undefined && finalText !== so.output) {
-        return {
-          ...res,
-          output: finalText ? [{ type: "text", text: finalText }] : [],
-          structuredOutput: { ...so, output: finalText },
-          ...(diagnostics === res.diagnostics ? {} : { diagnostics }),
-        };
-      }
-      if (diagnostics !== res.diagnostics) return { ...res, diagnostics };
-      return res;
     },
   };
+}
+
+const noChangeEditError = /^No changes made to .+\. The replacements? produced identical content\./;
+
+function classifyEditResult(res: ToolExecutionResult): HushEditOutcome {
+  if (res.isError) return "error";
+  const details = res.details && typeof res.details === "object"
+    ? res.details as { diff?: unknown }
+    : undefined;
+  if (typeof details?.diff === "string") {
+    return details.diff.split("\n").some(line => changedLine.test(line)) ? "changed" : "no_op";
+  }
+  return "changed";
 }
 
 function wrapEdit(tool: ToolRegistration): ToolRegistration {
@@ -435,17 +571,69 @@ function wrapEdit(tool: ToolRegistration): ToolRegistration {
     ...tool,
     description: "Replace exact text in one file (supports multiple edits in one call). Keep replacements small; returns a diff.",
     execute: async (args, api, ctx) => {
-      const res = await tool.execute(args, api, ctx) as ToolExecutionResult;
-      if (res.isError) return res;
-      const diff = res.details && typeof res.details === "object" && typeof (res.details as { diff?: unknown }).diff === "string"
-        ? (res.details as { diff: string }).diff : undefined;
-      if (!diff || !res.output?.length) return res;
-      const first = res.output[0];
-      if (first?.type !== "text") return res;
-      return {
-        ...res,
-        output: [{ type: "text", text: `${first.text}\n\n${formatEditDiff(diff, sentEdits(args))}` }, ...res.output.slice(1)],
+      const conversationId = typeof api?.conversationId === "number" ? api.conversationId : undefined;
+      const edits = sentEdits(args);
+
+      const run = async (runCtx: typeof ctx, span?: HushSpan<"hush.tool.edit">): Promise<ToolExecutionResult> => {
+        let res: ToolExecutionResult;
+        try {
+          res = await tool.execute(args, api, runCtx) as ToolExecutionResult;
+        } catch (error) {
+          const outcome: HushEditOutcome = error instanceof Error && noChangeEditError.test(error.message)
+            ? "no_op"
+            : "error";
+          span?.setAttributes({ outcome });
+          span?.setStatus(outcome === "error"
+            ? { status: "error", error: { name: "Error", message: "edit_error" } }
+            : { status: "ok" });
+          throw error;
+        }
+        span?.setAttributes({ outcome: classifyEditResult(res) });
+        if (res.isError) return res;
+        const diff = res.details && typeof res.details === "object" && typeof (res.details as { diff?: unknown }).diff === "string"
+          ? (res.details as { diff: string }).diff : undefined;
+        if (!diff || !res.output?.length) return res;
+        const first = res.output[0];
+        if (first?.type !== "text") return res;
+        return {
+          ...res,
+          output: [{ type: "text", text: `${first.text}\n\n${formatEditDiff(diff, edits)}` }, ...res.output.slice(1)],
+        };
       };
+
+      if (!isObservingTelemetry(ctx?.telemetry)) return run(ctx);
+      return traceHushIn(
+        "hush.tool.edit",
+        { ...(conversationId !== undefined ? { "conversation.id": conversationId } : {}), edits_count: edits.length },
+        (editCtx) => run(editCtx, editCtx.telemetry),
+        ctx,
+      );
+    },
+  };
+}
+
+function wrapWrite(tool: ToolRegistration): ToolRegistration {
+  return {
+    ...tool,
+    execute: async (args, api, ctx) => {
+      if (!isObservingTelemetry(ctx?.telemetry)) return tool.execute(args, api, ctx);
+      const conversationId = typeof api?.conversationId === "number" ? api.conversationId : undefined;
+      return traceHushIn(
+        "hush.tool.write",
+        { ...(conversationId !== undefined ? { "conversation.id": conversationId } : {}) },
+        async (writeCtx) => {
+          try {
+            const res = await tool.execute(args, api, writeCtx) as ToolExecutionResult;
+            writeCtx.telemetry.setAttributes({ outcome: res.isError ? "error" : "changed" });
+            return res;
+          } catch (error) {
+            writeCtx.telemetry.setAttributes({ outcome: "error" });
+            writeCtx.telemetry.setStatus({ status: "error", error: { name: "Error", message: "write_error" } });
+            throw error;
+          }
+        },
+        ctx,
+      );
     },
   };
 }
@@ -458,6 +646,7 @@ export function customizeCodingTools(base: Extension): Extension {
       .map(tool => {
         if (tool.name === "bash") return wrapBash(tool as ToolRegistration);
         if (tool.name === "edit") return wrapEdit(tool as ToolRegistration);
+        if (tool.name === "write") return wrapWrite(tool as ToolRegistration);
         return tool;
       })
       .map(tool => codingOrder.includes(tool.name)

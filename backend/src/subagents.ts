@@ -5,6 +5,7 @@ import type { Models } from "@earendil-works/pi-ai";
 import { AgentDoc, AssistantEntry, configure, defineDocFamily, defineExtension, defineTask, defineTool, GenerationTask, hook, hookTask, LiveDoc,
   SubmissionSettled, ToolTask, UsageDoc, UserEntry, type Agent, type ConversationId, type Cursor, type EntryRecord, type Extension, type Harness,
   type SubmissionId, type TaskId, type TaskRecord, type ToolExecutionResult, type Tx, type YieldDecision } from "@earendil-works/pi-durable";
+import type { TelemetryContext } from "@earendil-works/pi-telemetry";
 import { environmentInputKind } from "../../server/src/client-environment.js";
 import { projectUsage, type NativeHost } from "../../server/src/durable.js";
 import { publicCatalogText, type ModelRef } from "../../server/src/model-catalog.js";
@@ -17,6 +18,13 @@ import { modelSearchName, searchModels } from "./model-search.js";
 import { planStepDelegate } from "./plan.js";
 import { bindExecutionWorkspace, delegateDirectory, requireExecutionWorkspace, requireSubdirectory, sameExecutionWorkspace,
   type ExecutionWorkspace } from "./execution-workspace.js";
+import {
+  isObservingTelemetry,
+  isTelemetrySpan,
+  startHushSpan,
+  type HushSubagentRejectionReason,
+  type HushSubagentRejectionStage,
+} from "./telemetry.js";
 import { admitToolProfile, type ToolPolicy } from "./tool-policy.js";
 import { ChangePulse, WorkspaceRevisions } from "./workspace-changes.js";
 import { isParentWriter, overlapping, subagentWorkerKind } from "./subagent-writers.js";
@@ -64,6 +72,26 @@ const complete = (status: SubagentStatus, detail?: string) => ({ status: "termin
   result: { status, ...(detail && { detail }) } } } as const);
 const unresolved = () => complete("failed", "Subagent records could not be matched.");
 const output = (text: string, isError = false) => ({ output: [{ type: "text" as const, text }], ...(isError && { isError }) });
+
+function recordSubagentRejection(
+  ctx: Context,
+  reason: HushSubagentRejectionReason,
+  stage: HushSubagentRejectionStage,
+  readOnly?: boolean,
+) {
+  if (!isTelemetrySpan(ctx.telemetry)) return;
+  ctx.telemetry.setAttributes({
+    "hush.subagent.rejected": true,
+    "hush.subagent.rejection_reason": reason,
+    "hush.subagent.rejection_stage": stage,
+    ...(readOnly !== undefined ? { "hush.subagent.read_only": readOnly } : {}),
+  });
+  ctx.telemetry.addEvent("hush.subagent.rejected", {
+    reason,
+    stage,
+    ...(readOnly !== undefined ? { read_only: readOnly } : {}),
+  });
+}
 type MergeInput = { turn: SubmissionId; workers: TaskId[]; upTo: number };
 type MergePhase = { phase: "wait" } | { phase: "merge" };
 
@@ -267,35 +295,65 @@ export class Subagents implements SubagentsHost {
         let args: Input;
         if (given.step !== undefined) {
           // The step's specification comes from the run's pinned revision.
-          if (Object.keys(given).length !== 1) return output("Pass only step to delegate a plan step.", true);
+          if (Object.keys(given).length !== 1) {
+            recordSubagentRejection(ctx, "invalid_input", "tool");
+            return output("Pass only step to delegate a plan step.", true);
+          }
           const step = given.step, spec = await api.commit(tx => planStepDelegate(tx, owner, step), ctx);
-          if ("error" in spec) return output(spec.error, true);
+          if ("error" in spec) {
+            recordSubagentRejection(ctx, "invalid_input", "tool");
+            return output(spec.error, true);
+          }
           args = spec;
-        } else if (given.prompt === undefined) return output("Pass a prompt, or a step in a plan run.", true);
-        else args = { ...given, prompt: given.prompt };
-        if (args.model !== undefined && args.model_ref !== undefined) return output("Pass either model or model_ref, not both.", true);
-        if (!validInput(args)) return output("Invalid subagent prompt, worktree branch, pwd, model or thinking level.", true);
+        } else if (given.prompt === undefined) {
+          recordSubagentRejection(ctx, "invalid_input", "tool");
+          return output("Pass a prompt, or a step in a plan run.", true);
+        } else args = { ...given, prompt: given.prompt };
+        if (args.model !== undefined && args.model_ref !== undefined) {
+          recordSubagentRejection(ctx, "invalid_input", "tool");
+          return output("Pass either model or model_ref, not both.", true);
+        }
+        if (!validInput(args)) {
+          recordSubagentRejection(ctx, "invalid_input", "tool");
+          return output("Invalid subagent prompt, worktree branch, pwd, model or thinking level.", true);
+        }
         const readOnly = args.read_only ?? true, requestedModel = args.model_ref ?? args.model;
         const first = await api.commit(tx => parentTurn(tx, owner, caller), ctx);
-        if (!first) return output("Subagent requires an ordinary placed user turn.", true);
+        if (!first) {
+          recordSubagentRejection(ctx, "parent_turn", "tool", readOnly);
+          return output("Subagent requires an ordinary placed user turn.", true);
+        }
         const source = await service.policy.subagentWorkspace(api, ctx);
-        if (!source) return output("The parent workspace is not authorized for subagents.", true);
+        if (!source) {
+          recordSubagentRejection(ctx, "workspace", "tool", readOnly);
+          return output("The parent workspace is not authorized for subagents.", true);
+        }
         const agent = await api.agent(ctx);
-        if (!agent.model) return output("The parent has no available model selection.", true);
+        if (!agent.model) {
+          recordSubagentRejection(ctx, "model", "tool", readOnly);
+          return output("The parent has no available model selection.", true);
+        }
         let selection: { model: NonNullable<typeof agent.model>; thinking: PlanThinking };
         if (service.models) {
           const resolved = await delegateModels(service.models, service.validate)
             .choose(requestedModel, { model: agent.model, thinking: agent.thinkingLevel }, args.thinking, ctx.abortSignal ?? new AbortController().signal);
-          if ("error" in resolved) return output(resolved.error, true);
+          if ("error" in resolved) {
+            recordSubagentRejection(ctx, "model", "tool", readOnly);
+            return output(resolved.error, true);
+          }
           selection = resolved;
         } else {
-          if (requestedModel !== undefined) return output("Model selection is not available on this host.", true);
+          if (requestedModel !== undefined) {
+            recordSubagentRejection(ctx, "model", "tool", readOnly);
+            return output("Model selection is not available on this host.", true);
+          }
           if (args.thinking !== undefined && args.thinking !== agent.thinkingLevel) {
             try {
               if (!service.validate) throw new Error("unavailable");
               await service.validate(agent.model, args.thinking);
             } catch {
               ctx.abortSignal?.throwIfAborted();
+              recordSubagentRejection(ctx, "model", "tool", readOnly);
               return output(`Thinking level ${args.thinking} is not available for this thread's model.`, true);
             }
           }
@@ -308,6 +366,7 @@ export class Subagents implements SubagentsHost {
           await requireExecutionWorkspace(service.trust, source, ctx.abortSignal);
         } catch {
           ctx.abortSignal?.throwIfAborted();
+          recordSubagentRejection(ctx, "workspace", "tool", readOnly);
           return output("Subagent requires a trusted workspace and an existing trusted worktree in the same repository.", true);
         }
         const pwd = args.pwd === undefined ? "" : delegateDirectory(workspace, args.pwd);
@@ -316,16 +375,17 @@ export class Subagents implements SubagentsHost {
           await requireSubdirectory(workspace, pwd);
         } catch {
           ctx.abortSignal?.throwIfAborted();
+          recordSubagentRejection(ctx, "workspace", "tool", readOnly);
           return output("pwd must be an existing directory inside the subagent's checkout.", true);
         }
         const intent: Intent = { prompt: args.prompt, read_only: readOnly, ...(args.worktree && { worktree: args.worktree }),
           ...(pwd && { pwd }), turn: first.id, source, workspace, model: { ...selection.model }, thinking: selection.thinking };
-        const task = await api.commit(async tx => {
+        const dispatched = await api.commit(async tx => {
           const current = await parentTurn(tx, owner, caller);
           if (current?.id !== first.id || current.cwd !== first.cwd || !await service.policy.matchesSubagentWorkspace(tx, api, source)) return;
           const turn = await tx.doc(Turns, owner, String(first.id), null);
           const prior = turn.workers.find(w => w.caller === api.taskId);
-          if (prior) return prior.task;
+          if (prior) return { id: prior.task, reused: true as const };
           if (turn.workers.length >= maxStarts) return "limit" as const;
           // The run's generation owns the worker, so the call returns at once
           // and the run's merge waits for it. Stop reaches it through the
@@ -335,11 +395,38 @@ export class Subagents implements SubagentsHost {
           const id = await tx.createTask(service.#worker, intent, { ownership: { kind: "task", taskId: current.generation },
             abandonOnRestart: true });
           turn.workers.push({ task: id, caller: api.taskId, owner: current.generation });
-          return id;
+          return { id, reused: false as const };
         }, ctx);
-        if (task === "limit") return output("Subagent start limit reached: five per user turn.", true);
-        if (task === undefined) return output("The parent turn or workspace changed.", true);
-        return output(`Started subagent ${task}. Its result arrives when you end your turn.`);
+        if (dispatched === "limit") {
+          recordSubagentRejection(ctx, "start_limit", "tool", readOnly);
+          return output("Subagent start limit reached: five per user turn.", true);
+        }
+        if (dispatched === undefined) {
+          recordSubagentRejection(ctx, "workspace", "tool", readOnly);
+          return output("The parent turn or workspace changed.", true);
+        }
+        if (isTelemetrySpan(ctx.telemetry)) {
+          ctx.telemetry.setAttributes({
+            "conversation.id": owner,
+            "hush.subagent.task_id": dispatched.id,
+            "hush.subagent.turn_id": first.id,
+            "hush.subagent.read_only": readOnly,
+            "hush.subagent.provider": selection.model.provider,
+            "hush.subagent.model": selection.model.modelId,
+            "hush.subagent.reused": dispatched.reused,
+          });
+          ctx.telemetry.addEvent("hush.subagent.dispatched", {
+            "task.id": dispatched.id,
+            "turn.id": first.id,
+            read_only: readOnly,
+            provider: selection.model.provider,
+            model: selection.model.modelId,
+            has_worktree: args.worktree !== undefined,
+            has_pwd: !!pwd,
+            reused: dispatched.reused,
+          });
+        }
+        return output(`Started subagent ${dispatched.id}. Its result arrives when you end your turn.`);
       },
     });
     // When the parent answers, a merge waits for the run's unmerged workers
@@ -387,6 +474,16 @@ export class Subagents implements SubagentsHost {
       const output = last?.type === "text"
         ? [...blocks.slice(0, -1), { ...last, text: last.text ? `${last.text}\n${notice}` : notice }]
         : [...blocks, { type: "text" as const, text: notice }];
+      if (isTelemetrySpan(ctx.telemetry)) {
+        ctx.telemetry.setAttributes({
+          "hush.subagent.tail_notice_appended": true,
+          "hush.subagent.tail_notice_worker_count": n,
+        });
+        ctx.telemetry.addEvent("hush.subagent.tail_notice_appended", {
+          tool: call.name,
+          worker_count: n,
+        });
+      }
       return { ...result, output };
     } });
     return defineExtension({ name: "hush-subagents", tools: search ? [tool, search] : [tool], tasks: [this.#worker, this.#merge], hooks: [onYield, afterTool] });
@@ -404,13 +501,21 @@ export class Subagents implements SubagentsHost {
       merge: async (task, runtime, ctx) => {
         const owner = runtime.conversationId, { turn, workers, upTo } = task.input;
         const parent = await runtime.conversation(owner, ctx);
-        return runtime.commit(async tx => {
+        let counts: { total: number; ok: number; failed: number; cancelled: number } | undefined;
+        const result = await runtime.commit(async tx => {
           const ledger = await tx.doc(Turns, owner, String(turn), null);
           // Every worker gets an equal share, so none loses its status line.
           const share = resultsBytes - Buffer.byteLength(resultsHeader) - 2 * (workers.length + 1);
           const budget = Math.min(logBytes, Math.floor(share / Math.max(1, workers.length)));
           const parts: { status: string; text: string }[] = [];
           for (const id of workers) parts.push(await resultLine(tx, owner, id, ledger.workers.find(row => row.task === id), budget));
+          let ok = 0, failed = 0, cancelled = 0;
+          for (const part of parts) {
+            if (part.status === "ok") ok++;
+            else if (part.status === "cancelled") cancelled++;
+            else failed++;
+          }
+          counts = { total: parts.length, ok, failed, cancelled };
           const text = bound(`${resultsHeader}\n\n${parts.map(part => part.text).join("\n\n")}`, resultsBytes), now = Date.now();
           // Clients show only lines Hush writes, so a worker's log cannot
           // pose as another result. The logs stay in the model's copy.
@@ -424,6 +529,26 @@ export class Subagents implements SubagentsHost {
           return { status: "terminal", outcome: { status: "completed", result: { continue: parent ? subagentMergeInput
             : "Your subagents finished, but Hush could not record their results." } } } as const;
         }, ctx);
+        if (counts && isTelemetrySpan(ctx.telemetry)) {
+          ctx.telemetry.setAttributes({
+            "conversation.id": owner,
+            "hush.subagent.turn_id": turn,
+            "hush.subagent.merge_result_count": counts.total,
+            "hush.subagent.merge_ok_count": counts.ok,
+            "hush.subagent.merge_failed_count": counts.failed,
+            "hush.subagent.merge_cancelled_count": counts.cancelled,
+            "hush.subagent.merge_recorded": !!parent,
+          });
+          ctx.telemetry.addEvent("hush.subagent.merge_completed", {
+            "turn.id": turn,
+            result_count: counts.total,
+            ok_count: counts.ok,
+            failed_count: counts.failed,
+            cancelled_count: counts.cancelled,
+            recorded: !!parent,
+          });
+        }
+        return result;
       },
     }, abort: (_task, runtime, ctx) => runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }) as const, ctx) });
   }
@@ -494,11 +619,17 @@ export class Subagents implements SubagentsHost {
         if (!blockers) return runtime.commit(unresolved, ctx);
         await Promise.all(blockers.map(id => runtime.waitForTask(id, ctx)));
         const failure = await this.#workspaceFailure(input, runtime.signal);
-        if (failure) return runtime.commit(() => failure, ctx);
+        if (failure) {
+          recordSubagentRejection(ctx, "workspace", "open", input.read_only);
+          return runtime.commit(() => failure, ctx);
+        }
         // The resolved pair is pinned in the intent. Revalidate it for this
         // run so lost credentials fail with a clear reason, not a model error.
         const unavailable = await this.#modelFailure(input.model, input.thinking, runtime.signal);
-        if (unavailable) return runtime.commit(() => complete("failed", unavailable), ctx);
+        if (unavailable) {
+          recordSubagentRejection(ctx, "model", "open", input.read_only);
+          return runtime.commit(() => complete("failed", unavailable), ctx);
+        }
         const offerGit = input.read_only && !!this.git && await this.#rootGrant(input.workspace, runtime.signal);
         return runtime.commit(async tx => {
           const row = await rowFor(tx, owner, task.id, task.owner, input.turn);
@@ -512,26 +643,33 @@ export class Subagents implements SubagentsHost {
             cwd: input.pwd ? join(input.workspace.cwd, input.pwd) : input.workspace.cwd, model: input.model, thinkingLevel: input.thinking, maxTurns: null, compaction: { enabled: false },
             instructions: "You are a subagent. Do just the requested task in the displayed working directory. Keep progress and conclusions public and concise. Do not delegate. Report actions and limitations. Do not merge the worktree." });
           row.child = child.id;
-          return { status: "running", checkpoint: { phase: "submit", child: child.id } };
+          return { status: "running", checkpoint: { phase: "submit", child: child.id } } as const;
         }, ctx);
       },
       submit: async (task, runtime, ctx) => {
         const c = task.state.checkpoint, input = task.input, owner = runtime.conversationId;
         const child = await runtime.conversation(c.child, ctx);
-        return runtime.commit(async tx => {
+        let workspaceRejected = false;
+        const submitted = await runtime.commit(async tx => {
+          workspaceRejected = false;
           const row = await rowFor(tx, owner, task.id, task.owner, input.turn);
           const record = await tx.conversation(c.child);
           if (!child || !row || row.child !== c.child || row.submission !== undefined || record?.parent ||
               record?.owner?.taskId !== task.id || record.owner.conversationId !== owner) return unresolved();
           // Opening the child does not authorize submitting the prompt later.
           const failure = await this.#workspaceFailure(input, runtime.signal);
-          if (failure) return failure;
+          if (failure) {
+            workspaceRejected = true;
+            return failure;
+          }
           const submission = await child.admit(tx, { type: "input", content: input.prompt, requestId: childKey(task.id),
             whenBusy: "reject", notify: { taskId: task.id, key: settledKey } });
           row.submission = submission;
           return { status: "sleeping", signals: [SubmissionSettled.key(settledKey)],
-            checkpoint: { phase: "settle", child: c.child, submission } };
+            checkpoint: { phase: "settle", child: c.child, submission } } as const;
         }, ctx);
+        if (workspaceRejected) recordSubagentRejection(ctx, "workspace", "submit", input.read_only);
+        return submitted;
       },
       settle: (task, runtime, ctx) => runtime.commit(async tx => {
         const c = task.state.checkpoint, owner = runtime.conversationId;
@@ -568,7 +706,7 @@ export class Subagents implements SubagentsHost {
   // live worker whose run is no longer the thread's current run: no worker
   // outlives its run. A worker being stopped is left to Stop. Returns the
   // detach function.
-  watchFailures() {
+  watchFailures(telemetry?: TelemetryContext) {
     const h = this.harness(), pending = new Set<ConversationId>(), ctx = BACKGROUND_CONTEXT;
     let closed = false, draining = false;
     const sweep = async (owner: ConversationId) => {
@@ -586,6 +724,28 @@ export class Subagents implements SubagentsHost {
         }
         return ids;
       }, ctx);
+      if (!orphans.length) return;
+      if (isObservingTelemetry(telemetry)) {
+        await startHushSpan(
+          telemetry,
+          "hush.subagent.failure_watch",
+          { "conversation.id": owner, orphan_count: orphans.length },
+          async (sweepCtx) => {
+            let cancelled = 0;
+            for (const id of orphans) {
+              if (await h.abortTask(id, sweepCtx).then(() => true, () => false)) cancelled++;
+            }
+            sweepCtx.telemetry.setAttributes({ cancelled_count: cancelled });
+            sweepCtx.telemetry.addEvent("hush.subagent.failure_watch_cancelled", {
+              "conversation.id": owner,
+              orphan_count: orphans.length,
+              cancelled_count: cancelled,
+            });
+          },
+          ctx,
+        );
+        return;
+      }
       for (const id of orphans) await h.abortTask(id, ctx).catch(() => undefined);
     };
     const drain = async () => {
